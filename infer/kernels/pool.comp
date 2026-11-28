@@ -5,6 +5,9 @@
 //   1 MEANMASK one workgroup per (channel, batch): mean of x[b, t, c] over t < len[b].
 //   2 L2       one workgroup per row: x / max(||x||, eps) (torch F.normalize).
 //   3 SIGMOID  elementwise.
+//   4 STATSLEN STATS over a per-slot valid length: workgroup (c, j), slot = j / nb2, sub = j % nb2, x at
+//              slot * sb2 + sub * sb + c * sc + t * st for t < min(T, ceil(len[slot] / 2^lsh)); out[j, 0..2C]
+//              (resnet293: sub is the frequency row of a channels-last map, len the slot's input frames).
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
@@ -20,7 +23,7 @@ layout(std430, binding = 1) writeonly buffer BufO16 { float16_t o16[]; };
 layout(std430, binding = 1) writeonly buffer BufO32 { float o32[]; };
 layout(std430, binding = 2) readonly buffer BufLen { uint len[]; };
 
-layout(push_constant) uniform Push { uint B; uint C; uint T; uint sc; uint st; uint sb; uint n; float eps; } p;
+layout(push_constant) uniform Push { uint B; uint C; uint T; uint sc; uint st; uint sb; uint n; float eps; uint lsh; uint nb2; uint sb2; } p;
 
 shared float red[256];
 
@@ -53,13 +56,19 @@ void main() {
         return;
     }
     if (c >= p.C || b >= p.B) return;
-    const uint T = MODE == 1u ? min(len[b], p.T) : p.T;
+    uint T = MODE == 1u ? min(len[b], p.T) : p.T;
+    uint base = b * p.sb + c * p.sc;
+    if (MODE == 4u) {
+        const uint slot = b / p.nb2;
+        T = min(p.T, (len[slot] + (1u << p.lsh) - 1u) >> p.lsh);
+        base = slot * p.sb2 + (b % p.nb2) * p.sb + c * p.sc;
+    }
     precise float s = 0.0;
-    for (uint t = tid; t < T; t += 256u) s = s + ld(b * p.sb + c * p.sc + t * p.st);
+    for (uint t = tid; t < T; t += 256u) s = s + ld(base + t * p.st);
     const float mean = T > 0u ? div_acc(wsum(s, tid), float(T)) : 0.0;
     if (MODE == 1u) { if (tid == 0u) st(b * p.C + c, mean); return; }
     precise float v = 0.0;
-    for (uint t = tid; t < T; t += 256u) { precise float d = ld(b * p.sb + c * p.sc + t * p.st) - mean; v = fma(d, d, v); }
+    for (uint t = tid; t < T; t += 256u) { precise float d = ld(base + t * p.st) - mean; v = fma(d, d, v); }
     const float var = div_acc(wsum(v, tid), float(T - UNBIASED));
     if (tid == 0u) {
         st(b * 2u * p.C + c, mean);

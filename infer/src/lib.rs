@@ -8,7 +8,9 @@
 
 pub mod backend;
 pub mod blob;
+pub mod models;
 pub mod oracle;
+pub mod onnx;
 pub mod ops;
 pub mod plan;
 pub mod probe;

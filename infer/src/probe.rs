@@ -66,7 +66,7 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     }
     if coopmat {
         let to = s.out("gemm_wmma_blk", (m * nn * 4) as u64);
-        ops::gemm(&mut s.b, "k1blk", GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 1, WN: 1, SGM: 2, SGN: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, KSTEPS: 2 }), gp, 1, ta, tw, to, Some(tb), None)?;
+        ops::gemm(&mut s.b, "k1blk", GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 1, WN: 1, SGM: 2, SGN: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, KSTEPS: 2, EPI8: false, A_CONV: false }), gp, 1, ta, tw, to, Some(tb), None)?;
     }
     let to = s.out("gemv_rows", (4 * nn * 4) as u64);
     ops::gemv(&mut s.b, "k3", GemvRowsSpec { WG_X: 128, SG: 64, RMAX: 8, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: false },
@@ -107,8 +107,8 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     let t2w = s.in16("c2w", 3 * 2 * 9, 0.3);
     let t2b = s.in32("c2b", 3, 0.1);
     let to = s.out("conv2d", (3 * 4 * 4 * 4) as u64);
-    ops::conv2d(&mut s.b, "k7", Conv2dSpec { MODE: 0, ACT: 3, HAS_BIAS: true, HAS_RES: false, RES_FIRST: true, IN_F32: false, OUT_F32: true },
-        Conv2dPush { B: 1, Cin: 2, H: 8, W: 8, Cout: 3, Ho: 4, Wo: 4, KH: 3, KW: 3, SY: 2, SX: 2, PY: 1, PX: 1, G: 1, alpha: 1.0 }, t2, Some(t2w), to, Some(t2b), None)?;
+    ops::conv2d(&mut s.b, "k7", Conv2dSpec { MODE: 0, ACT: 3, HAS_BIAS: true, HAS_RES: false, RES_FIRST: true, IN_F32: false, OUT_F32: true, VEC8: false },
+        Conv2dPush { B: 1, Cin: 2, H: 8, W: 8, Cout: 3, Ho: 4, Wo: 4, KH: 3, KW: 3, SY: 2, SX: 2, PY: 1, PX: 1, G: 1, alpha: 1.0, lsh: 0 }, t2, Some(t2w), to, Some(t2b), None)?;
     // K8: framing (Kaldi path: DC, preemph) and log
     let ts = s.in32("samples", 1200, 0.5);
     let twnd = s.in32("window", 400, 1.0);
@@ -134,7 +134,7 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     ops::lstm_cell(&mut s.b, "k11", LstmCellSpec { H_F32: true }, LstmCellPush { R: 2, H: 64, ldz: 256 }, tz, tcp, oh, oc)?;
     // K12 stats + l2
     let to = s.out("pool.stats", (2 * 4) as u64 * 4);
-    ops::pool(&mut s.b, "k12", PoolSpec { MODE: 0, IN_F32: false, OUT_F32: true, UNBIASED: 1 }, PoolPush { B: 1, C: 4, T: 40, sc: 40, st: 1, sb: 160, n: 0, eps: 1e-5 }, tc, to, None)?;
+    ops::pool(&mut s.b, "k12", PoolSpec { MODE: 0, IN_F32: false, OUT_F32: true, UNBIASED: 1 }, PoolPush { B: 1, C: 4, T: 40, sc: 40, st: 1, sb: 160, n: 0, eps: 1e-5, ..Default::default() }, tc, to, None)?;
     let to = s.out("pool.l2", (m * k * 4) as u64);
     ops::pool(&mut s.b, "k12l2", PoolSpec { MODE: 2, IN_F32: false, OUT_F32: true, UNBIASED: 0 }, PoolPush { B: m, C: k, eps: 1e-12, ..Default::default() }, ta, to, None)?;
     // K13 copy

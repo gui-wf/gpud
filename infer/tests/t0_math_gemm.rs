@@ -205,7 +205,7 @@ fn k1_gemm_wmma_against_oracle_rowmajor_and_tiled() {
             // the workgroup-blocked variant: the same coopMatMulAdd sequence as PARTS = 1
             if parts == 1 {
                 for (wm, wn, sgm, sgn, ks) in [(2u32, 2u32, 2u32, 2u32, 2u32), (4, 2, 2, 2, 2), (2, 4, 2, 2, 2), (2, 2, 4, 1, 2), (2, 2, 2, 2, 4), (2, 2, 4, 2, 1), (2, 2, 4, 2, 4)] {
-                    let sp = GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: false, RES_F32: false, KSTEPS: ks };
+                    let sp = GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: false, RES_F32: false, KSTEPS: ks, EPI8: false, A_CONV: false };
                     let v = run_gemm(&mut dev, GemmKernel::WmmaBlk(sp), c, &a, &w, &bias, &res, false, false);
                     check(&format!("k1blk case{ci} {wm}x{wn} sg{sgm}x{sgn} ks{ks}"), &v, &r, &bd);
                     assert!(rm.iter().zip(&v).all(|(x, y)| x.to_bits() == y.to_bits()), "blocked {wm}x{wn} sg{sgm}x{sgn} != K1 p1 (case {ci})");
@@ -335,7 +335,7 @@ fn gemm_split_dispatches_equal_unsplit_columns() {
     let mut dev = open();
     let big = GemmCase { m: 8, n: 51866, k: 1280, batch: 1, act: o::ACT_NONE, bias: true, res: false, res_first: false, alpha: 1.0 };
     let (a, w, bias, res) = gemm_inputs(&big, 123, false);
-    let blk = GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 1, SGN: 4, ACT: 0, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, KSTEPS: 2 });
+    let blk = GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 1, SGN: 4, ACT: 0, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, KSTEPS: 2, EPI8: false, A_CONV: false });
     for kern in [blk, GemmKernel::Fma(fma_spec(&big, 1, false))] {
         // the plan must have split it
         let mut b = Builder::new();

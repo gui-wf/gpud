@@ -8,6 +8,15 @@
 //!                                                shapes, K1/K2 vs K3 at decoder row counts, K3 f16 vs
 //!                                                int8 at the logits shape, residence (GTT vs carve-out)
 //!
+//!   spirivia-infer pack-resnet <model.onnx> <out.blob>
+//!                                                pack the production resnet293 ONNX into a weight blob
+//!   spirivia-infer embed --blob FILE [--batch N] [--cache DIR] [--validate] (--req REQ.json --out OUT.f32)...
+//!                                                resnet293 embeddings of every window of each request
+//!                                                ({"wave": 16 kHz f32 file, "windows": [[i0, i1], ...]}),
+//!                                                one resident engine for all requests; OUT holds per
+//!                                                window 256 L2-normalised f32 then 256 raw (NaN when the
+//!                                                window has no frame); one JSON line of accounting each
+//!
 //! Every program is calibrated first (each op alone, timestamps read) and runs in slices of at most
 //! 16 ms of GPU time; any slice over 50 ms aborts the run.
 
@@ -32,6 +41,8 @@ fn main() {
         Some("facts") => facts(),
         Some("verify") => verify(&args),
         Some("bench") => bench(&args),
+        Some("pack-resnet") => pack_resnet(&args),
+        Some("embed") => embed(&args),
         _ => { eprintln!("usage: spirivia-infer facts | verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate] | bench [--rounds N] [--json FILE]"); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e}"); std::process::exit(1); }
@@ -143,7 +154,7 @@ fn gemv_prog(dev: &mut Device, rows: u32, n: u32, k: u32, i8w: bool) -> Result<P
 
 fn wmma_cfg(wm: u32, wn: u32, parts: u32, tiled: bool) -> GemmKernel { GemmKernel::Wmma(GemmWmmaSpec { WG_X: 32 * parts, SG: 32, WM: wm, WN: wn, PARTS: parts, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, B_TILED: tiled }) }
 fn blk(wm: u32, wn: u32, sgm: u32, sgn: u32) -> GemmKernel { blk_k(wm, wn, sgm, sgn, 2) }
-fn blk_k(wm: u32, wn: u32, sgm: u32, sgn: u32, ks: u32) -> GemmKernel { GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, KSTEPS: ks }) }
+fn blk_k(wm: u32, wn: u32, sgm: u32, sgn: u32, ks: u32) -> GemmKernel { GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, KSTEPS: ks, EPI8: false, A_CONV: false }) }
 fn wmma(parts: u32) -> GemmKernel { GemmKernel::Wmma(GemmWmmaSpec { WG_X: 32 * parts, SG: 32, WM: 2, WN: 2, PARTS: parts, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, B_TILED: false }) }
 fn wmma_t(parts: u32) -> GemmKernel { match wmma(parts) { GemmKernel::Wmma(s) => GemmKernel::Wmma(GemmWmmaSpec { B_TILED: true, ..s }), k => k } }
 fn fma(tm: u32, tn: u32) -> GemmKernel { GemmKernel::Fma(GemmFmaSpec { TM: tm, TN: tn, PARTS: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, A_F32: false, B_F32: false }) }
@@ -225,5 +236,58 @@ fn bench(args: &[String]) -> Result<(), Error> {
     }
     }
     if let Some(f) = arg(args, "--json") { std::fs::write(f, serde_json::to_vec_pretty(&b.rows).unwrap())?; }
+    Ok(())
+}
+
+fn pack_resnet(args: &[String]) -> Result<(), Error> {
+    let (src, dst) = (args.get(2).ok_or_else(|| Error::Input("onnx path".into()))?, args.get(3).ok_or_else(|| Error::Input("out path".into()))?);
+    let e = spirivia_infer::models::resnet293::pack(&PathBuf::from(src), &PathBuf::from(dst))?;
+    let b = blob::Blob::open(&PathBuf::from(dst))?;
+    println!("packed {} entries, {} MiB, index {}", e.len(), e.iter().map(|x| x.len).sum::<u64>() >> 20, &blake3::Hash::from(b.index_hash).to_hex()[..16]);
+    Ok(())
+}
+
+fn embed(args: &[String]) -> Result<(), Error> {
+    use spirivia_infer::models::resnet293::{Resnet293, Weights, SLICE_MS};
+    let c0 = cpu_s();
+    let validate = args.iter().any(|a| a == "--validate");
+    let batch: u32 = arg(args, "--batch").and_then(|s| s.parse().ok()).unwrap_or(4);
+    let mut dev = Device::open(DeviceOptions { validation: validate, cache_dir: arg(args, "--cache").map(PathBuf::from) })?;
+    let c_open = cpu_s();
+    let b = blob::Blob::open(&PathBuf::from(arg(args, "--blob").ok_or_else(|| Error::Input("--blob".into()))?))?;
+    let w = Weights::load(&mut dev, &b)?;
+    let mut eng = Resnet293::new(w, SLICE_MS);
+    let c_load = cpu_s();
+    eprintln!("{}", serde_json::json!({"event": "ready", "open_cpu_s": c_open - c0, "load_cpu_s": c_load - c_open}));
+    let reqs: Vec<&String> = args.iter().enumerate().filter(|(i, a)| *a == "--req" && *i + 1 < args.len()).map(|(i, _)| &args[i + 1]).collect();
+    let outs: Vec<&String> = args.iter().enumerate().filter(|(i, a)| *a == "--out" && *i + 1 < args.len()).map(|(i, _)| &args[i + 1]).collect();
+    if reqs.len() != outs.len() || reqs.is_empty() { return Err(Error::Input("one --out per --req".into())); }
+    for (rq, out) in reqs.iter().zip(&outs) {
+        let c1 = cpu_s();
+        let g1 = eng.gpu_s;
+        let f1 = eng.fbank_s;
+        let j: serde_json::Value = serde_json::from_slice(&std::fs::read(rq)?).map_err(|e| Error::Input(e.to_string()))?;
+        let wave: Vec<f32> = std::fs::read(j["wave"].as_str().ok_or_else(|| Error::Input("wave".into()))?)?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let wins: Vec<(usize, usize)> = j["windows"].as_array().ok_or_else(|| Error::Input("windows".into()))?.iter()
+            .map(|w| (w[0].as_u64().unwrap_or(0) as usize, w[1].as_u64().unwrap_or(0) as usize)).collect();
+        let sl: Vec<&[f32]> = wins.iter().map(|&(a, z)| &wave[a.min(wave.len())..z.min(wave.len()).max(a.min(wave.len()))]).collect();
+        let r = eng.embed(&mut dev, &sl, batch)?;
+        let mut bytes = Vec::with_capacity(r.len() * 2048);
+        for e in &r {
+            match e {
+                Some(e) => { for v in e.norm.iter().chain(&e.raw) { bytes.extend_from_slice(&v.to_le_bytes()); } }
+                None => { for _ in 0..512 { bytes.extend_from_slice(&f32::NAN.to_le_bytes()); } }
+            }
+        }
+        std::fs::write(out, &bytes)?;
+        let audio_s: f64 = sl.iter().map(|s| s.len() as f64 / 16000.0).sum();
+        println!("{}", serde_json::json!({"req": rq, "windows": r.len(), "audio_s": audio_s, "cpu_s": cpu_s() - c1, "gpu_s": eng.gpu_s - g1, "fbank_cpu_s": eng.fbank_s - f1}));
+    }
+    println!("{}", serde_json::json!({"event": "done", "total_cpu_s": cpu_s() - c0, "gpu_s": eng.gpu_s, "backend": eng.backend(&dev).stamp()}));
+    if validate {
+        let m = dev.take_messages();
+        if !m.is_empty() { for x in &m { eprintln!("{x}"); } return Err(Error::Vulkan(format!("{} validation messages", m.len()))); }
+    }
+    eng.free(&mut dev);
     Ok(())
 }

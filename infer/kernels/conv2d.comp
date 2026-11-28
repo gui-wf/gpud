@@ -4,6 +4,11 @@
 // (RES_FIRST: ResNet's relu(conv + shortcut)). MODE 1 im2col: col[(b * Ho + y) * Wo + x, (ci * KH + ky) * KW + kx]
 // in f16 for K1 against w viewed as [Cout, Cin * KH * KW]. Grouped / depthwise convs (FastConformer
 // dw-striding subsampling) use MODE 0 with G = Cin.
+// MODE 2 im2col, channels-last (NHWC: x[((b * H + y) * W + x) * Cin + ci]) with per-batch valid heights:
+// col[(b * Ho + y) * Wo + x, (ky * KW + kx) * Cin + ci], rows of K = KH * KW * Cin, against w packed as
+// [Cout, KH, KW, Cin]. Input rows y at or past ceil(len[b] / 2^lsh) read as +0.0, exactly what a conv over
+// the unpadded length sees from its zero padding (resnet293: H is time, a slot's padded frames never
+// reach its valid outputs). VEC8 (Cin % 8 == 0): one thread moves 8 channels with 16-byte loads.
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
@@ -15,6 +20,7 @@ layout(constant_id = 3) const bool HAS_RES = false;
 layout(constant_id = 4) const bool RES_FIRST = false;
 layout(constant_id = 5) const bool IN_F32 = false;
 layout(constant_id = 6) const bool OUT_F32 = false;
+layout(constant_id = 7) const bool VEC8 = false;
 
 layout(std430, binding = 0) readonly buffer BufI16 { float16_t x16[]; };
 layout(std430, binding = 0) readonly buffer BufI32 { float x32[]; };
@@ -23,11 +29,14 @@ layout(std430, binding = 2) writeonly buffer BufO16 { float16_t o16[]; };
 layout(std430, binding = 2) writeonly buffer BufO32 { float o32[]; };
 layout(std430, binding = 3) readonly buffer BufBias { float bias[]; };
 layout(std430, binding = 4) readonly buffer BufR16 { float16_t r16[]; };
+layout(std430, binding = 0) readonly buffer BufI4 { uvec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer BufO4 { uvec4 o4[]; };
+layout(std430, binding = 5) readonly buffer BufLen { uint len[]; };
 
 layout(push_constant) uniform Push {
     uint B; uint Cin; uint H; uint W; uint Cout; uint Ho; uint Wo;
     uint KH; uint KW; uint SY; uint SX; int PY; int PX; uint G;
-    float alpha;
+    float alpha; uint lsh;
 } p;
 
 float xin(uint b, uint c, int y, int x) {
@@ -38,6 +47,26 @@ float xin(uint b, uint c, int y, int x) {
 
 void main() {
     const uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u;
+    if (MODE == 2u) {
+        const uint cv = VEC8 ? p.Cin / 8u : p.Cin;
+        const uint cols = p.KH * p.KW * cv;
+        const uint total = p.B * p.Ho * p.Wo * cols;
+        if (gid >= total) return;
+        const uint row = gid / cols, c = gid % cols;
+        const uint ci = c % cv, kk = c / cv, kx = kk % p.KW, ky = kk / p.KW;
+        const uint x = row % p.Wo, y = (row / p.Wo) % p.Ho, b = row / (p.Wo * p.Ho);
+        const int iy = int(y * p.SY + ky) - p.PY, ix = int(x * p.SX + kx) - p.PX;
+        const uint vh = min(p.H, (len[b] + (1u << p.lsh) - 1u) >> p.lsh);
+        const bool inside = iy >= 0 && ix >= 0 && uint(iy) < vh && uint(ix) < p.W;
+        const uint src = ((b * p.H + uint(max(iy, 0))) * p.W + uint(max(ix, 0))) * p.Cin;
+        const uint dst = row * (p.KH * p.KW * p.Cin) + kk * p.Cin;
+        if (VEC8) {
+            o4[(dst + ci * 8u) / 8u] = inside ? x4[(src + ci * 8u) / 8u] : uvec4(0u);
+        } else {
+            o16[dst + ci] = inside ? x16[src + ci] : float16_t(0.0);
+        }
+        return;
+    }
     if (MODE == 1u) {
         const uint cols = p.Cin * p.KH * p.KW;
         const uint total = p.B * p.Ho * p.Wo * cols;
