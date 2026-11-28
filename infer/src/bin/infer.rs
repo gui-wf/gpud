@@ -32,6 +32,7 @@ fn main() {
         Some("facts") => facts(),
         Some("verify") => verify(&args),
         Some("bench") => bench(&args),
+        Some("whisper") => whisper(&args),
         _ => { eprintln!("usage: spirivia-infer facts | verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate] | bench [--rounds N] [--json FILE]"); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e}"); std::process::exit(1); }
@@ -225,5 +226,43 @@ fn bench(args: &[String]) -> Result<(), Error> {
     }
     }
     if let Some(f) = arg(args, "--json") { std::fs::write(f, serde_json::to_vec_pretty(&b.rows).unwrap())?; }
+    Ok(())
+}
+
+/// spirivia-infer whisper --model DIR --cache DIR --pcm F --windows F --out F [--lang pt|auto] [--dec k3|k1blk]
+///   [--first N] [--skip N] [--fallback] [--validate] [--slice-ms X]
+/// Decodes the windows, writes tokens/scores/text per window and the run's CPU and GPU seconds.
+fn whisper(args: &[String]) -> Result<(), Error> {
+    use spirivia_infer::models::whisper::*;
+    let t_proc = cpu_s();
+    let wall = std::time::Instant::now();
+    let need = |k: &str| arg(args, k).ok_or_else(|| Error::Input(format!("missing {k}")));
+    let model = PathBuf::from(need("--model")?);
+    let cache = PathBuf::from(need("--cache")?);
+    let pcm = read_pcm(&PathBuf::from(need("--pcm")?))?;
+    let mut wins = read_windows(&PathBuf::from(need("--windows")?))?;
+    let skip: usize = arg(args, "--skip").and_then(|s| s.parse().ok()).unwrap_or(0);
+    wins = wins.into_iter().skip(skip).collect();
+    if let Some(n) = arg(args, "--first").and_then(|s| s.parse::<usize>().ok()) { wins.truncate(n); }
+    let kern = match arg(args, "--dec").as_deref() { Some("k1blk") => DecKernel::Blk, _ => DecKernel::Gemv };
+    let validate = args.iter().any(|a| a == "--validate");
+    let mut dev = Device::open(DeviceOptions { validation: validate, cache_dir: Some(cache.join("pipelines")) })?;
+    let mut w = Whisper::load(&mut dev, &model, &cache, kern)?;
+    if let Some(x) = arg(args, "--slice-ms").and_then(|s| s.parse().ok()) { w.slice_ms = x; }
+    let lang = match arg(args, "--lang").as_deref() { None | Some("auto") => Lang::Auto, Some(c) => Lang::Token(*w.tokens.lang.get(c).ok_or_else(|| Error::Input(format!("language {c}")))?) };
+    let opts = if args.iter().any(|a| a == "--fallback") { Decode::with_fallback() } else { Decode::whisperx_default() };
+    let t_loaded = cpu_s();
+    let mut out = Vec::new();
+    let lang_id = w.transcribe(&mut dev, &pcm, &wins, lang, &opts, |i, o| {
+        eprintln!("window {}: {} tokens, cpu {:.3} s gpu {:.3} s", i + skip, o.tokens.len(), o.cost.cpu_s, o.cost.gpu_s);
+        out.push(serde_json::json!({"window": [o.window.0, o.window.1], "tokens": o.tokens, "score": o.score, "text": o.text, "temperature": o.temperature, "avg_logprob": o.avg_logprob, "compression_ratio": o.compression_ratio, "cpu_s": o.cost.cpu_s, "gpu_s": o.cost.gpu_s}));
+    })?;
+    let backend = w.backend(&dev, &opts);
+    let msgs = if validate { dev.take_messages() } else { vec![] };
+    let res = serde_json::json!({"windows": out, "lang": lang_id, "backend": backend.hex(), "cpu_s_load": t_loaded - t_proc, "cpu_s_decode": cpu_s() - t_loaded, "gpu_s": w.gpu_s, "max_slice_ms": w.max_slice_ms, "wall_s": wall.elapsed().as_secs_f64(), "validation_messages": msgs.len()});
+    std::fs::write(need("--out")?, serde_json::to_vec_pretty(&res).unwrap())?;
+    eprintln!("lang {lang_id} backend {} cpu load {:.2} s decode {:.2} s gpu {:.2} s max slice {:.2} ms wall {:.1} s validation msgs {}", &backend.hex()[..16], t_loaded - t_proc, cpu_s() - t_loaded, w.gpu_s, w.max_slice_ms, wall.elapsed().as_secs_f64(), msgs.len());
+    for m in msgs.iter().take(5) { eprintln!("{m}"); }
+    w.free(&mut dev);
     Ok(())
 }

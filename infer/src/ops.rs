@@ -4,7 +4,7 @@
 //! and adds it to the `Builder`. Programs (and the T0 tests, and the probe battery) go through these.
 
 use crate::Error;
-use crate::plan::{Bind, Builder, T, est, est_gemm};
+use crate::plan::{Bind, Builder, T, est, est_gemm, EST_BYTES_PER_S, EST_BLK_FLOPS};
 use crate::vk::*;
 
 fn e(f32: bool) -> u64 { if f32 { 4 } else { 2 } }
@@ -84,6 +84,8 @@ pub fn gemm(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: 
     // rows, then columns, per dispatch: multiples of the tile, so the estimate stays under half the cap.
     // A row's (and a column's) bits do not depend on which dispatch computed it.
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let blocked = matches!(k, GemmKernel::WmmaBlk(_));
+    let est_gemm = |f: f64, by: f64| if blocked { f / EST_BLK_FLOPS + by / EST_BYTES_PER_S } else { est_gemm(f, by) };
     let (bm, bn) = (bm as u64, bn as u64);
     let mut rows = m.div_ceil(bm) * bm;
     let mut cols = n.div_ceil(bn) * bn;
@@ -210,10 +212,46 @@ pub fn attn_bidir(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidirPu
     need(b, label, v, extent(&[(bb, p.v_sb as u64), (h, p.v_sh as u64), (tk, p.v_st as u64)], d) * 2)?;
     need(b, label, o, extent(&[(bb, p.o_sb as u64), (h, p.o_sh as u64), (tq, p.o_st as u64)], d) * e(s.OUT_F32))?;
     if let Some(l) = klen { need(b, label, l, bb * 4)?; }
-    let mut binds = vec![Bind::r(0, q), Bind::r(1, k), Bind::r(2, v), Bind::w(3, o)];
-    if let Some(l) = klen { binds.push(Bind::r(4, l)); }
-    let t = est((bb * h * tq * tk * (4 * d + 30)) as f64, (bb * h * (tq + 2 * tk) * d * 2) as f64);
-    b.op(label, &s, &p, [tq.div_ceil(s.WG_X as u64) as u32, heads, batch], &binds, t)
+    // Split along batch, then heads, then query rows so each dispatch stays under half the pre-flight
+    // cap. A query row's result depends only on its own q row and its batch's keys (visited in the same
+    // order from key 0), never on which dispatch computed it, so the split changes no bits.
+    let t_of = |nb: u64, nh: u64, nq: u64| est((nb * nh * nq * tk * (4 * d + 30)) as f64, (nb * nh * (nq + 2 * tk) * d * 2) as f64);
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let (mut nb, mut nh, mut nq) = (bb, h, tq);
+    while nb > 1 && t_of(nb, nh, nq) > cap { nb = nb.div_ceil(2); }
+    while nh > 1 && t_of(nb, nh, nq) > cap { nh = nh.div_ceil(2); }
+    let wg = s.WG_X as u64;
+    while nq > wg && t_of(nb, nh, nq) > cap { nq = (nq / 2).div_ceil(wg) * wg; }
+    let eo = e(s.OUT_F32);
+    let split = nb < bb || nh < h || nq < tq;
+    let mut part = 0;
+    let mut b0 = 0u64;
+    while b0 < bb {
+        let cb = nb.min(bb - b0);
+        let mut h0 = 0u64;
+        while h0 < h {
+            let ch = nh.min(h - h0);
+            let mut t0 = 0u64;
+            while t0 < tq {
+                let cq = nq.min(tq - t0);
+                let mut pp = p;
+                pp.Tq = cq as u32;
+                let qo = (b0 * p.q_sb as u64 + h0 * p.q_sh as u64 + t0 * p.q_st as u64) * 2;
+                let ko = (b0 * p.k_sb as u64 + h0 * p.k_sh as u64) * 2;
+                let vo = (b0 * p.v_sb as u64 + h0 * p.v_sh as u64) * 2;
+                let oo = (b0 * p.o_sb as u64 + h0 * p.o_sh as u64 + t0 * p.o_st as u64) * eo;
+                let mut binds = vec![Bind::r(0, q).at(qo, 0), Bind::r(1, k).at(ko, 0), Bind::r(2, v).at(vo, 0), Bind::w(3, o).at(oo, 0)];
+                if let Some(l) = klen { binds.push(Bind::r(4, l).at(b0 * 4, 0)); }
+                let lab = if split { format!("{label}#{part}") } else { label.to_string() };
+                b.op(&lab, &s, &pp, [cq.div_ceil(wg) as u32, ch as u32, cb as u32], &binds, t_of(cb, ch, cq))?;
+                part += 1;
+                t0 += cq;
+            }
+            h0 += ch;
+        }
+        b0 += cb;
+    }
+    Ok(())
 }
 
 // ----------------------------------------------------------------------------------------------- K5b

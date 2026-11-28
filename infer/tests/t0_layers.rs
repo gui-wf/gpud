@@ -508,7 +508,7 @@ fn k9_vocab_filters_logsoftmax_topk() {
         let trp = run.input("rp", u32s(&rp.concat()));
         let (ti, tlp, tf, tst) = (run.output("ids", (rows * k * 4) as u64), run.output("lp", (rows * k * 4) as u64), run.output("full", (rows * v * 4) as u64), run.output("stat", (rows * 8) as u64));
         let p = VocabPush { V: v as u32, ld: v as u32, off: 0, K: k as u32, nsup: sup.len() as u32, TS: ts as u32, blank0: 220, blank1: 50257, use_blank: use_blank as u32 };
-        ops::vocab(&mut run.b, "vocab", VocabSpec { KMAX: 8, LOGIT_F32: logit32, WRITE_FULL: true, TS_RULE: ts_rule }, p, rows as u32, tl, tsup, trp, ti, tlp, Some(tf), tst).unwrap();
+        ops::vocab(&mut run.b, "vocab", VocabSpec { KMAX: 8, LOGIT_F32: logit32, WRITE_FULL: true, TS_RULE: ts_rule, BLANK_ROW: false }, p, rows as u32, tl, tsup, trp, ti, tlp, Some(tf), tst).unwrap();
         let out = run.go(&mut dev);
         let (ids, lps, full) = (as_u32(&out[0]), as_f32(&out[1]), as_f32(&out[2]));
         for row in 0..rows {
@@ -534,6 +534,30 @@ fn k9_vocab_filters_logsoftmax_topk() {
             }
             if row == 0 && !use_blank { assert_eq!(&got[..2], &[10, 30], "ties by id; suppressed 20 must vanish"); }
             if row == 3 && ts_rule { assert!(got.iter().all(|&j| j >= ts), "timestamp rule must mask text in row 3"); }
+        }
+    }
+    // BLANK_ROW: the blank filter per row (params.y bit 1), mask_ts in bit 0; rows 0 and 2 blank-suppressed
+    {
+        let mut l: Vec<f32> = (0..rows * v).map(|_| (r.normal() * 3.0) as f32).collect();
+        for row in 0..rows { l[row * v + 220] = 30.0; l[row * v + 700] = 29.0; }
+        let sup = [3u32];
+        let rp: [[u32; 4]; 4] = [[0, 2, ts as u32, 999], [0, 0, ts as u32, 999], [0, 3, 0, 0], [0, 1, 0, 0]];
+        let mut run = Run::new();
+        let tl = run.input("l", f32s(&l));
+        let tsup = run.input("sup", u32s(&sup));
+        let trp = run.input("rp", u32s(&rp.concat()));
+        let (ti, tlp, tst) = (run.output("ids", (rows * k * 4) as u64), run.output("lp", (rows * k * 4) as u64), run.output("stat", (rows * 8) as u64));
+        let p = VocabPush { V: v as u32, ld: v as u32, off: 0, K: k as u32, nsup: 1, TS: ts as u32, blank0: 220, blank1: 700, use_blank: 0 };
+        ops::vocab(&mut run.b, "vocab", VocabSpec { KMAX: 8, LOGIT_F32: true, WRITE_FULL: false, TS_RULE: false, BLANK_ROW: true }, p, rows as u32, tl, tsup, trp, ti, tlp, None, tst).unwrap();
+        let out = run.go(&mut dev);
+        let ids = as_u32(&out[0]);
+        for row in 0..rows {
+            let lr: Vec<f64> = (0..v).map(|j| l[row * v + j] as f64).collect();
+            let rr = [rp[row][0], rp[row][1] & 1, rp[row][2], rp[row][3]];
+            let ml = vocab_ref(&lr, &sup, rr, ts, (rp[row][1] & 2 != 0).then_some((220, 700)), false);
+            let got: Vec<usize> = ids[row * k..(row + 1) * k].iter().map(|x| *x as usize).collect();
+            assert_eq!(got, o::topk(&ml, k), "BLANK_ROW row {row}");
+            assert_eq!(got[0] == 220, rp[row][1] & 2 == 0, "BLANK_ROW row {row}: blank kept iff bit 1 clear");
         }
     }
     assert_no_validation_messages(&dev);

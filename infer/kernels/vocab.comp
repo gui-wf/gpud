@@ -16,6 +16,9 @@ layout(constant_id = 0) const uint KMAX = 8;
 layout(constant_id = 1) const bool LOGIT_F32 = false;
 layout(constant_id = 2) const bool WRITE_FULL = false;
 layout(constant_id = 3) const bool TS_RULE = false;
+// BLANK_ROW: the blank filter is per row (params.y bit 1; bit 0 is then mask_ts), so rows at their first
+// generated step and rows further on share one dispatch (CT2 SuppressTokensBegin applies per sequence).
+layout(constant_id = 4) const bool BLANK_ROW = false;
 
 layout(std430, binding = 0) readonly buffer BufL16 { float16_t l16[]; };
 layout(std430, binding = 0) readonly buffer BufL32 { float l32[]; };
@@ -42,7 +45,7 @@ float logit(uint r, uint j, uvec4 rp, bool blank) {
     if ((mask[j >> 5] & (1u << (j & 31u))) != 0u) return F_NINF;
     if (blank && (j == p.blank0 || j == p.blank1)) return F_NINF;
     if (j >= p.TS) {
-        if (rp.y != 0u || j < rp.z || j > rp.w) return F_NINF;
+        if ((BLANK_ROW ? (rp.y & 1u) : rp.y) != 0u || j < rp.z || j > rp.w) return F_NINF;
     } else if (rp.x != 0u) {
         return F_NINF;
     }
@@ -83,7 +86,7 @@ void main() {
     for (uint s = tid; s < p.nsup; s += WG) { uint j = sup[s]; if (j < p.V) atomicOr(mask[j >> 5], 1u << (j & 31u)); }
     barrier();
     uvec4 rp = rowp[r];
-    const bool blank = p.use_blank != 0u;
+    const bool blank = BLANK_ROW ? (rp.y & 2u) != 0u : p.use_blank != 0u;
     float mx;
     float lse = row_lse(r, rp, blank, 0u, p.V, tid, mx);
     if (TS_RULE && p.TS < p.V && rp.x == 0u) {

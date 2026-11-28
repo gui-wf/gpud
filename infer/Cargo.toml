@@ -13,6 +13,7 @@ thiserror = { workspace = true }
 half = "2"
 libm = "0.2"
 libc = "0.2"
+flate2 = "1"
 safetensors = "0.4"
 serde_json = { workspace = true }
 

@@ -122,7 +122,7 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     let tsup = s.inp("sup", u32b(&[1, 2, 3]));
     let trp = s.inp("rowp", u32b(&[0, 0, 500, 599, 0, 0, 500, 550]));
     let (oi, ol, ost) = (s.out("vocab.ids", 2 * 5 * 4), s.out("vocab.lp", 2 * 5 * 4), s.out("vocab.stat", 2 * 8));
-    ops::vocab(&mut s.b, "k9", VocabSpec { KMAX: 8, LOGIT_F32: true, WRITE_FULL: false, TS_RULE: true }, VocabPush { V: v, ld: v, off: 0, K: 5, nsup: 3, TS: 500, blank0: 7, blank1: 8, use_blank: 1 }, 2, tlg, tsup, trp, oi, ol, None, ost)?;
+    ops::vocab(&mut s.b, "k9", VocabSpec { KMAX: 8, LOGIT_F32: true, WRITE_FULL: false, TS_RULE: true, BLANK_ROW: false }, VocabPush { V: v, ld: v, off: 0, K: 5, nsup: 3, TS: 500, blank0: 7, blank1: 8, use_blank: 1 }, 2, tlg, tsup, trp, oi, ol, None, ost)?;
     // K10 embed + pos
     let tids = s.inp("ids", u32b(&[3, 1, 4, 1]));
     let to = s.out("gather.embed", (4 * k * 2) as u64);

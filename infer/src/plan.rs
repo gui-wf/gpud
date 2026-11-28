@@ -33,6 +33,11 @@ pub const EST_FLOPS: f64 = 0.05e12;
 /// K1/K2 at encoder shapes measured 150-450 GFLOP/s: their pre-flight rate.
 pub const EST_GEMM_FLOPS: f64 = 0.1e12;
 pub const EST_BYTES_PER_S: f64 = 15e9;
+/// The blocked K1 variant measured 384-2470 GFLOP/s at every shape the core benched (bench3-5, under
+/// contention included), and Whisper's encoder 0.85-1.45 TFLOP/s per op: 300 GFLOP/s stays below all
+/// of them. At the generic 100 GFLOP/s its encoder GEMMs were cut into 96-row dispatches that left
+/// most of the GPU idle (fc2: 850 GFLOP/s against 1.4 TFLOP/s for fc1).
+pub const EST_BLK_FLOPS: f64 = 0.3e12;
 
 pub type T = u32;
 
@@ -79,7 +84,7 @@ pub fn residence(k: Kind) -> Residence {
     }
 }
 
-struct TensorDef { name: String, kind: Kind, bytes: u64, external: Option<BufRef>, residence: Option<Residence> }
+struct TensorDef { name: String, kind: Kind, bytes: u64, external: Option<BufRef>, residence: Option<Residence>, view: Option<(T, u64)> }
 
 /// One binding of an op: a byte range of a tensor and how the kernel uses it.
 #[derive(Clone, Copy, Debug)]
@@ -116,7 +121,7 @@ impl Builder {
     pub fn new() -> Builder { Builder::default() }
 
     pub fn tensor(&mut self, name: &str, kind: Kind, bytes: u64) -> T {
-        self.tensors.push(TensorDef { name: name.into(), kind, bytes: bytes.max(4), external: None, residence: None });
+        self.tensors.push(TensorDef { name: name.into(), kind, bytes: bytes.max(4), external: None, residence: None, view: None });
         (self.tensors.len() - 1) as T
     }
 
@@ -129,8 +134,27 @@ impl Builder {
 
     /// A buffer owned elsewhere (weights shared between the programs of several buckets).
     pub fn external(&mut self, name: &str, kind: Kind, buf: BufRef) -> T {
-        self.tensors.push(TensorDef { name: name.into(), kind, bytes: buf.bytes, external: Some(buf), residence: None });
+        self.tensors.push(TensorDef { name: name.into(), kind, bytes: buf.bytes, external: Some(buf), residence: None, view: None });
         (self.tensors.len() - 1) as T
+    }
+
+    /// A view: bytes [off, off + bytes) of another tensor (a window's slice of a batch, a cache slot, one
+    /// head group of a fused projection). It aliases its root: the arena places the root, lifetimes and
+    /// barriers are those of the root's byte ranges, and host reads and writes go to the root.
+    pub fn view(&mut self, name: &str, parent: T, off: u64, bytes: u64) -> Result<T, Error> {
+        let (root, base) = self.root(parent);
+        let pb = self.tensors[parent as usize].bytes;
+        if off % 4 != 0 || off + bytes > pb || bytes == 0 {
+            return Err(Error::Plan(format!("view {name}: {off}+{bytes} outside {} ({pb} bytes)", self.tensors[parent as usize].name)));
+        }
+        let kind = self.tensors[root as usize].kind;
+        self.tensors.push(TensorDef { name: name.into(), kind, bytes, external: None, residence: None, view: Some((root, base + off)) });
+        Ok((self.tensors.len() - 1) as T)
+    }
+
+    /// The root tensor of a view chain and the view's byte offset in it.
+    pub fn root(&self, t: T) -> (T, u64) {
+        match self.tensors[t as usize].view { Some((r, o)) => (r, o), None => (t, 0) }
     }
 
     pub fn bytes(&self, t: T) -> u64 { self.tensors[t as usize].bytes }
@@ -173,7 +197,7 @@ impl Builder {
         let mut last = vec![0usize; self.tensors.len()];
         for (i, op) in self.ops.iter().enumerate() {
             for b in &op.binds {
-                let t = b.t as usize;
+                let t = self.tensors[b.t as usize].view.map(|v| v.0).unwrap_or(b.t) as usize;
                 first[t] = first[t].min(i);
                 last[t] = last[t].max(i);
                 if self.tensors[t].kind == Kind::Intermediate && first[t] == i && b.read && !b.write {
@@ -201,6 +225,7 @@ impl Builder {
         let mut refs: Vec<Option<(BufRef, u64)>> = vec![None; self.tensors.len()];
         let arena = if arena_bytes > 0 { Some(dev.alloc(Residence::Gtt, arena_bytes)?) } else { None };
         for (t, def) in self.tensors.iter().enumerate() {
+            if def.view.is_some() { continue; }
             if let Some(e) = def.external { refs[t] = Some((e, 0)); continue; }
             if def.kind == Kind::Intermediate {
                 if let Some(a) = &arena { refs[t] = Some((Device::handle(a), offsets[t])); }
@@ -211,6 +236,9 @@ impl Builder {
             refs[t] = Some((Device::handle(&b), 0));
             owned.push(b);
         }
+        for t in 0..self.tensors.len() {
+            if let Some((r, o)) = self.tensors[t].view { refs[t] = refs[r as usize].map(|(b, base)| (b, base + o)); }
+        }
         // Unbound bindings (a disabled bias, an unused mode's buffer) each get their own 256-byte range of
         // one dummy buffer, so no two ops ever share bytes through one (sync validation sees them all).
         let unused: usize = self.ops.iter().map(|o| o.kernel.bindings() as usize - o.binds.len()).sum();
@@ -219,9 +247,13 @@ impl Builder {
         {
             let mut i = 0;
             for (t, def) in self.tensors.iter().enumerate() {
-                if def.external.is_none() && def.kind != Kind::Intermediate { owned_index[t] = Some(i); i += 1; }
+                if def.view.is_none() && def.external.is_none() && def.kind != Kind::Intermediate { owned_index[t] = Some(i); i += 1; }
+            }
+            for t in 0..self.tensors.len() {
+                if let Some((r, _)) = self.tensors[t].view { owned_index[t] = owned_index[r as usize]; }
             }
         }
+        let view_off: Vec<u64> = self.tensors.iter().map(|d| d.view.map(|v| v.1).unwrap_or(0)).collect();
         let mut pipes = Vec::with_capacity(n_ops);
         for op in &self.ops { pipes.push(dev.pipeline(op.kernel, &op.entries, op.subgroup)?); }
         // resolved byte ranges per op binding
@@ -237,7 +269,7 @@ impl Builder {
             resolved.push(v);
         }
         let mut prog = Program {
-            ops: self.ops, pipes, resolved, dummy, arena, owned, owned_index, ext: refs, slices: (0..n_ops).map(|i| i..i + 1).collect(),
+            ops: self.ops, pipes, resolved, dummy, arena, owned, owned_index, view_off, ext: refs, slices: (0..n_ops).map(|i| i..i + 1).collect(),
             recording: None, arena_bytes, measured: None, omit_barriers: self.omit_barriers_for_test, barriers: 0,
         };
         prog.record(dev)?;
@@ -254,6 +286,7 @@ pub struct Program {
     arena: Option<Buffer>,
     owned: Vec<Buffer>,
     owned_index: Vec<Option<usize>>,
+    view_off: Vec<u64>,
     ext: Vec<Option<(BufRef, u64)>>,
     /// op index ranges, one per submission
     pub slices: Vec<std::ops::Range<usize>>,
@@ -352,7 +385,7 @@ impl Program {
     }
 
     fn buffer_of(&self, t: T) -> Result<(&Buffer, u64), Error> {
-        if let Some(i) = self.owned_index[t as usize] { return Ok((&self.owned[i], 0)); }
+        if let Some(i) = self.owned_index[t as usize] { return Ok((&self.owned[i], self.view_off[t as usize])); }
         if let (Some(a), Some((_, off))) = (&self.arena, self.ext[t as usize]) {
             if self.ext[t as usize].map(|e| e.0.id) == Some(Device::handle(a).id) { return Ok((a, off)); }
         }

@@ -129,17 +129,33 @@ pub fn tensor_f32(t: &safetensors::tensor::TensorView<'_>) -> Result<Vec<f32>, E
 
 /// Pack named tensors into a blob at `path`. `rule` picks each tensor's format (and may skip it).
 pub fn write(path: &Path, tensors: &[(String, Vec<u64>, Vec<f32>)], rule: impl Fn(&str, &[u64]) -> Option<Format>) -> Result<Vec<Entry>, Error> {
+    let specs: Vec<(String, Vec<u64>)> = tensors.iter().map(|(n, s, _)| (n.clone(), s.clone())).collect();
+    write_with(path, &specs, |i| Ok(tensors[i].2.clone()), rule)
+}
+
+/// The streaming form of `write`: tensor `i` of `specs` is fetched (converted to f32) only when it is
+/// packed, and its packed bytes go straight to disk, so a checkpoint larger than RAM packs in one pass.
+pub fn write_with(path: &Path, specs: &[(String, Vec<u64>)], mut fetch: impl FnMut(usize) -> Result<Vec<f32>, Error>, rule: impl Fn(&str, &[u64]) -> Option<Format>) -> Result<Vec<Entry>, Error> {
+    use std::io::Write;
     let mut entries = Vec::new();
-    let mut datas = Vec::new();
     let mut off = 0u64;
-    for (name, shape, v) in tensors {
-        let Some(f) = rule(name, shape) else { continue };
-        let n: u64 = shape.iter().product();
-        if n as usize != v.len() { return Err(Error::Blob(format!("{name}: shape {shape:?} but {} values", v.len()))); }
-        let (bytes, so) = pack_bytes(f, shape, v)?;
-        entries.push(Entry { name: name.clone(), format: f, shape: shape.clone(), offset: off, len: bytes.len() as u64, scale_offset: so, hash: *blake3::hash(&bytes).as_bytes() });
-        off += (bytes.len() as u64).div_ceil(ALIGN) * ALIGN;
-        datas.push(bytes);
+    let dtmp = path.with_extension("data.tmp");
+    {
+        let mut df = std::io::BufWriter::new(std::fs::File::create(&dtmp)?);
+        for (i, (name, shape)) in specs.iter().enumerate() {
+            let Some(f) = rule(name, shape) else { continue };
+            let v = fetch(i)?;
+            let n: u64 = shape.iter().product();
+            if n as usize != v.len() { return Err(Error::Blob(format!("{name}: shape {shape:?} but {} values", v.len()))); }
+            let (bytes, so) = pack_bytes(f, shape, &v)?;
+            drop(v);
+            entries.push(Entry { name: name.clone(), format: f, shape: shape.clone(), offset: off, len: bytes.len() as u64, scale_offset: so, hash: *blake3::hash(&bytes).as_bytes() });
+            let padded = (bytes.len() as u64).div_ceil(ALIGN) * ALIGN;
+            df.write_all(&bytes)?;
+            df.write_all(&vec![0u8; (padded - bytes.len() as u64) as usize])?;
+            off += padded;
+        }
+        df.flush()?;
     }
     let index = serde_json::Value::Array(entries.iter().map(|e| serde_json::json!({
         "name": e.name, "format": e.format.tag(), "shape": e.shape, "offset": e.offset, "len": e.len,
@@ -157,16 +173,12 @@ pub fn write(path: &Path, tensors: &[(String, Vec<u64>, Vec<f32>)], rule: impl F
     head.resize(data_start as usize, 0);
     let tmp = path.with_extension("tmp");
     {
-        use std::io::Write;
         let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
         f.write_all(&head)?;
-        for d in &datas {
-            f.write_all(d)?;
-            let pad = (d.len() as u64).div_ceil(ALIGN) * ALIGN - d.len() as u64;
-            f.write_all(&vec![0u8; pad as usize])?;
-        }
+        std::io::copy(&mut std::fs::File::open(&dtmp)?, &mut f)?;
         f.flush()?;
     }
+    std::fs::remove_file(&dtmp)?;
     std::fs::rename(&tmp, path)?;
     Ok(entries)
 }
