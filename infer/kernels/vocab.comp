@@ -1,0 +1,140 @@
+#version 460
+// K9 vocab: one workgroup per row of V logits (columns off .. off + V of the row).
+//  1. filters: ids in the suppress list, and per row (params[r] = mask_text, mask_ts, ts_min, ts_max,
+//     suppress_blank) the Whisper timestamp rules; timestamp ids are [TS, V). Suppressed logits are -inf.
+//  2. log-softmax: fixed-tree max, fixed-tree sum of exp(l - max), lse = max + log(sum).
+//  3. TS_RULE: if logsumexp over timestamp logprobs > max text logprob, text is masked and the lse is
+//     recomputed (openai ApplyTimestampRules).
+//  4. top-k ordered by (masked logit descending, id ascending): per-thread sorted lists merged in a
+//     fixed tree. Ordering on the logit, not on the rounded logprob, keeps it equal to logits.argmax.
+// Outputs: top-k ids and logprobs, optional full logprob row, row stats (lse, max logit).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint KMAX = 8;
+layout(constant_id = 1) const bool LOGIT_F32 = false;
+layout(constant_id = 2) const bool WRITE_FULL = false;
+layout(constant_id = 3) const bool TS_RULE = false;
+
+layout(std430, binding = 0) readonly buffer BufL16 { float16_t l16[]; };
+layout(std430, binding = 0) readonly buffer BufL32 { float l32[]; };
+layout(std430, binding = 1) readonly buffer BufSup { uint sup[]; };
+layout(std430, binding = 2) readonly buffer BufRow { uvec4 rowp[]; };   // mask_text, mask_ts, ts_min, ts_max
+layout(std430, binding = 3) writeonly buffer BufIds { uint top_id[]; };
+layout(std430, binding = 4) writeonly buffer BufLp { float top_lp[]; };
+layout(std430, binding = 5) writeonly buffer BufFull { float full[]; };
+layout(std430, binding = 6) writeonly buffer BufStat { vec2 stat[]; };
+
+layout(push_constant) uniform Push {
+    uint V; uint ld; uint off; uint K; uint nsup; uint TS; uint blank0; uint blank1; uint use_blank;
+} p;
+
+const uint WG = 256u;
+shared uint mask[2048];          // suppress bitmap, V <= 65536
+shared float red[WG];
+shared float tv[WG * KMAX];
+shared uint ti[WG * KMAX];
+
+bool better(float a, uint ia, float b, uint ib) { return a > b || (a == b && ia < ib); }
+
+float logit(uint r, uint j, uvec4 rp, bool blank) {
+    if ((mask[j >> 5] & (1u << (j & 31u))) != 0u) return F_NINF;
+    if (blank && (j == p.blank0 || j == p.blank1)) return F_NINF;
+    if (j >= p.TS) {
+        if (rp.y != 0u || j < rp.z || j > rp.w) return F_NINF;
+    } else if (rp.x != 0u) {
+        return F_NINF;
+    }
+    uint i = r * p.ld + p.off + j;
+    return LOGIT_F32 ? l32[i] : float(l16[i]);
+}
+
+float tree_max(float v, uint tid) {
+    red[tid] = v; barrier();
+    TREE_MAX(red, tid, WG)
+    float r = red[0]; barrier();
+    return r;
+}
+float tree_sum(float v, uint tid) {
+    red[tid] = v; barrier();
+    TREE_SUM(red, tid, WG)
+    float r = red[0]; barrier();
+    return r;
+}
+
+float row_lse(uint r, uvec4 rp, bool blank, uint lo, uint hi, uint tid, out float mx) {
+    float m = F_NINF;
+    for (uint j = lo + tid; j < hi; j += WG) m = max(m, logit(r, j, rp, blank));
+    m = tree_max(m, tid);
+    mx = m;
+    if (isinf(m)) return m;
+    precise float s = 0.0;
+    for (uint j = lo + tid; j < hi; j += WG) s = s + exp_acc(logit(r, j, rp, blank) - m);
+    s = tree_sum(s, tid);
+    return m + log_acc(s);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint r = gl_WorkGroupID.x;
+    for (uint w = tid; w < 2048u; w += WG) mask[w] = 0u;
+    barrier();
+    for (uint s = tid; s < p.nsup; s += WG) { uint j = sup[s]; if (j < p.V) atomicOr(mask[j >> 5], 1u << (j & 31u)); }
+    barrier();
+    uvec4 rp = rowp[r];
+    const bool blank = p.use_blank != 0u;
+    float mx;
+    float lse = row_lse(r, rp, blank, 0u, p.V, tid, mx);
+    if (TS_RULE && p.TS < p.V && rp.x == 0u) {
+        float tmx;
+        float ts_lse = row_lse(r, rp, blank, p.TS, p.V, tid, tmx) - lse;
+        float m = F_NINF;
+        for (uint j = tid; j < p.TS; j += WG) m = max(m, logit(r, j, rp, blank));
+        m = tree_max(m, tid);
+        float txt_max = m - lse;
+        if (ts_lse > txt_max) {
+            rp.x = 1u;
+            lse = row_lse(r, rp, blank, 0u, p.V, tid, mx);
+        }
+    }
+    if (WRITE_FULL) {
+        for (uint j = tid; j < p.V; j += WG) full[r * p.V + j] = logit(r, j, rp, blank) - lse;
+    }
+    // per-thread top-k
+    float bv[KMAX];
+    uint bi[KMAX];
+    [[unroll]] for (uint q = 0u; q < KMAX; ++q) { bv[q] = F_NINF; bi[q] = 0xffffffffu; }
+    for (uint j = tid; j < p.V; j += WG) {
+        float v = logit(r, j, rp, blank);
+        if (!better(v, j, bv[KMAX - 1u], bi[KMAX - 1u])) continue;
+        uint q = KMAX - 1u;
+        while (q > 0u && better(v, j, bv[q - 1u], bi[q - 1u])) { bv[q] = bv[q - 1u]; bi[q] = bi[q - 1u]; --q; }
+        bv[q] = v; bi[q] = j;
+    }
+    [[unroll]] for (uint q = 0u; q < KMAX; ++q) { tv[tid * KMAX + q] = bv[q]; ti[tid * KMAX + q] = bi[q]; }
+    barrier();
+    for (uint s = WG / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            uint a = tid * KMAX, b = (tid + s) * KMAX, ia = 0u, ib = 0u;
+            float ov[KMAX]; uint oi[KMAX];
+            [[unroll]] for (uint q = 0u; q < KMAX; ++q) {
+                bool takeA;
+                if (ia >= KMAX) takeA = false;
+                else if (ib >= KMAX) takeA = true;
+                else takeA = better(tv[a + ia], ti[a + ia], tv[b + ib], ti[b + ib]);
+                if (takeA) { ov[q] = tv[a + ia]; oi[q] = ti[a + ia]; ++ia; }
+                else { ov[q] = tv[b + ib]; oi[q] = ti[b + ib]; ++ib; }
+            }
+            [[unroll]] for (uint q = 0u; q < KMAX; ++q) { tv[a + q] = ov[q]; ti[a + q] = oi[q]; }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        for (uint q = 0u; q < p.K && q < KMAX; ++q) {
+            top_id[r * p.K + q] = ti[q];
+            top_lp[r * p.K + q] = tv[q] - lse;
+        }
+        stat[r] = vec2(lse, mx);
+    }
+}

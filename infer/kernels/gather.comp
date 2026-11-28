@@ -1,0 +1,50 @@
+#version 460
+// K10 gather, exact data movement (no arithmetic except the optional positional add of EMBED).
+//   0 EMBED      out[r, c] = table[ids[r], c] (+ pos[positions[r], c]); f16 tables.
+//   1 KVWRITE    cache[(slot[r] * CTX + pos[r]) * W + c] = src[r * lds + c] (f16).
+//   2 INDREORDER dst[r, t] = src[parent[r], t] for t < pos[r], slot[r] at t = pos[r], 0 after: the beam
+//                indirection table, so a reorder never copies KV.
+//   3 ROWGATHER  out[r, c] = in[idx[r] * lds + c] on 32-bit words: any dtype, bit exact.
+// Every per-row index comes from a mapped params buffer written before submit, never from the commands.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const bool HAS_POS = false;
+layout(constant_id = 2) const bool OUT_F32 = false;
+
+layout(std430, binding = 0) readonly buffer BufS16 { float16_t s16[]; };
+layout(std430, binding = 0) readonly buffer BufSU { uint su[]; };
+layout(std430, binding = 1) writeonly buffer BufD16 { float16_t d16[]; };
+layout(std430, binding = 1) writeonly buffer BufD32 { float d32[]; };
+layout(std430, binding = 1) writeonly buffer BufDU { uint du[]; };
+layout(std430, binding = 2) readonly buffer BufA { uint ia[]; };     // ids / slot / idx
+layout(std430, binding = 3) readonly buffer BufB { uint ib[]; };     // positions
+layout(std430, binding = 4) readonly buffer BufC { uint ic[]; };     // parent
+layout(std430, binding = 5) readonly buffer BufPos { float16_t pos[]; };
+
+layout(push_constant) uniform Push { uint R; uint W; uint CTX; uint lds; uint ldd; } p;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u;
+    const uint W = MODE == 2u ? p.CTX : p.W;
+    if (gid >= p.R * W) return;
+    const uint r = gid / W, c = gid % W;
+    if (MODE == 0u) {
+        precise float v = float(s16[ia[r] * p.W + c]);
+        if (HAS_POS) v = v + float(pos[ib[r] * p.W + c]);
+        uint o = r * p.ldd + c;
+        if (OUT_F32) d32[o] = v; else d16[o] = float16_t(v);
+    } else if (MODE == 1u) {
+        d16[(ia[r] * p.CTX + ib[r]) * p.W + c] = s16[r * p.lds + c];
+    } else if (MODE == 2u) {
+        const uint t = c;
+        uint v = 0u;
+        if (t < ib[r]) v = su[ic[r] * p.CTX + t];
+        else if (t == ib[r]) v = ia[r];
+        du[r * p.CTX + t] = v;
+    } else {
+        du[r * p.ldd + c] = su[ia[r] * p.lds + c];
+    }
+}

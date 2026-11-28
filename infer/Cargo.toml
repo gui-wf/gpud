@@ -1,0 +1,24 @@
+[package]
+name = "spirivia-infer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Spirivia's own Vulkan inference runtime: kernel library, device layer, static programs"
+
+[dependencies]
+ash = "0.38"
+blake3 = "1"
+memmap2 = "0.9"
+thiserror = { workspace = true }
+half = "2"
+libm = "0.2"
+libc = "0.2"
+safetensors = "0.4"
+serde_json = { workspace = true }
+
+[build-dependencies]
+blake3 = "1"
+
+[[bin]]
+name = "spirivia-infer"
+path = "src/bin/infer.rs"

@@ -1,0 +1,68 @@
+#version 460
+// K12 pool, every reduction a strided per-thread sequential sum plus the fixed WG tree.
+//   0 STATS    one workgroup per (channel, batch): mean and std over T of x[b, c, t] (strides), the
+//              variance divided by T - UNBIASED, std = sqrt(var + eps); out[b, c] = mean, out[b, C + c] = std.
+//   1 MEANMASK one workgroup per (channel, batch): mean of x[b, t, c] over t < len[b].
+//   2 L2       one workgroup per row: x / max(||x||, eps) (torch F.normalize).
+//   3 SIGMOID  elementwise.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const bool IN_F32 = false;
+layout(constant_id = 2) const bool OUT_F32 = true;
+layout(constant_id = 3) const uint UNBIASED = 1;
+
+layout(std430, binding = 0) readonly buffer BufI16 { float16_t x16[]; };
+layout(std430, binding = 0) readonly buffer BufI32 { float x32[]; };
+layout(std430, binding = 1) writeonly buffer BufO16 { float16_t o16[]; };
+layout(std430, binding = 1) writeonly buffer BufO32 { float o32[]; };
+layout(std430, binding = 2) readonly buffer BufLen { uint len[]; };
+
+layout(push_constant) uniform Push { uint B; uint C; uint T; uint sc; uint st; uint sb; uint n; float eps; } p;
+
+shared float red[256];
+
+float ld(uint i) { return IN_F32 ? x32[i] : float(x16[i]); }
+void st(uint i, float v) { if (OUT_F32) o32[i] = v; else o16[i] = float16_t(v); }
+
+float wsum(float v, uint tid) {
+    red[tid] = v; barrier();
+    TREE_SUM(red, tid, 256u)
+    float r = red[0]; barrier();
+    return r;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    if (MODE == 3u) {
+        uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u;
+        if (gid < p.n) st(gid, sigmoid_acc(ld(gid)));
+        return;
+    }
+    const uint c = gl_WorkGroupID.x;
+    const uint b = gl_WorkGroupID.y;
+    if (MODE == 2u) {
+        const uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        if (row >= p.B) return;
+        precise float s = 0.0;
+        for (uint i = tid; i < p.C; i += 256u) { float v = ld(row * p.C + i); s = fma(v, v, s); }
+        float nrm = max(sqrt_acc(wsum(s, tid)), p.eps);
+        for (uint i = tid; i < p.C; i += 256u) st(row * p.C + i, div_acc(ld(row * p.C + i), nrm));
+        return;
+    }
+    if (c >= p.C || b >= p.B) return;
+    const uint T = MODE == 1u ? min(len[b], p.T) : p.T;
+    precise float s = 0.0;
+    for (uint t = tid; t < T; t += 256u) s = s + ld(b * p.sb + c * p.sc + t * p.st);
+    const float mean = T > 0u ? div_acc(wsum(s, tid), float(T)) : 0.0;
+    if (MODE == 1u) { if (tid == 0u) st(b * p.C + c, mean); return; }
+    precise float v = 0.0;
+    for (uint t = tid; t < T; t += 256u) { precise float d = ld(b * p.sb + c * p.sc + t * p.st) - mean; v = fma(d, d, v); }
+    const float var = div_acc(wsum(v, tid), float(T - UNBIASED));
+    if (tid == 0u) {
+        st(b * 2u * p.C + c, mean);
+        st(b * 2u * p.C + p.C + c, sqrt_acc(var + p.eps));
+    }
+}

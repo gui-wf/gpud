@@ -1,0 +1,32 @@
+#version 460
+// K11 lstm_cell: PyTorch gate order (i, f, g, o) from pre-activations z[r, 4H] (the sum of the input and
+// recurrent K3 products, bias included): c' = f * c + i * g, h' = o * tanh(c'). c stays f32.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const bool H_F32 = false;
+
+layout(std430, binding = 0) readonly buffer BufZ { float z[]; };
+layout(std430, binding = 1) readonly buffer BufC { float cprev[]; };
+layout(std430, binding = 2) writeonly buffer BufH16 { float16_t h16[]; };
+layout(std430, binding = 2) writeonly buffer BufH32 { float h32[]; };
+layout(std430, binding = 3) writeonly buffer BufCo { float cnext[]; };
+
+layout(push_constant) uniform Push { uint R; uint H; uint ldz; } p;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= p.R * p.H) return;
+    const uint r = gid / p.H, j = gid % p.H;
+    const uint zb = r * p.ldz;
+    float ig = sigmoid_acc(z[zb + j]);
+    float fg = sigmoid_acc(z[zb + p.H + j]);
+    float gg = tanh_acc(z[zb + 2u * p.H + j]);
+    float og = sigmoid_acc(z[zb + 3u * p.H + j]);
+    precise float ig_gg = ig * gg;
+    precise float c = fma(fg, cprev[gid], ig_gg);
+    precise float h = og * tanh_acc(c);
+    cnext[gid] = c;
+    if (H_F32) h32[gid] = h; else h16[gid] = float16_t(h);
+}

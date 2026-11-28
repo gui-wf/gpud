@@ -1,0 +1,89 @@
+#version 460
+// K5b attn_relpos: Transformer-XL relative-position attention (NeMo RelPositionMultiHeadAttention):
+// score(i, j) = ((q_i + u_h) . k_j + (q_i + v_h) . p[P0 + i * PI + j * PJ]) * scale, with an optional
+// local window |i - j| <= WIN (WIN = 0: full). Same flash loop and the same masking rule as K5a: keys
+// outside the length or window are never visited; a row with no visible key outputs exact zeros (what
+// NeMo's masked_fill(0) produces). The position table p is [P, H, D] addressed by p_st / p_sh.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint D = 64;
+layout(constant_id = 2) const uint KC = 32;
+layout(constant_id = 3) const bool OUT_F32 = false;
+layout(constant_id = 4) const bool HAS_KLEN = false;
+
+layout(std430, binding = 0) readonly buffer BufQ { float16_t q[]; };
+layout(std430, binding = 1) readonly buffer BufK { float16_t k[]; };
+layout(std430, binding = 2) readonly buffer BufV { float16_t v[]; };
+layout(std430, binding = 3) readonly buffer BufP { float16_t pe[]; };
+layout(std430, binding = 4) writeonly buffer BufO16 { float16_t o16[]; };
+layout(std430, binding = 4) writeonly buffer BufO32 { float o32[]; };
+layout(std430, binding = 5) readonly buffer BufU { float ub[]; };
+layout(std430, binding = 6) readonly buffer BufVb { float vb[]; };
+layout(std430, binding = 7) readonly buffer BufLen { uint klen[]; };
+
+layout(push_constant) uniform Push {
+    uint T;
+    uint q_st; uint q_sh; uint q_sb;
+    uint k_st; uint k_sh; uint k_sb;
+    uint v_st; uint v_sh; uint v_sb;
+    uint o_st; uint o_sh; uint o_sb;
+    uint p_st; uint p_sh;
+    int P0; int PI; int PJ;
+    uint WIN;
+    float scale;
+} p;
+
+void main() {
+    const uint WG = gl_WorkGroupSize.x;
+    const uint i = gl_WorkGroupID.x * WG + gl_LocalInvocationID.x;
+    const uint h = gl_WorkGroupID.y;
+    const uint b = gl_WorkGroupID.z;
+    const uint L = HAS_KLEN ? min(klen[b], p.T) : p.T;
+    if (i >= p.T) return;
+
+    float qu[D];
+    float qv[D];
+    float ov[D];
+    [[unroll]] for (uint d = 0u; d < D; ++d) {
+        float qd = float(q[b * p.q_sb + h * p.q_sh + i * p.q_st + d]);
+        qu[d] = qd + ub[h * D + d];
+        qv[d] = qd + vb[h * D + d];
+        ov[d] = 0.0;
+    }
+    uint jlo = 0u, jhi = L;
+    if (p.WIN > 0u) { jlo = i > p.WIN ? i - p.WIN : 0u; jhi = min(L, i + p.WIN + 1u); }
+    float m = F_NINF;
+    float l = 0.0;
+    if (i < L) {
+        for (uint j = jlo; j < jhi; ++j) {
+            precise float ac = 0.0;
+            precise float bd = 0.0;
+            const uint kb = b * p.k_sb + h * p.k_sh + j * p.k_st;
+            const int pidx = p.P0 + int(i) * p.PI + int(j) * p.PJ;
+            const uint pb = uint(pidx) * p.p_st + h * p.p_sh;
+            [[unroll]] for (uint d = 0u; d < D; ++d) {
+                ac = fma(qu[d], float(k[kb + d]), ac);
+                bd = fma(qv[d], float(pe[pb + d]), bd);
+            }
+            precise float s = (ac + bd) * p.scale;
+            const uint vbase = b * p.v_sb + h * p.v_sh + j * p.v_st;
+            if (s > m) {
+                precise float corr = exp_acc(m - s);
+                l = fma(l, corr, 1.0);
+                [[unroll]] for (uint d = 0u; d < D; ++d) ov[d] = fma(ov[d], corr, float(v[vbase + d]));
+                m = s;
+            } else {
+                precise float e = exp_acc(s - m);
+                l = l + e;
+                [[unroll]] for (uint d = 0u; d < D; ++d) ov[d] = fma(e, float(v[vbase + d]), ov[d]);
+            }
+        }
+    }
+    [[unroll]] for (uint d = 0u; d < D; ++d) {
+        float y = l > 0.0 ? div_acc(ov[d], l) : 0.0;
+        uint oi = b * p.o_sb + h * p.o_sh + i * p.o_st + d;
+        if (OUT_F32) o32[oi] = y; else o16[oi] = float16_t(y);
+    }
+}

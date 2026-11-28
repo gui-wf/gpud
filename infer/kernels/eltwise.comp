@@ -1,0 +1,63 @@
+#version 460
+// Elementwise (an addition to K1-K13, see report): the own math functions as standalone ops, so T0
+// can test exp/log/erf/tanh/sin/cos/activations directly, plus the small glue the programs need.
+//   OP 0..10  unary: exp, log, erf, tanh, sin, cos, gelu_erf, silu, sigmoid, relu, gelu_tanh
+//   OP 11     convert (copy through f32: f16 <-> f32)
+//   OP 20     add, 21 mul (a, b same shape)
+//   OP 22     GLU over rows of 2 * cols: out[r, c] = a[r, c] * sigmoid(a[r, cols + c])
+//   OP 30     2-D strided copy: out[i * os0 + j * os1] = a[i * is0 + j * is1], i < rows, j < cols
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint OP = 0;
+layout(constant_id = 1) const bool IN_F32 = true;
+layout(constant_id = 2) const bool OUT_F32 = true;
+
+layout(std430, binding = 0) readonly buffer BufA16 { float16_t a16[]; };
+layout(std430, binding = 0) readonly buffer BufA32 { float a32[]; };
+layout(std430, binding = 1) readonly buffer BufB16 { float16_t b16[]; };
+layout(std430, binding = 1) readonly buffer BufB32 { float b32[]; };
+layout(std430, binding = 2) writeonly buffer BufO16 { float16_t o16[]; };
+layout(std430, binding = 2) writeonly buffer BufO32 { float o32[]; };
+
+layout(push_constant) uniform Push { uint n; uint rows; uint cols; uint is0; uint is1; uint os0; uint os1; } p;
+
+float lda(uint i) { return IN_F32 ? a32[i] : float(a16[i]); }
+float ldb(uint i) { return IN_F32 ? b32[i] : float(b16[i]); }
+void st(uint i, float v) { if (OUT_F32) o32[i] = v; else o16[i] = float16_t(v); }
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u;
+    if (OP == 22u) {
+        if (gid >= p.rows * p.cols) return;
+        uint r = gid / p.cols, c = gid % p.cols;
+        precise float y = lda(r * 2u * p.cols + c) * sigmoid_acc(lda(r * 2u * p.cols + p.cols + c));
+        st(gid, y);
+        return;
+    }
+    if (OP == 30u) {
+        if (gid >= p.rows * p.cols) return;
+        uint i = gid / p.cols, j = gid % p.cols;
+        st(i * p.os0 + j * p.os1, lda(i * p.is0 + j * p.is1));
+        return;
+    }
+    if (gid >= p.n) return;
+    float x = lda(gid);
+    float y;
+    if (OP == 0u) y = exp_acc(x);
+    else if (OP == 1u) y = log_acc(x);
+    else if (OP == 2u) y = erf_acc(x);
+    else if (OP == 3u) y = tanh_acc(x);
+    else if (OP == 4u) y = sin_acc(x);
+    else if (OP == 5u) y = cos_acc(x);
+    else if (OP == 6u) y = act_apply(ACT_GELU_ERF, x);
+    else if (OP == 7u) y = act_apply(ACT_SILU, x);
+    else if (OP == 8u) y = sigmoid_acc(x);
+    else if (OP == 9u) y = max(x, 0.0);
+    else if (OP == 10u) y = act_apply(ACT_GELU_TANH, x);
+    else if (OP == 20u) { precise float t = x + ldb(gid); y = t; }
+    else if (OP == 21u) { precise float t = x * ldb(gid); y = t; }
+    else y = x;
+    st(gid, y);
+}

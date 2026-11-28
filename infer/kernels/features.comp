@@ -1,0 +1,147 @@
+#version 460
+// K8 features, all f32. The DFT and the mel product are not here: they are K2 GEMMs in f32 against
+// fixed bases computed on the host in f64 (rounded once to f32). The modes:
+//   0 FRAME   one workgroup per frame: samples f*HOP + i - off (zero or reflect pad), * scale, optional
+//             DC removal (fixed tree mean), optional preemphasis inside the frame (Kaldi: x[i] - c x[i-1],
+//             x[-1] = x[0], product rounded before the subtraction as torch does), window of length L,
+//             zero-padded to NFFT.
+//   1 POWER   re^2 + im^2 from a DFT row laid out [re(0..NB), im(0..NB)].
+//   2 LOG     log(max(x + guard, floor)) * mul (Whisper: log10 via mul = 1/ln 10; Kaldi; NeMo guard 2^-24).
+//   3 GMAX    one workgroup: max over n elements (exact) into out[0].
+//   4 WNORM   Whisper: (max(x, gmax - 8) + 4) / 4, gmax from aux[0].
+//   5 PREEMPH whole-signal preemphasis (NeMo): y[0] = x[0], y[t] = x[t] - c x[t-1].
+//   6 COLNORM one workgroup per column over the first `valid` rows: KIND 0 subtracts the mean (CMN,
+//             WeSpeaker); KIND 1 NeMo per_feature: (x - mean) / (sqrt(sum (x - mean)^2 / (n - 1)) + eps).
+//             Rows at or past `valid` are written as +0.0.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const uint PAD = 0;
+layout(constant_id = 2) const bool REMOVE_DC = false;
+layout(constant_id = 3) const uint KIND = 0;
+
+layout(std430, binding = 0) readonly buffer BufI { float x[]; };
+layout(std430, binding = 1) readonly buffer BufAux { float aux[]; };
+layout(std430, binding = 2) writeonly buffer BufO { float o[]; };
+
+layout(push_constant) uniform Push {
+    uint n; uint F; uint NFFT; uint L; uint HOP; int off; uint NB; uint ld; uint cols; uint valid;
+    float scale; float c; float guard; float floor_; float mul; float eps;
+} p;
+
+shared float fr[1024];
+shared float fr2[1024];
+shared float red[256];
+
+float sample_at(int s) {
+    int N = int(p.n);
+    if (PAD == 1u) {
+        if (s < 0) s = -s;
+        if (s >= N) s = 2 * (N - 1) - s;
+        s = clamp(s, 0, N - 1);
+    } else if (s < 0 || s >= N) {
+        return 0.0;
+    }
+    return x[uint(s)];
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u;
+    if (MODE == 0u) {
+        const uint f = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        if (f >= p.F) return;
+        for (uint i = tid; i < p.L; i += 256u) fr[i] = sample_at(int(f * p.HOP + i) - p.off) * p.scale;
+        barrier();
+        if (REMOVE_DC) {
+            precise float s = 0.0;
+            for (uint i = tid; i < p.L; i += 256u) s = s + fr[i];
+            red[tid] = s;
+            barrier();
+            TREE_SUM(red, tid, 256u)
+            const float mean = div_acc(red[0], float(p.L));
+            for (uint i = tid; i < p.L; i += 256u) fr[i] = fr[i] - mean;
+            barrier();
+        }
+        if (p.c != 0.0) {
+            for (uint i = tid; i < p.L; i += 256u) {
+                precise float t = p.c * fr[i == 0u ? 0u : i - 1u];
+                fr2[i] = fr[i] - t;
+            }
+            barrier();
+            for (uint i = tid; i < p.L; i += 256u) fr[i] = fr2[i];
+            barrier();
+        }
+        for (uint i = tid; i < p.NFFT; i += 256u) o[f * p.NFFT + i] = i < p.L ? fr[i] * aux[i] : 0.0;
+        return;
+    }
+    if (MODE == 1u) {
+        if (gid >= p.F * p.NB) return;
+        uint f = gid / p.NB, b = gid % p.NB;
+        float re = x[f * p.ld + b], im = x[f * p.ld + p.NB + b];
+        precise float ii = im * im;
+        o[gid] = fma(re, re, ii);
+        return;
+    }
+    if (MODE == 2u) {
+        if (gid >= p.n) return;
+        precise float v = x[gid] + p.guard;
+        o[gid] = log_acc(max(v, p.floor_)) * p.mul;
+        return;
+    }
+    if (MODE == 3u) {
+        float m = F_NINF;
+        for (uint i = tid; i < p.n; i += 256u) m = max(m, x[i]);
+        red[tid] = m;
+        barrier();
+        TREE_MAX(red, tid, 256u)
+        if (tid == 0u) o[0] = red[0];
+        return;
+    }
+    if (MODE == 4u) {
+        if (gid >= p.n) return;
+        precise float v = max(x[gid], aux[0] - 8.0) + 4.0;
+        o[gid] = v * 0.25;
+        return;
+    }
+    if (MODE == 5u) {
+        if (gid >= p.n) return;
+        if (gid == 0u) { o[0] = x[0]; return; }
+        precise float t = p.c * x[gid - 1u];
+        o[gid] = x[gid] - t;
+        return;
+    }
+    if (MODE == 6u) {
+        const uint col = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        if (col >= p.cols) return;
+        const uint nv = min(p.valid, p.F);
+        precise float s = 0.0;
+        for (uint r = tid; r < nv; r += 256u) s = s + x[r * p.ld + col];
+        red[tid] = s;
+        barrier();
+        TREE_SUM(red, tid, 256u)
+        const float mean = nv > 0u ? div_acc(red[0], float(nv)) : 0.0;
+        barrier();
+        float inv_den = 1.0;
+        float den = 1.0;
+        if (KIND == 1u) {
+            precise float v = 0.0;
+            for (uint r = tid; r < nv; r += 256u) { precise float d = x[r * p.ld + col] - mean; v = fma(d, d, v); }
+            red[tid] = v;
+            barrier();
+            TREE_SUM(red, tid, 256u)
+            den = sqrt_acc(div_acc(red[0], float(nv) - 1.0)) + p.eps;
+        }
+        for (uint r = tid; r < p.F; r += 256u) {
+            float y = 0.0;
+            if (r < nv) {
+                precise float d = x[r * p.ld + col] - mean;
+                y = KIND == 1u ? div_acc(d, den) : d;
+            }
+            o[r * p.ld + col] = y;
+        }
+        return;
+    }
+}

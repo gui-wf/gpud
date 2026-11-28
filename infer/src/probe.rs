@@ -1,0 +1,182 @@
+//! Warm-up behaviour battery (graft 3). One fixed input per kernel family (and per mode that has its
+//! own code path), run as one program; each family's outputs are hashed. The battery's own `Backend`
+//! is derived from the pipelines it used exactly like a model's. At warm-up:
+//! - no record for this Backend yet: the digests are recorded;
+//! - same Backend, same digests: serve;
+//! - same Backend, different digests: something that decides bits is missing from the key (or the
+//!   device is misbehaving). The worker refuses to serve (`Error::ProbeMismatch`).
+
+use crate::backend::Backend;
+use crate::ops::{self, GemmKernel};
+use crate::plan::{Builder, Kind, T};
+use crate::vk::*;
+use crate::{Error, f16_bits};
+use std::path::Path;
+
+pub struct Report {
+    pub families: Vec<(String, [u8; 32])>,
+    pub digest: [u8; 32],
+    pub backend: Backend,
+    pub gpu_s: f64,
+    pub max_slice_ms: f64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Gate { Recorded, Matched }
+
+struct Gen(u64);
+impl Gen {
+    fn next(&mut self) -> u64 { self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15); let mut z = self.0; z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9); z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb); z ^ (z >> 31) }
+    fn sym(&mut self) -> f32 { ((self.next() >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) as f32 }
+    fn f16(&mut self, n: usize, s: f32) -> Vec<u8> { (0..n).flat_map(|_| f16_bits(self.sym() * s).to_le_bytes()).collect() }
+    fn f32(&mut self, n: usize, s: f32) -> Vec<u8> { (0..n).flat_map(|_| (self.sym() * s).to_le_bytes()).collect() }
+}
+fn u32b(v: &[u32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
+
+struct Bat { b: Builder, inputs: Vec<(T, Vec<u8>)>, outs: Vec<(String, T)>, g: Gen }
+impl Bat {
+    fn inp(&mut self, name: &str, d: Vec<u8>) -> T { let t = self.b.tensor(name, Kind::Input, d.len() as u64); self.inputs.push((t, d)); t }
+    fn in16(&mut self, name: &str, n: usize, sc: f32) -> T { let d = self.g.f16(n, sc); self.inp(name, d) }
+    fn in32(&mut self, name: &str, n: usize, sc: f32) -> T { let d = self.g.f32(n, sc); self.inp(name, d) }
+    fn out(&mut self, fam: &str, bytes: u64) -> T { let t = self.b.tensor(fam, Kind::Output, bytes); self.outs.push((fam.into(), t)); t }
+}
+
+fn build(coopmat: bool) -> Result<Bat, Error> {
+    let mut s = Bat { b: Builder::new(), inputs: vec![], outs: vec![], g: Gen(0x5eed_0f_ba77e7) };
+    // eltwise: every unary op over one shared input containing specials
+    let mut xs: Vec<f32> = (0..1024).map(|i| (i as f32 - 512.0) * 0.173).collect();
+    xs.extend([0.0, -0.0, f32::from_bits(1), 1e-30, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 88.7]);
+    let n = xs.len() as u32;
+    let tx = s.inp("x", xs.iter().flat_map(|v| v.to_le_bytes()).collect());
+    for op in 0u32..=10 {
+        let to = s.out(&format!("eltwise.op{op}"), n as u64 * 4);
+        ops::eltwise(&mut s.b, "elt", EltwiseSpec { OP: op, IN_F32: true, OUT_F32: true }, EltwisePush { n, ..Default::default() }, tx, None, to)?;
+    }
+    // K1 / K2 / K3
+    let (m, nn, k) = (40u32, 48u32, 96u32);
+    let ta = s.in16("a", (m * k) as usize, 1.0);
+    let tw = s.in16("w", (nn * k) as usize, 0.1);
+    let tb = s.in32("bias", nn as usize, 0.2);
+    let gp = GemmFmaPush { M: m, N: nn, K: k, lda: k, ldb: k, ldc: nn, ldr: nn, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 };
+    let to = s.out("gemm_fma", (m * nn * 4) as u64);
+    ops::gemm(&mut s.b, "k2", GemmKernel::Fma(GemmFmaSpec { TM: 2, TN: 2, PARTS: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: false, B_F32: false }), gp, 1, ta, tw, to, Some(tb), None)?;
+    if coopmat {
+        let to = s.out("gemm_wmma", (m * nn * 4) as u64);
+        ops::gemm(&mut s.b, "k1", GemmKernel::Wmma(GemmWmmaSpec { WG_X: 64, SG: 32, WM: 2, WN: 2, PARTS: 2, ACT: 2, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, B_TILED: false }), gp, 1, ta, tw, to, Some(tb), None)?;
+    }
+    let to = s.out("gemv_rows", (4 * nn * 4) as u64);
+    ops::gemv(&mut s.b, "k3", GemvRowsSpec { WG_X: 128, SG: 64, RMAX: 8, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: false },
+        GemvRowsPush { R: 4, N: nn, K: k, ldx: k, ldy: nn, ldr: 0, alpha: 1.0 }, ta, tw, to, None, None, None)?;
+    // K4
+    let tg = s.in32("gamma", k as usize, 1.0);
+    let tbeta = s.in32("beta", k as usize, 0.2);
+    let to = s.out("norm", (m * k * 4) as u64);
+    ops::norm(&mut s.b, "k4", NormSpec { WG_X: 256, MODE: 0, IN_F32: false, OUT_F32: true }, NormPush { rows: m, W: k, ldi: k, ldo: k, gridx: 0, eps: 1e-5 }, ta, to, Some(tg), Some(tbeta))?;
+    // K5a/b/c/d on one q/k/v set: [t, h=1, d=64]
+    let (t, d) = (24u32, 64u32);
+    let tq = s.in16("q", (t * d) as usize, 1.0);
+    let tk = s.in16("k", (t * d) as usize, 1.0);
+    let tv = s.in16("v", (t * d) as usize, 1.0);
+    let to = s.out("attn_bidir", (t * d * 4) as u64);
+    ops::attn_bidir(&mut s.b, "k5a", AttnBidirSpec { WG_X: 64, D: d, KC: 32, OUT_F32: true, HAS_KLEN: false },
+        AttnBidirPush { Tq: t, Tk: t, q_st: d, q_sh: 0, q_sb: 0, k_st: d, k_sh: 0, k_sb: 0, v_st: d, v_sh: 0, v_sb: 0, o_st: d, o_sh: 0, o_sb: 0, scale: 0.125 }, 1, 1, tq, tk, tv, to, None)?;
+    let tp = s.in16("pe", ((2 * t - 1) * d) as usize, 1.0);
+    let tu = s.in32("u", d as usize, 0.3);
+    let to = s.out("attn_relpos", (t * d * 4) as u64);
+    ops::attn_relpos(&mut s.b, "k5b", AttnRelposSpec { WG_X: 64, D: d, KC: 32, OUT_F32: true, HAS_KLEN: false },
+        AttnRelposPush { T: t, q_st: d, q_sh: 0, q_sb: 0, k_st: d, k_sh: 0, k_sb: 0, v_st: d, v_sh: 0, v_sb: 0, o_st: d, o_sh: 0, o_sb: 0, p_st: d, p_sh: 0, P0: t as i32 - 1, PI: -1, PJ: 1, WIN: 4, scale: 0.125 },
+        1, 1, 2 * t - 1, tq, tk, tv, tp, to, tu, tu, None)?;
+    let tl = s.inp("rowlen", u32b(&[24, 9]));
+    let ti = s.inp("ind", u32b(&(0..2 * t).map(|i| (i % 3 == 0) as u32 * 0).collect::<Vec<_>>()));
+    let to = s.out("attn_cached", (2 * d * 4) as u64);
+    ops::attn_cached(&mut s.b, "k5c", AttnCachedSpec { WG_X: 64, D: d, CH: 8, MAXCH: 4, OUT_F32: true }, AttnCachedPush { H: 1, CTX: t, q_st: d, o_st: d, scale: 0.125 }, 2, 1, tq, tk, tv, to, tl, ti)?;
+    let twin = s.inp("win", u32b(&[0, 0]));
+    let to = s.out("attn_cross", (2 * d * 4) as u64);
+    ops::attn_cross(&mut s.b, "k5d", AttnCrossSpec { WG_X: 64, D: d, CH: 8, MAXCH: 4, OUT_F32: true }, AttnCrossPush { H: 1, Tk: t, q_st: d, o_st: d, scale: 0.125 }, 2, 1, tq, tk, tv, to, twin)?;
+    // K6 direct (dw k9) and K7 direct (3x3 s2, residual relu)
+    let tc = s.in16("cx", 4 * 40, 1.0);
+    let tcw = s.in16("cw", 4 * 9, 0.3);
+    let to = s.out("conv1d", (4 * 40 * 4) as u64);
+    ops::conv1d(&mut s.b, "k6", Conv1dSpec { MODE: 0, ACT: 2, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: false, OUT_F32: true },
+        Conv1dPush { B: 1, Cin: 4, T: 40, Cout: 4, Tout: 40, KS: 9, S: 1, P: 4, DIL: 1, G: 4, i_sc: 40, i_st: 1, i_sb: 160, o_sc: 40, o_st: 1, o_sb: 160, alpha: 1.0 }, tc, Some(tcw), to, None, None)?;
+    let t2 = s.in16("c2x", 2 * 8 * 8, 1.0);
+    let t2w = s.in16("c2w", 3 * 2 * 9, 0.3);
+    let t2b = s.in32("c2b", 3, 0.1);
+    let to = s.out("conv2d", (3 * 4 * 4 * 4) as u64);
+    ops::conv2d(&mut s.b, "k7", Conv2dSpec { MODE: 0, ACT: 3, HAS_BIAS: true, HAS_RES: false, RES_FIRST: true, IN_F32: false, OUT_F32: true },
+        Conv2dPush { B: 1, Cin: 2, H: 8, W: 8, Cout: 3, Ho: 4, Wo: 4, KH: 3, KW: 3, SY: 2, SX: 2, PY: 1, PX: 1, G: 1, alpha: 1.0 }, t2, Some(t2w), to, Some(t2b), None)?;
+    // K8: framing (Kaldi path: DC, preemph) and log
+    let ts = s.in32("samples", 1200, 0.5);
+    let twnd = s.in32("window", 400, 1.0);
+    let to = s.out("features.frame", (5 * 512 * 4) as u64);
+    ops::features(&mut s.b, "k8", FeaturesSpec { MODE: 0, PAD: 0, REMOVE_DC: true, KIND: 0 }, FeaturesPush { n: 1200, F: 5, NFFT: 512, L: 400, HOP: 160, off: 0, scale: 32768.0, c: 0.97, ..Default::default() }, ts, Some(twnd), to)?;
+    let to = s.out("features.log", 1200 * 4);
+    ops::features(&mut s.b, "k8log", FeaturesSpec { MODE: 2, ..Default::default() }, FeaturesPush { n: 1200, guard: 0.0, floor_: 1e-10, mul: 0.4342945, ..Default::default() }, ts, None, to)?;
+    // K9 (with the timestamp rule)
+    let v = 600u32;
+    let tlg = s.in32("logits", 2 * v as usize, 6.0);
+    let tsup = s.inp("sup", u32b(&[1, 2, 3]));
+    let trp = s.inp("rowp", u32b(&[0, 0, 500, 599, 0, 0, 500, 550]));
+    let (oi, ol, ost) = (s.out("vocab.ids", 2 * 5 * 4), s.out("vocab.lp", 2 * 5 * 4), s.out("vocab.stat", 2 * 8));
+    ops::vocab(&mut s.b, "k9", VocabSpec { KMAX: 8, LOGIT_F32: true, WRITE_FULL: false, TS_RULE: true }, VocabPush { V: v, ld: v, off: 0, K: 5, nsup: 3, TS: 500, blank0: 7, blank1: 8, use_blank: 1 }, 2, tlg, tsup, trp, oi, ol, None, ost)?;
+    // K10 embed + pos
+    let tids = s.inp("ids", u32b(&[3, 1, 4, 1]));
+    let to = s.out("gather.embed", (4 * k * 2) as u64);
+    ops::gather(&mut s.b, "k10", GatherSpec { MODE: 0, HAS_POS: true, OUT_F32: false }, GatherPush { R: 4, W: k, CTX: 8, lds: 0, ldd: k }, tw, to, tids, Some(tids), None, Some(tw), nn as u64, 0)?;
+    // K11
+    let tz = s.in32("z", 2 * 4 * 64, 3.0);
+    let tcp = s.in32("cprev", 2 * 64, 1.0);
+    let (oh, oc) = (s.out("lstm.h", 2 * 64 * 4), s.out("lstm.c", 2 * 64 * 4));
+    ops::lstm_cell(&mut s.b, "k11", LstmCellSpec { H_F32: true }, LstmCellPush { R: 2, H: 64, ldz: 256 }, tz, tcp, oh, oc)?;
+    // K12 stats + l2
+    let to = s.out("pool.stats", (2 * 4) as u64 * 4);
+    ops::pool(&mut s.b, "k12", PoolSpec { MODE: 0, IN_F32: false, OUT_F32: true, UNBIASED: 1 }, PoolPush { B: 1, C: 4, T: 40, sc: 40, st: 1, sb: 160, n: 0, eps: 1e-5 }, tc, to, None)?;
+    let to = s.out("pool.l2", (m * k * 4) as u64);
+    ops::pool(&mut s.b, "k12l2", PoolSpec { MODE: 2, IN_F32: false, OUT_F32: true, UNBIASED: 0 }, PoolPush { B: m, C: k, eps: 1e-12, ..Default::default() }, ta, to, None)?;
+    // K13 copy
+    let to = s.out("probe.copy", 1024);
+    ops::probe(&mut s.b, "k13", ProbeSpec { MODE: 1 }, 64, 1, Some(tw), to, 0)?;
+    Ok(s)
+}
+
+/// Run the battery once on this device.
+pub fn run(dev: &mut Device) -> Result<Report, Error> {
+    let s = build(dev.facts().coopmat_f16)?;
+    let Bat { b, inputs, outs, .. } = s;
+    let sizes: Vec<(String, T, u64)> = outs.iter().map(|(f, t)| (f.clone(), *t, b.bytes(*t))).collect();
+    let mut p = b.finish(dev)?;
+    for (t, d) in &inputs { p.write(dev, *t, 0, d)?; }
+    p.calibrate(dev, crate::plan::DEFAULT_SLICE_MS)?;
+    let st = p.run(dev)?;
+    let mut families: Vec<(String, [u8; 32])> = Vec::new();
+    for (f, t, n) in &sizes {
+        let bytes = p.read(dev, *t, 0, *n)?;
+        let fam = f.split('.').next().unwrap_or(f).to_string();
+        let mut h = blake3::Hasher::new();
+        if let Some(pos) = families.iter().position(|x| x.0 == fam) { h.update(&families[pos].1); h.update(&bytes); families[pos].1 = *h.finalize().as_bytes(); }
+        else { h.update(&bytes); families.push((fam, *h.finalize().as_bytes())); }
+    }
+    let mut h = blake3::Hasher::new();
+    for (f, d) in &families { h.update(f.as_bytes()); h.update(d); }
+    let pipes: Vec<&Pipeline> = p.pipelines().iter().collect();
+    let backend = Backend::derive(b"probe-battery-v1", "f16", "", &pipes, dev.facts());
+    let rep = Report { families, digest: *h.finalize().as_bytes(), backend, gpu_s: st.gpu_s, max_slice_ms: st.max_slice_ms() };
+    p.free(dev);
+    Ok(rep)
+}
+
+/// The warm-up gate: record on first sight of a Backend, refuse on a digest change under the same one.
+pub fn gate(dir: &Path, rep: &Report) -> Result<Gate, Error> {
+    std::fs::create_dir_all(dir)?;
+    let f = dir.join(format!("{}.probe", rep.backend.hex()));
+    let mut text = String::new();
+    for (fam, d) in &rep.families { text += &format!("{fam} {}\n", blake3::Hash::from(*d).to_hex()); }
+    match std::fs::read_to_string(&f) {
+        Ok(old) if old == text => Ok(Gate::Matched),
+        Ok(old) => {
+            let diff: Vec<&str> = old.lines().zip(text.lines()).filter(|(a, b)| a != b).map(|(a, _)| a.split(' ').next().unwrap_or("")).collect();
+            Err(Error::ProbeMismatch(format!("Backend {} unchanged but families differ: {diff:?}", rep.backend.stamp())))
+        }
+        Err(_) => { let tmp = f.with_extension("tmp"); std::fs::write(&tmp, &text)?; std::fs::rename(&tmp, &f)?; Ok(Gate::Recorded) }
+    }
+}

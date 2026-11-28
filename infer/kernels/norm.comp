@@ -1,0 +1,52 @@
+#version 460
+// K4 norm: one workgroup per row of W elements. LayerNorm two-pass: mean, then variance of (x - mean),
+// each a strided per-thread sequential sum followed by a fixed shared-memory tree of WG. Then
+// y = (x - mean) * rsqrt(var + eps) * g + b. MODE 0: affine per column (LayerNorm), 1: affine per row
+// (GroupNorm with one channel per group over time, wav2vec2's first extractor layer), 2: no affine.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint MODE = 0;
+layout(constant_id = 2) const bool IN_F32 = false;
+layout(constant_id = 3) const bool OUT_F32 = false;
+
+layout(std430, binding = 0) readonly buffer BufI16 { float16_t i16[]; };
+layout(std430, binding = 0) readonly buffer BufI32 { float i32[]; };
+layout(std430, binding = 1) writeonly buffer BufO16 { float16_t o16[]; };
+layout(std430, binding = 1) writeonly buffer BufO32 { float o32[]; };
+layout(std430, binding = 2) readonly buffer BufG { float gamma[]; };
+layout(std430, binding = 3) readonly buffer BufB { float beta[]; };
+
+layout(push_constant) uniform Push { uint rows; uint W; uint ldi; uint ldo; uint gridx; float eps; } p;
+
+shared float red[gl_WorkGroupSize.x];
+
+float ld(uint row, uint i) { uint k = row * p.ldi + i; return IN_F32 ? i32[k] : float(i16[k]); }
+
+void main() {
+    const uint WG = gl_WorkGroupSize.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.y * p.gridx + gl_WorkGroupID.x;
+    if (row >= p.rows) return;
+    precise float s = 0.0;
+    for (uint i = tid; i < p.W; i += WG) s = s + ld(row, i);
+    red[tid] = s;
+    barrier();
+    TREE_SUM(red, tid, WG)
+    const float mean = div_acc(red[0], float(p.W));
+    barrier();
+    precise float v = 0.0;
+    for (uint i = tid; i < p.W; i += WG) { precise float d = ld(row, i) - mean; v = fma(d, d, v); }
+    red[tid] = v;
+    barrier();
+    TREE_SUM(red, tid, WG)
+    const float inv = rsqrt_acc(div_acc(red[0], float(p.W)) + p.eps);
+    for (uint i = tid; i < p.W; i += WG) {
+        precise float y = (ld(row, i) - mean) * inv;
+        if (MODE == 0u) y = fma(y, gamma[i], beta[i]);
+        else if (MODE == 1u) y = fma(y, gamma[row], beta[row]);
+        uint k = row * p.ldo + i;
+        if (OUT_F32) o32[k] = y; else o16[k] = float16_t(y);
+    }
+}

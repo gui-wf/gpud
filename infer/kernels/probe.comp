@@ -1,0 +1,36 @@
+#version 460
+// K13 probe. 0 STREAM_READ: every thread xors uvec4 loads at gid, gid + total, ... for `iters` steps, the
+// workgroup's xor goes to out[0] through an integer atomic (exact, order free), so the read cannot be
+// elided and the result is deterministic. 1 COPY: dst = src (uvec4). 2 FILL: dst = value (uvec4).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0;
+
+layout(std430, binding = 0) readonly buffer BufS { uvec4 src[]; };
+layout(std430, binding = 1) buffer BufD { uvec4 dst[]; };
+layout(std430, binding = 1) buffer BufOut { uint outw[]; };
+
+layout(push_constant) uniform Push { uint n4; uint iters; uint value; } p;
+
+void main() {
+    const uint total = gl_NumWorkGroups.x * 256u;
+    const uint gid = gl_GlobalInvocationID.x;
+    if (MODE == 0u) {
+        uvec4 acc = uvec4(0u);
+        for (uint j = 0u; j < p.iters; ++j) {
+            uint i = gid + j * total;
+            if (i < p.n4) acc ^= src[i];
+        }
+        uint v = acc.x ^ acc.y ^ acc.z ^ acc.w;
+        v = subgroupXor(v);
+        if (subgroupElect()) atomicXor(outw[0], v);
+    } else {
+        for (uint j = 0u; j < p.iters; ++j) {
+            uint i = gid + j * total;
+            if (i < p.n4) dst[i] = MODE == 1u ? src[i] : uvec4(p.value);
+        }
+    }
+}

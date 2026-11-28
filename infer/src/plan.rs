@@ -1,0 +1,382 @@
+//! Static programs: a model's forward pass for one shape bucket, planned once and recorded once.
+//! No graph interpreter at run time, no allocator, no per-node dispatch decisions.
+//!
+//! A `Builder` collects tensors and ops (through the typed constructors in `ops`, which are the kernel
+//! manifest: they compute push constants and grids and check every byte range). `finish` then
+//! - lays intermediates into one arena by lifetime, largest first, 256-byte aligned;
+//! - inserts a barrier only where an op touches bytes written (or, for a write, read) since the last
+//!   barrier, as byte ranges (arena tensors alias, so ranges and not tensors are the unit);
+//! - creates the pipelines and records the program.
+//!
+//! GPU time per submission is bounded (GPU SAFETY: the 860M also drives the display; a long single
+//! submission tripped a ring timeout). Every op carries an a-priori cost estimate at deliberately
+//! pessimistic device rates; an op estimated above `OP_EST_CAP_MS` is refused at build time (`ops`
+//! splits large GEMMs by rows, which changes no row's bits). `calibrate` then runs every op in its own
+//! submission, reads the timestamps, and packs consecutive ops into slices of at most `slice_ms` of
+//! measured GPU time. A measured slice above `HARD_SLICE_MS` is an error, never a retry.
+
+use crate::Error;
+use crate::vk::{BufRef, Buffer, Device, Kernel, Pipeline, PushT, Recording, Residence, SpecT, Step};
+
+/// Hard ceiling on one submission's GPU time (Guilherme's GPU safety rule).
+pub const HARD_SLICE_MS: f64 = 50.0;
+/// Default slice budget: one 60 Hz frame. No compositor frame-pacing probe can run headless here, so
+/// this is a stated choice (ESTIMATED), not a measurement; it is a parameter of `calibrate`.
+pub const DEFAULT_SLICE_MS: f64 = 16.0;
+/// Pre-flight refusal threshold for one op's estimated time at the pessimistic rates below.
+pub const OP_EST_CAP_MS: f64 = 25.0;
+/// Pessimistic rates for the estimate (well under the 860M's peaks: ~6 TFLOP/s f32, ~90 GB/s).
+pub const EST_FLOPS: f64 = 0.4e12;
+pub const EST_BYTES_PER_S: f64 = 15e9;
+
+pub type T = u32;
+
+/// A shape bucket: the static shape a program is recorded for. Rows beyond the live ones are padding
+/// written as +0.0 and masked, so a row's bits do not depend on which bucket ran it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct Bucket { pub rows: u32, pub len: u32 }
+
+/// The smallest bucket that holds `need` rows, among those whose arena fits `free_bytes`; else the
+/// largest that fits (the caller then runs several batches). Bits do not depend on the bucket.
+pub fn pick_bucket(buckets: &[Bucket], need_rows: u32, arena_bytes: impl Fn(Bucket) -> u64, free_bytes: u64) -> Option<Bucket> {
+    let mut fit: Vec<Bucket> = buckets.iter().copied().filter(|b| arena_bytes(*b) <= free_bytes).collect();
+    fit.sort();
+    fit.iter().copied().find(|b| b.rows >= need_rows).or_else(|| fit.last().copied())
+}
+
+/// MemAvailable from /proc/meminfo, bytes (sizing from measured headroom, design 4.5).
+pub fn mem_available() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let l = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kb: u64 = l.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// Weights: GTT (or the carve-out when the residence probe measured it faster and it fits).
+    Weight,
+    /// KV caches and other state kept across runs: GTT.
+    Cache,
+    /// Per-run inputs and params written by the host before submit: mapped upload memory.
+    Input,
+    /// Lives only inside the program: the arena.
+    Intermediate,
+    /// Read by the host after the run: host-cached readback memory.
+    Output,
+}
+
+pub fn residence(k: Kind) -> Residence {
+    match k {
+        Kind::Weight | Kind::Cache | Kind::Intermediate => Residence::Gtt,
+        Kind::Input => Residence::Upload,
+        Kind::Output => Residence::Readback,
+    }
+}
+
+struct TensorDef { name: String, kind: Kind, bytes: u64, external: Option<BufRef>, residence: Option<Residence> }
+
+/// One binding of an op: a byte range of a tensor and how the kernel uses it.
+#[derive(Clone, Copy, Debug)]
+pub struct Bind { pub binding: u32, pub t: T, pub off: u64, pub len: u64, pub read: bool, pub write: bool }
+
+impl Bind {
+    pub fn r(binding: u32, t: T) -> Bind { Bind { binding, t, off: 0, len: 0, read: true, write: false } }
+    pub fn w(binding: u32, t: T) -> Bind { Bind { binding, t, off: 0, len: 0, read: false, write: true } }
+    pub fn rw(binding: u32, t: T) -> Bind { Bind { binding, t, off: 0, len: 0, read: true, write: true } }
+    /// Restrict to bytes [off, off + len) of the tensor (len 0: to the end).
+    pub fn at(mut self, off: u64, len: u64) -> Bind { self.off = off; self.len = len; self }
+}
+
+pub struct OpDef {
+    pub kernel: Kernel,
+    pub entries: Vec<(u32, u32)>,
+    pub subgroup: Option<u32>,
+    pub push: Vec<u8>,
+    pub groups: [u32; 3],
+    pub binds: Vec<Bind>,
+    pub est_s: f64,
+    pub label: String,
+}
+
+#[derive(Default)]
+pub struct Builder {
+    tensors: Vec<TensorDef>,
+    ops: Vec<OpDef>,
+    /// Test-only mutation control for T7: record no barriers, so synchronization validation must fire.
+    pub omit_barriers_for_test: bool,
+}
+
+impl Builder {
+    pub fn new() -> Builder { Builder::default() }
+
+    pub fn tensor(&mut self, name: &str, kind: Kind, bytes: u64) -> T {
+        self.tensors.push(TensorDef { name: name.into(), kind, bytes: bytes.max(4), external: None, residence: None });
+        (self.tensors.len() - 1) as T
+    }
+
+    /// A weight tensor placed in a chosen residence (the carve-out for a measured-hot set).
+    pub fn tensor_in(&mut self, name: &str, kind: Kind, bytes: u64, residence: Residence) -> T {
+        let t = self.tensor(name, kind, bytes);
+        self.tensors[t as usize].residence = Some(residence);
+        t
+    }
+
+    /// A buffer owned elsewhere (weights shared between the programs of several buckets).
+    pub fn external(&mut self, name: &str, kind: Kind, buf: BufRef) -> T {
+        self.tensors.push(TensorDef { name: name.into(), kind, bytes: buf.bytes, external: Some(buf), residence: None });
+        (self.tensors.len() - 1) as T
+    }
+
+    pub fn bytes(&self, t: T) -> u64 { self.tensors[t as usize].bytes }
+    pub fn name(&self, t: T) -> &str { &self.tensors[t as usize].name }
+
+    /// Add an op. The spec and push types must belong to the same kernel; every binding must exist in
+    /// the kernel and its byte range must lie inside its tensor; the grid must be within device limits;
+    /// the estimated time must be under the pre-flight cap.
+    pub fn op<S: SpecT, P: PushT>(&mut self, label: &str, spec: &S, push: &P, groups: [u32; 3], binds: &[Bind], est_s: f64) -> Result<(), Error> {
+        if S::KERNEL != P::KERNEL { return Err(Error::Plan(format!("{label}: spec for {:?}, push for {:?}", S::KERNEL, P::KERNEL))); }
+        let k = S::KERNEL;
+        if groups.iter().any(|&g| g == 0 || g > 65535) { return Err(Error::Plan(format!("{label}: grid {groups:?} outside 1..=65535"))); }
+        for b in binds {
+            if b.binding >= k.bindings() { return Err(Error::Plan(format!("{label}: {k:?} has no binding {}", b.binding))); }
+            let tb = self.tensors.get(b.t as usize).ok_or_else(|| Error::Plan(format!("{label}: no tensor {}", b.t)))?.bytes;
+            let len = if b.len == 0 { tb.saturating_sub(b.off) } else { b.len };
+            if b.off % 4 != 0 || b.off + len > tb || len == 0 {
+                return Err(Error::Plan(format!("{label}: binding {} range {}+{} outside tensor {} ({} bytes)", b.binding, b.off, len, self.name(b.t), tb)));
+            }
+        }
+        let mut seen = vec![false; k.bindings() as usize];
+        for b in binds {
+            if seen[b.binding as usize] { return Err(Error::Plan(format!("{label}: binding {} bound twice", b.binding))); }
+            seen[b.binding as usize] = true;
+        }
+        if est_s * 1e3 > OP_EST_CAP_MS {
+            return Err(Error::SliceBudget(format!("{label}: estimated {:.1} ms at pessimistic rates exceeds the {OP_EST_CAP_MS} ms pre-flight cap; split it", est_s * 1e3)));
+        }
+        self.ops.push(OpDef { kernel: k, entries: spec.entries(), subgroup: spec.subgroup(), push: push.bytes(), groups, binds: binds.to_vec(), est_s, label: label.into() });
+        Ok(())
+    }
+
+    pub fn ops(&self) -> &[OpDef] { &self.ops }
+
+    /// Lay out, check, create pipelines, record (one op per slice until `calibrate`).
+    pub fn finish(self, dev: &mut Device) -> Result<Program, Error> {
+        let n_ops = self.ops.len();
+        // lifetimes of intermediates
+        let mut first = vec![usize::MAX; self.tensors.len()];
+        let mut last = vec![0usize; self.tensors.len()];
+        for (i, op) in self.ops.iter().enumerate() {
+            for b in &op.binds {
+                let t = b.t as usize;
+                first[t] = first[t].min(i);
+                last[t] = last[t].max(i);
+                if self.tensors[t].kind == Kind::Intermediate && first[t] == i && b.read && !b.write {
+                    return Err(Error::Plan(format!("{}: intermediate {} read before any write", op.label, self.tensors[t].name)));
+                }
+            }
+        }
+        // arena: largest first, lowest offset free over the tensor's lifetime
+        let mut order: Vec<usize> = (0..self.tensors.len()).filter(|&t| self.tensors[t].kind == Kind::Intermediate && first[t] != usize::MAX).collect();
+        order.sort_by(|a, b| self.tensors[*b].bytes.cmp(&self.tensors[*a].bytes).then(a.cmp(b)));
+        let mut placed: Vec<(usize, u64, u64)> = Vec::new(); // (tensor, offset, end)
+        let mut offsets = vec![0u64; self.tensors.len()];
+        let mut arena_bytes = 0u64;
+        for &t in &order {
+            let size = self.tensors[t].bytes.div_ceil(256) * 256;
+            let mut clash: Vec<(u64, u64)> = placed.iter().filter(|(u, _, _)| first[*u] <= last[t] && first[t] <= last[*u]).map(|(_, o, e)| (*o, *e)).collect();
+            clash.sort();
+            let mut off = 0u64;
+            for (o, e) in clash { if off + size <= o { break; } off = off.max(e); }
+            offsets[t] = off;
+            placed.push((t, off, off + size));
+            arena_bytes = arena_bytes.max(off + size);
+        }
+        let mut owned: Vec<Buffer> = Vec::new();
+        let mut refs: Vec<Option<(BufRef, u64)>> = vec![None; self.tensors.len()];
+        let arena = if arena_bytes > 0 { Some(dev.alloc(Residence::Gtt, arena_bytes)?) } else { None };
+        for (t, def) in self.tensors.iter().enumerate() {
+            if let Some(e) = def.external { refs[t] = Some((e, 0)); continue; }
+            if def.kind == Kind::Intermediate {
+                if let Some(a) = &arena { refs[t] = Some((Device::handle(a), offsets[t])); }
+                continue;
+            }
+            let res = def.residence.unwrap_or(residence(def.kind));
+            let b = dev.alloc(res, def.bytes)?;
+            refs[t] = Some((Device::handle(&b), 0));
+            owned.push(b);
+        }
+        // Unbound bindings (a disabled bias, an unused mode's buffer) each get their own 256-byte range of
+        // one dummy buffer, so no two ops ever share bytes through one (sync validation sees them all).
+        let unused: usize = self.ops.iter().map(|o| o.kernel.bindings() as usize - o.binds.len()).sum();
+        let dummy = dev.alloc(Residence::Gtt, 256 * unused.max(1) as u64)?;
+        let mut owned_index = vec![None; self.tensors.len()];
+        {
+            let mut i = 0;
+            for (t, def) in self.tensors.iter().enumerate() {
+                if def.external.is_none() && def.kind != Kind::Intermediate { owned_index[t] = Some(i); i += 1; }
+            }
+        }
+        let mut pipes = Vec::with_capacity(n_ops);
+        for op in &self.ops { pipes.push(dev.pipeline(op.kernel, &op.entries, op.subgroup)?); }
+        // resolved byte ranges per op binding
+        let mut resolved: Vec<Vec<(u32, BufRef, u64, u64, bool, bool)>> = Vec::with_capacity(n_ops);
+        for op in &self.ops {
+            let mut v = Vec::new();
+            for b in &op.binds {
+                let (r, base) = refs[b.t as usize].ok_or_else(|| Error::Plan(format!("{}: tensor {} unplaced", op.label, self.tensors[b.t as usize].name)))?;
+                let tb = self.tensors[b.t as usize].bytes;
+                let len = if b.len == 0 { tb - b.off } else { b.len };
+                v.push((b.binding, r, base + b.off, len, b.read, b.write));
+            }
+            resolved.push(v);
+        }
+        let mut prog = Program {
+            ops: self.ops, pipes, resolved, dummy, arena, owned, owned_index, ext: refs, slices: (0..n_ops).map(|i| i..i + 1).collect(),
+            recording: None, arena_bytes, measured: None, omit_barriers: self.omit_barriers_for_test, barriers: 0,
+        };
+        prog.record(dev)?;
+        Ok(prog)
+    }
+}
+
+/// A recorded program plus its buffers. Running it twice does the same thing twice.
+pub struct Program {
+    ops: Vec<OpDef>,
+    pipes: Vec<Pipeline>,
+    resolved: Vec<Vec<(u32, BufRef, u64, u64, bool, bool)>>,
+    dummy: Buffer,
+    arena: Option<Buffer>,
+    owned: Vec<Buffer>,
+    owned_index: Vec<Option<usize>>,
+    ext: Vec<Option<(BufRef, u64)>>,
+    /// op index ranges, one per submission
+    pub slices: Vec<std::ops::Range<usize>>,
+    recording: Option<Recording>,
+    pub arena_bytes: u64,
+    /// per-op GPU seconds from `calibrate`
+    pub measured: Option<Vec<f64>>,
+    omit_barriers: bool,
+    pub barriers: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunStats { pub gpu_s: f64, pub slices_s: Vec<f64> }
+
+impl RunStats { pub fn max_slice_ms(&self) -> f64 { self.slices_s.iter().cloned().fold(0.0, f64::max) * 1e3 } }
+
+fn overlap(a: &(BufRef, u64, u64), b: &(BufRef, u64, u64)) -> bool { a.0.id == b.0.id && a.1 < b.1 + b.2 && b.1 < a.1 + a.2 }
+
+impl Program {
+    fn record(&mut self, dev: &mut Device) -> Result<(), Error> {
+        if let Some(r) = self.recording.take() { dev.free_recording(r); }
+        let mut steps = Vec::new();
+        let mut pend_w: Vec<(BufRef, u64, u64)> = Vec::new();
+        let mut pend_r: Vec<(BufRef, u64, u64)> = Vec::new();
+        let mut barriers = 0;
+        let dummy = Device::handle(&self.dummy);
+        let mut next_dummy = 0u64;
+        for (si, sl) in self.slices.iter().enumerate() {
+            if si > 0 { steps.push(Step::Slice); pend_w.clear(); pend_r.clear(); }
+            for i in sl.clone() {
+                let binds = &self.resolved[i];
+                let need = binds.iter().any(|(_, r, o, l, rd, wr)| {
+                    let x = (*r, *o, *l);
+                    (*rd && pend_w.iter().any(|p| overlap(p, &x))) || (*wr && (pend_w.iter().any(|p| overlap(p, &x)) || pend_r.iter().any(|p| overlap(p, &x))))
+                });
+                if need && !self.omit_barriers {
+                    let mut ranges: Vec<_> = pend_w.iter().map(|(r, o, l)| (r.buf, *o, *l)).collect();
+                    ranges.sort_by_key(|x| (x.0, x.1));
+                    ranges.dedup();
+                    steps.push(Step::Barrier(ranges));
+                    barriers += 1;
+                    pend_w.clear();
+                    pend_r.clear();
+                }
+                let nb = self.ops[i].kernel.bindings() as usize;
+                let mut bufs: Vec<Option<(ash::vk::Buffer, u64, u64)>> = vec![None; nb];
+                for (b, r, o, l, rd, wr) in binds {
+                    bufs[*b as usize] = Some((r.buf, *o, *l));
+                    if *rd { pend_r.push((*r, *o, *l)); }
+                    if *wr { pend_w.push((*r, *o, *l)); }
+                }
+                let bufs: Vec<(ash::vk::Buffer, u64, u64)> = bufs.into_iter().map(|b| b.unwrap_or_else(|| { let o = next_dummy; next_dummy += 256; (dummy.buf, o, 256) })).collect();
+                let op = &self.ops[i];
+                steps.push(Step::Dispatch { pipeline: self.pipes[i].clone(), buffers: bufs, push: op.push.clone(), groups: op.groups });
+            }
+        }
+        self.barriers = barriers;
+        self.recording = Some(dev.record(&steps)?);
+        Ok(())
+    }
+
+    /// Run every op in its own submission, read the timestamps, and pack ops into slices of at most
+    /// `slice_ms` measured GPU time (an op over `slice_ms` gets its own slice; over `HARD_SLICE_MS` it
+    /// is an error). Splitting changes nothing in the dispatch sequence, so it changes no bits.
+    pub fn calibrate(&mut self, dev: &mut Device, slice_ms: f64) -> Result<RunStats, Error> {
+        if slice_ms > HARD_SLICE_MS { return Err(Error::SliceBudget(format!("slice_ms {slice_ms} above the {HARD_SLICE_MS} ms ceiling"))); }
+        let n = self.ops.len();
+        if self.slices.len() != n { self.slices = (0..n).map(|i| i..i + 1).collect(); self.record(dev)?; }
+        let st = self.run(dev)?;
+        let per = st.slices_s.clone();
+        let mut slices = Vec::new();
+        let mut start = 0;
+        let mut acc = 0.0;
+        for (i, t) in per.iter().enumerate() {
+            let ms = t * 1e3;
+            if acc > 0.0 && acc + ms > slice_ms { slices.push(start..i); start = i; acc = 0.0; }
+            acc += ms;
+        }
+        if start < n { slices.push(start..n); }
+        self.slices = slices;
+        self.measured = Some(per);
+        self.record(dev)?;
+        Ok(st)
+    }
+
+    /// Submit each slice and wait. Errors (after the fact) if any slice measured over the ceiling: the
+    /// caller must stop GPU work, not retry.
+    pub fn run(&self, dev: &mut Device) -> Result<RunStats, Error> {
+        let rec = self.recording.as_ref().ok_or_else(|| Error::Plan("not recorded".into()))?;
+        let s = dev.run_slices(rec)?;
+        let st = RunStats { gpu_s: s.iter().sum(), slices_s: s };
+        if st.max_slice_ms() > HARD_SLICE_MS {
+            return Err(Error::SliceBudget(format!("a submission took {:.2} ms of GPU time (ceiling {HARD_SLICE_MS})", st.max_slice_ms())));
+        }
+        Ok(st)
+    }
+
+    fn buffer_of(&self, t: T) -> Result<(&Buffer, u64), Error> {
+        if let Some(i) = self.owned_index[t as usize] { return Ok((&self.owned[i], 0)); }
+        if let (Some(a), Some((_, off))) = (&self.arena, self.ext[t as usize]) {
+            if self.ext[t as usize].map(|e| e.0.id) == Some(Device::handle(a).id) { return Ok((a, off)); }
+        }
+        Err(Error::Plan(format!("tensor {t} is external; write its own buffer")))
+    }
+
+    /// Write host bytes into a tensor (inputs, params, weights owned by the program).
+    pub fn write(&self, dev: &mut Device, t: T, offset: u64, data: &[u8]) -> Result<(), Error> {
+        let (b, base) = self.buffer_of(t)?;
+        dev.upload(b, base + offset, data)
+    }
+
+    pub fn read(&self, dev: &mut Device, t: T, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
+        let (b, base) = self.buffer_of(t)?;
+        dev.download(b, base + offset, len)
+    }
+
+    /// The pipelines this program uses (their binary hashes enter `Backend`).
+    pub fn pipelines(&self) -> &[Pipeline] { &self.pipes }
+    pub fn op_labels(&self) -> Vec<&str> { self.ops.iter().map(|o| o.label.as_str()).collect() }
+    pub fn est_s(&self) -> f64 { self.ops.iter().map(|o| o.est_s).sum() }
+
+    pub fn free(mut self, dev: &mut Device) {
+        if let Some(r) = self.recording.take() { dev.free_recording(r); }
+        for b in self.owned.drain(..) { dev.free(b); }
+        if let Some(a) = self.arena.take() { dev.free(a); }
+        dev.free(self.dummy);
+    }
+}
+
+/// Pessimistic time estimate of an op from its flops and bytes moved.
+pub fn est(flops: f64, bytes: f64) -> f64 { flops / EST_FLOPS + bytes / EST_BYTES_PER_S }

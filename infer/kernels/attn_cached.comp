@@ -1,0 +1,36 @@
+#version 460
+// K5c attn_cached: causal self-attention of decoder rows over a KV cache (tgtts attention_split shape).
+// Row r attends positions 0..len[r]-1. Position t of row r lives in cache slot ind[r * CTX + t] (the beam
+// indirection table written by K10 INDREORDER), so a beam reorder never copies KV. Cache layout:
+// [slots, CTX, H, D]. Chunks of CH keys, combined in order (attn_split.glsl).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint D = 64;
+layout(constant_id = 2) const uint CH = 32;
+layout(constant_id = 3) const uint MAXCH = 16;
+layout(constant_id = 4) const bool OUT_F32 = false;
+
+layout(std430, binding = 0) readonly buffer BufQ { float16_t q[]; };
+layout(std430, binding = 1) readonly buffer BufK { float16_t kc[]; };
+layout(std430, binding = 2) readonly buffer BufV { float16_t vc[]; };
+layout(std430, binding = 3) writeonly buffer BufO16 { float16_t o16[]; };
+layout(std430, binding = 3) writeonly buffer BufO32 { float o32[]; };
+layout(std430, binding = 4) readonly buffer BufLen { uint rowlen[]; };
+layout(std430, binding = 5) readonly buffer BufInd { uint ind[]; };
+
+layout(push_constant) uniform Push { uint H; uint CTX; uint q_st; uint o_st; float scale; } p;
+
+uint g_row;
+uint g_h;
+#define KEY_BASE(j) (((ind[g_row * p.CTX + (j)] * p.CTX + (j)) * p.H + g_h) * D)
+#define VAL_BASE(j) KEY_BASE(j)
+#include "attn_split.glsl"
+
+void main() {
+    g_row = gl_WorkGroupID.x;
+    g_h = gl_WorkGroupID.y;
+    const uint n = min(rowlen[g_row], p.CTX);
+    split_attend(g_row * p.q_st + g_h * D, n, p.scale, g_row * p.o_st + g_h * D, OUT_F32);
+}

@@ -1,0 +1,116 @@
+#version 460
+// K3 gemv_rows: Y[r, n] = epilogue(X[r, :] . W[n, :]) for R <= RMAX rows against one weight stream.
+// One subgroup per weight row; lane l owns k-chunks l, l + SG, ... in order, one accumulator per row, and
+// the lanes combine through a fixed xor butterfly. A row's bits depend on K and SG, never on R or on the
+// other rows. W_I8: weights are int8 with an f32 scale per output row (a separate Precision).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;               // = SG * rows of W per workgroup
+layout(constant_id = 1) const uint SG = 64;
+layout(constant_id = 2) const uint RMAX = 8;
+layout(constant_id = 3) const uint ACT = 0;
+layout(constant_id = 4) const bool HAS_BIAS = false;
+layout(constant_id = 5) const bool HAS_RES = false;
+layout(constant_id = 6) const bool RES_FIRST = false;
+layout(constant_id = 7) const bool OUT_F32 = false;
+layout(constant_id = 8) const bool RES_F32 = false;
+layout(constant_id = 9) const bool X_F32 = false;
+layout(constant_id = 10) const bool W_I8 = false;
+
+layout(std430, binding = 0) readonly buffer BufX16 { float16_t x16[]; };
+layout(std430, binding = 0) readonly buffer BufX32 { float x32[]; };
+layout(std430, binding = 1) readonly buffer BufW16 { float16_t w16[]; };
+layout(std430, binding = 1) readonly buffer BufW4 { uvec4 w4[]; };
+layout(std430, binding = 2) writeonly buffer BufY16 { float16_t y16[]; };
+layout(std430, binding = 2) writeonly buffer BufY32 { float y32[]; };
+layout(std430, binding = 3) readonly buffer BufBias { float bias[]; };
+layout(std430, binding = 4) readonly buffer BufR16 { float16_t r16[]; };
+layout(std430, binding = 4) readonly buffer BufR32 { float r32[]; };
+layout(std430, binding = 5) readonly buffer BufScale { float wscale[]; };
+
+layout(push_constant) uniform Push {
+    uint R; uint N; uint K;
+    uint ldx; uint ldy; uint ldr;
+    float alpha;
+} p;
+
+float xval(uint r, uint k) {
+    uint i = r * p.ldx + k;
+    return X_F32 ? x32[i] : float(x16[i]);
+}
+
+float i8(uint word, uint byte) { return float(bitfieldExtract(int(word), int(byte * 8u), 8)); }
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint NPW = gl_WorkGroupSize.x / SG;
+    const uint n = gl_WorkGroupID.x * NPW + gl_SubgroupID;
+    if (n >= p.N) return;
+
+    float acc[RMAX];
+    [[unroll]] for (uint r = 0u; r < RMAX; ++r) acc[r] = 0.0;
+
+    if (W_I8) {
+        // K % 16 == 0 (checked by the planner): 16 int8 weights per lane per step.
+        const uint K16 = p.K / 16u;
+        for (uint c = lane; c < K16; c += SG) {
+            uvec4 q = w4[(n * p.K) / 16u + c];
+            [[unroll]] for (uint r = 0u; r < RMAX; ++r) {
+                if (r < p.R) {
+                    float s = acc[r];
+                    [[unroll]] for (uint t = 0u; t < 16u; ++t) {
+                        uint word = t < 4u ? q.x : (t < 8u ? q.y : (t < 12u ? q.z : q.w));
+                        s = fma(xval(r, c * 16u + t), i8(word, t % 4u), s);
+                    }
+                    acc[r] = s;
+                }
+            }
+        }
+    } else if (p.K % 8u == 0u) {
+        const uint K8 = p.K / 8u;
+        for (uint c = lane; c < K8; c += SG) {
+            uvec4 wv = w4[(n * p.K) / 8u + c];
+            vec2 w01 = unpackHalf2x16(wv.x), w23 = unpackHalf2x16(wv.y);
+            vec2 w45 = unpackHalf2x16(wv.z), w67 = unpackHalf2x16(wv.w);
+            float wl[8] = float[8](w01.x, w01.y, w23.x, w23.y, w45.x, w45.y, w67.x, w67.y);
+            [[unroll]] for (uint r = 0u; r < RMAX; ++r) {
+                if (r < p.R) {
+                    float s = acc[r];
+                    [[unroll]] for (uint t = 0u; t < 8u; ++t) s = fma(xval(r, c * 8u + t), wl[t], s);
+                    acc[r] = s;
+                }
+            }
+        }
+    } else {
+        for (uint k = lane; k < p.K; k += SG) {
+            float wv = float(w16[n * p.K + k]);
+            [[unroll]] for (uint r = 0u; r < RMAX; ++r) {
+                if (r < p.R) acc[r] = fma(xval(r, k), wv, acc[r]);
+            }
+        }
+    }
+
+    [[unroll]] for (uint r = 0u; r < RMAX; ++r) {
+        precise float v = acc[r];
+        for (uint off = SG / 2u; off > 0u; off >>= 1u) v = v + subgroupShuffleXor(v, off);
+        acc[r] = v;
+    }
+    const float scale = W_I8 ? wscale[n] : 1.0;
+    const float bv = HAS_BIAS ? bias[n] : 0.0;
+    [[unroll]] for (uint r = 0u; r < RMAX; ++r) {
+        if (r < p.R && lane == r % SG) {
+            precise float s = W_I8 ? acc[r] * scale : acc[r];
+            float rv = 0.0;
+            if (HAS_RES) {
+                uint ri = r * p.ldr + n;
+                rv = RES_F32 ? r32[ri] : float(r16[ri]);
+            }
+            float y = epilogue(s, p.alpha, HAS_BIAS, bv, HAS_RES, rv, ACT, RES_FIRST);
+            uint yi = r * p.ldy + n;
+            if (OUT_F32) y32[yi] = y; else y16[yi] = float16_t(y);
+        }
+    }
+}

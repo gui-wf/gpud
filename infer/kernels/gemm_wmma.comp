@@ -1,0 +1,128 @@
+#version 460
+// K1 gemm_wmma: C[z] = epilogue(A[z] (M x K) * B[z]^T (B is N x K)), 16x16x16 f16 WMMA (KHR_cooperative_matrix),
+// f32 accumulation. A workgroup is PARTS subgroups; subgroup p owns a contiguous run of K tiles and the
+// parts are summed in order 0..PARTS-1, so a row's summation order is a function of K and PARTS only.
+// B is either row-major (N x K, staged through shared memory with zero fill) or the pack-time tiled
+// layout (16x16 tiles, tile (nt, kt) at ((nt * KT) + kt) * 256, element (n, k) at n * 16 + k, N and K
+// padded to 16 with zeros), read straight from memory.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;               // = SG * PARTS
+layout(constant_id = 1) const uint SG = 32;
+layout(constant_id = 2) const uint WM = 2;    // 16-row tiles per subgroup
+layout(constant_id = 3) const uint WN = 2;    // 16-col tiles per subgroup
+layout(constant_id = 4) const uint PARTS = 1;
+layout(constant_id = 5) const uint ACT = 0;
+layout(constant_id = 6) const bool HAS_BIAS = false;
+layout(constant_id = 7) const bool HAS_RES = false;
+layout(constant_id = 8) const bool RES_FIRST = false;
+layout(constant_id = 9) const bool OUT_F32 = false;
+layout(constant_id = 10) const bool RES_F32 = false;
+layout(constant_id = 11) const bool B_TILED = false;
+
+layout(std430, binding = 0) readonly buffer BufA { float16_t a[]; };
+layout(std430, binding = 1) readonly buffer BufB { float16_t b[]; };
+layout(std430, binding = 2) writeonly buffer BufC16 { float16_t c16[]; };
+layout(std430, binding = 2) writeonly buffer BufC32 { float c32[]; };
+layout(std430, binding = 3) readonly buffer BufBias { float bias[]; };
+layout(std430, binding = 4) readonly buffer BufR16 { float16_t r16[]; };
+layout(std430, binding = 4) readonly buffer BufR32 { float r32[]; };
+
+layout(push_constant) uniform Push {
+    uint M; uint N; uint K;
+    uint lda; uint ldb; uint ldc; uint ldr;
+    uint sa; uint sb; uint sc; uint sr;
+    float alpha;
+} p;
+
+const uint BM = WM * 16u;
+const uint BN = WN * 16u;
+shared float16_t sA[PARTS * BM * 16u];
+shared float16_t sB[PARTS * BN * 16u];
+shared float sC[PARTS * BM * BN];
+
+void main() {
+    const uint part = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint m0 = gl_WorkGroupID.x * BM;
+    const uint n0 = gl_WorkGroupID.y * BN;
+    const uint z = gl_WorkGroupID.z;
+    const uint KT = (p.K + 15u) / 16u;
+    const uint NT = (p.N + 15u) / 16u;
+    const uint tpp = (KT + PARTS - 1u) / PARTS;
+    const uint kt0 = min(KT, part * tpp);
+    const uint kt1 = min(KT, kt0 + tpp);
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[WM * WN];
+    [[unroll]] for (uint i = 0u; i < WM * WN; ++i) {
+        acc[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+    const uint offA = part * BM * 16u;
+    const uint offB = part * BN * 16u;
+
+    for (uint kt = kt0; kt < kt1; ++kt) {
+        const uint k0 = kt * 16u;
+        for (uint e = lane; e < BM * 16u; e += SG) {
+            uint r = e / 16u, c = e % 16u;
+            uint gm = m0 + r, gk = k0 + c;
+            sA[offA + e] = (gm < p.M && gk < p.K) ? a[z * p.sa + gm * p.lda + gk] : float16_t(0.0);
+        }
+        if (!B_TILED) {
+            for (uint e = lane; e < BN * 16u; e += SG) {
+                uint r = e / 16u, c = e % 16u;
+                uint gn = n0 + r, gk = k0 + c;
+                sB[offB + e] = (gn < p.N && gk < p.K) ? b[z * p.sb + gn * p.ldb + gk] : float16_t(0.0);
+            }
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        [[unroll]] for (uint i = 0u; i < WM; ++i) {
+            coopMatLoad(ma, sA, offA + i * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0u; j < WN; ++j) {
+                if (B_TILED) {
+                    uint nt = n0 / 16u + j;
+                    if (nt < NT) {
+                        coopMatLoad(mb, b, z * p.sb + (nt * KT + kt) * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                    } else {
+                        mb = coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>(float16_t(0.0));
+                    }
+                } else {
+                    coopMatLoad(mb, sB, offB + j * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                acc[i * WN + j] = coopMatMulAdd(ma, mb, acc[i * WN + j]);
+            }
+        }
+        subgroupBarrier();
+    }
+
+    [[unroll]] for (uint i = 0u; i < WM; ++i) {
+        [[unroll]] for (uint j = 0u; j < WN; ++j) {
+            coopMatStore(acc[i * WN + j], sC, part * BM * BN + i * 16u * BN + j * 16u, BN, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    barrier();
+
+    const uint WG = gl_WorkGroupSize.x;
+    for (uint e = gl_LocalInvocationID.x; e < BM * BN; e += WG) {
+        uint r = e / BN, c = e % BN;
+        uint gm = m0 + r, gn = n0 + c;
+        if (gm >= p.M || gn >= p.N) continue;
+        precise float s = sC[e];
+        for (uint q = 1u; q < PARTS; ++q) s = s + sC[q * BM * BN + e];
+        float bv = HAS_BIAS ? bias[gn] : 0.0;
+        float rv = 0.0;
+        if (HAS_RES) {
+            uint ri = z * p.sr + gm * p.ldr + gn;
+            rv = RES_F32 ? r32[ri] : float(r16[ri]);
+        }
+        float y = epilogue(s, p.alpha, HAS_BIAS, bv, HAS_RES, rv, ACT, RES_FIRST);
+        uint ci = z * p.sc + gm * p.ldc + gn;
+        if (OUT_F32) c32[ci] = y; else c16[ci] = float16_t(y);
+    }
+}

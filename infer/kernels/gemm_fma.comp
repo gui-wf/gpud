@@ -1,0 +1,118 @@
+#version 460
+// K2 gemm_fma: the K1 contract (C = epilogue(A * B^T), same push constants and bindings) on scalar FMA,
+// no WMMA. A and B may be f32 (A_F32, B_F32): the features path runs its DFT and mel products here in
+// f32. A thread computes TM x TN outputs; a row's sum runs k = 0..K-1 sequentially inside each of PARTS
+// contiguous K-tile runs, and the parts are added in order. The order is a function of K and PARTS only.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(constant_id = 0) const uint TM = 4;
+layout(constant_id = 1) const uint TN = 4;
+layout(constant_id = 2) const uint PARTS = 1;
+layout(constant_id = 3) const uint ACT = 0;
+layout(constant_id = 4) const bool HAS_BIAS = false;
+layout(constant_id = 5) const bool HAS_RES = false;
+layout(constant_id = 6) const bool RES_FIRST = false;
+layout(constant_id = 7) const bool OUT_F32 = false;
+layout(constant_id = 8) const bool RES_F32 = false;
+layout(constant_id = 9) const bool A_F32 = false;
+layout(constant_id = 10) const bool B_F32 = false;
+
+layout(std430, binding = 0) readonly buffer BufA16 { float16_t a16[]; };
+layout(std430, binding = 0) readonly buffer BufA32 { float a32[]; };
+layout(std430, binding = 1) readonly buffer BufB16 { float16_t b16[]; };
+layout(std430, binding = 1) readonly buffer BufB32 { float b32[]; };
+layout(std430, binding = 2) writeonly buffer BufC16 { float16_t c16[]; };
+layout(std430, binding = 2) writeonly buffer BufC32 { float c32[]; };
+layout(std430, binding = 3) readonly buffer BufBias { float bias[]; };
+layout(std430, binding = 4) readonly buffer BufR16 { float16_t r16[]; };
+layout(std430, binding = 4) readonly buffer BufR32 { float r32[]; };
+
+layout(push_constant) uniform Push {
+    uint M; uint N; uint K;
+    uint lda; uint ldb; uint ldc; uint ldr;
+    uint sa; uint sb; uint sc; uint sr;
+    float alpha;
+} p;
+
+const uint BM = TM * 16u;
+const uint BN = TN * 16u;
+shared float sA[16u * BM];
+shared float sB[16u * BN];
+
+void main() {
+    const uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y;
+    const uint lid = ty * 16u + tx;
+    const uint m0 = gl_WorkGroupID.x * BM;
+    const uint n0 = gl_WorkGroupID.y * BN;
+    const uint z = gl_WorkGroupID.z;
+    const uint KT = (p.K + 15u) / 16u;
+    const uint tpp = (KT + PARTS - 1u) / PARTS;
+
+    float acc[TM * TN];
+    float tot[TM * TN];
+    [[unroll]] for (uint i = 0u; i < TM * TN; ++i) { acc[i] = 0.0; tot[i] = 0.0; }
+
+    for (uint kt = 0u; kt < KT; ++kt) {
+        const uint k0 = kt * 16u;
+        for (uint e = lid; e < BM * 16u; e += 256u) {
+            uint r = e / 16u, c = e % 16u;
+            uint gm = m0 + r, gk = k0 + c;
+            float v = 0.0;
+            if (gm < p.M && gk < p.K) {
+                uint ai = z * p.sa + gm * p.lda + gk;
+                v = A_F32 ? a32[ai] : float(a16[ai]);
+            }
+            sA[c * BM + r] = v;
+        }
+        for (uint e = lid; e < BN * 16u; e += 256u) {
+            uint r = e / 16u, c = e % 16u;
+            uint gn = n0 + r, gk = k0 + c;
+            float v = 0.0;
+            if (gn < p.N && gk < p.K) {
+                uint bi = z * p.sb + gn * p.ldb + gk;
+                v = B_F32 ? b32[bi] : float(b16[bi]);
+            }
+            sB[c * BN + r] = v;
+        }
+        barrier();
+        const uint kn = min(16u, p.K - k0);
+        for (uint kk = 0u; kk < kn; ++kk) {
+            [[unroll]] for (uint i = 0u; i < TM; ++i) {
+                float av = sA[kk * BM + ty + i * 16u];
+                [[unroll]] for (uint j = 0u; j < TN; ++j) {
+                    acc[i * TN + j] = fma(av, sB[kk * BN + tx + j * 16u], acc[i * TN + j]);
+                }
+            }
+        }
+        barrier();
+        if (PARTS > 1u && ((kt + 1u) % tpp == 0u || kt + 1u == KT)) {
+            bool first = (kt / tpp) == 0u;
+            [[unroll]] for (uint i = 0u; i < TM * TN; ++i) {
+                precise float t = first ? acc[i] : tot[i] + acc[i];
+                tot[i] = t;
+                acc[i] = 0.0;
+            }
+        }
+    }
+    if (PARTS == 1u) {
+        [[unroll]] for (uint i = 0u; i < TM * TN; ++i) tot[i] = acc[i];
+    }
+
+    [[unroll]] for (uint i = 0u; i < TM; ++i) {
+        [[unroll]] for (uint j = 0u; j < TN; ++j) {
+            uint gm = m0 + ty + i * 16u, gn = n0 + tx + j * 16u;
+            if (gm >= p.M || gn >= p.N) continue;
+            float bv = HAS_BIAS ? bias[gn] : 0.0;
+            float rv = 0.0;
+            if (HAS_RES) {
+                uint ri = z * p.sr + gm * p.ldr + gn;
+                rv = RES_F32 ? r32[ri] : float(r16[ri]);
+            }
+            float y = epilogue(tot[i * TN + j], p.alpha, HAS_BIAS, bv, HAS_RES, rv, ACT, RES_FIRST);
+            uint ci = z * p.sc + gm * p.ldc + gn;
+            if (OUT_F32) c32[ci] = y; else c16[ci] = float16_t(y);
+        }
+    }
+}

@@ -1,0 +1,84 @@
+#version 460
+// K5a attn_bidir: flash-style bidirectional attention, no score matrix. One thread per query row; keys
+// visited from index 0 in order, KC at a time through shared memory, with a running (max, sum, out).
+// Keys at or beyond the batch's key length are never visited, so a masked or padded key contributes
+// exactly nothing and a padded batch equals the unpadded one. Layout is free: every tensor is addressed
+// as base + t * st + h * sh + b * sb (elements), so heads interleaved in a fused qkv projection work.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint D = 64;
+layout(constant_id = 2) const uint KC = 32;
+layout(constant_id = 3) const bool OUT_F32 = false;
+layout(constant_id = 4) const bool HAS_KLEN = false;
+
+layout(std430, binding = 0) readonly buffer BufQ { float16_t q[]; };
+layout(std430, binding = 1) readonly buffer BufK { float16_t k[]; };
+layout(std430, binding = 2) readonly buffer BufV { float16_t v[]; };
+layout(std430, binding = 3) writeonly buffer BufO16 { float16_t o16[]; };
+layout(std430, binding = 3) writeonly buffer BufO32 { float o32[]; };
+layout(std430, binding = 4) readonly buffer BufLen { uint klen[]; };
+
+layout(push_constant) uniform Push {
+    uint Tq; uint Tk;
+    uint q_st; uint q_sh; uint q_sb;
+    uint k_st; uint k_sh; uint k_sb;
+    uint v_st; uint v_sh; uint v_sb;
+    uint o_st; uint o_sh; uint o_sb;
+    float scale;
+} p;
+
+shared float sK[KC * D];
+shared float sV[KC * D];
+
+void main() {
+    const uint WG = gl_WorkGroupSize.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint i = gl_WorkGroupID.x * WG + tid;
+    const uint h = gl_WorkGroupID.y;
+    const uint b = gl_WorkGroupID.z;
+    const uint L = HAS_KLEN ? min(klen[b], p.Tk) : p.Tk;
+    const bool live = i < p.Tq;
+
+    float qv[D];
+    float ov[D];
+    [[unroll]] for (uint d = 0u; d < D; ++d) {
+        qv[d] = live ? float(q[b * p.q_sb + h * p.q_sh + i * p.q_st + d]) : 0.0;
+        ov[d] = 0.0;
+    }
+    float m = F_NINF;
+    float l = 0.0;
+    for (uint j0 = 0u; j0 < L; j0 += KC) {
+        const uint jn = min(KC, L - j0);
+        barrier();
+        for (uint e = tid; e < jn * D; e += WG) {
+            uint j = e / D, d = e % D;
+            sK[e] = float(k[b * p.k_sb + h * p.k_sh + (j0 + j) * p.k_st + d]);
+            sV[e] = float(v[b * p.v_sb + h * p.v_sh + (j0 + j) * p.v_st + d]);
+        }
+        barrier();
+        if (!live) continue;
+        for (uint j = 0u; j < jn; ++j) {
+            precise float s = 0.0;
+            [[unroll]] for (uint d = 0u; d < D; ++d) s = fma(qv[d], sK[j * D + d], s);
+            s = s * p.scale;
+            if (s > m) {
+                precise float corr = exp_acc(m - s);
+                l = fma(l, corr, 1.0);
+                [[unroll]] for (uint d = 0u; d < D; ++d) ov[d] = fma(ov[d], corr, sV[j * D + d]);
+                m = s;
+            } else {
+                precise float e = exp_acc(s - m);
+                l = l + e;
+                [[unroll]] for (uint d = 0u; d < D; ++d) ov[d] = fma(e, sV[j * D + d], ov[d]);
+            }
+        }
+    }
+    if (!live) return;
+    [[unroll]] for (uint d = 0u; d < D; ++d) {
+        float y = l > 0.0 ? div_acc(ov[d], l) : 0.0;
+        uint oi = b * p.o_sb + h * p.o_sh + i * p.o_st + d;
+        if (OUT_F32) o32[oi] = y; else o16[oi] = float16_t(y);
+    }
+}

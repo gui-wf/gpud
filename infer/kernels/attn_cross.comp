@@ -1,0 +1,34 @@
+#version 460
+// K5d attn_cross: decoder rows against the precomputed encoder K/V of their own window. Row r reads
+// window win[r]; K/V layout [windows, Tk, H, D]. Chunks of CH keys combined in order (attn_split.glsl),
+// so the result of a row is the same whichever rows and windows share the dispatch.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint D = 64;
+layout(constant_id = 2) const uint CH = 32;
+layout(constant_id = 3) const uint MAXCH = 48;
+layout(constant_id = 4) const bool OUT_F32 = false;
+
+layout(std430, binding = 0) readonly buffer BufQ { float16_t q[]; };
+layout(std430, binding = 1) readonly buffer BufK { float16_t kc[]; };
+layout(std430, binding = 2) readonly buffer BufV { float16_t vc[]; };
+layout(std430, binding = 3) writeonly buffer BufO16 { float16_t o16[]; };
+layout(std430, binding = 3) writeonly buffer BufO32 { float o32[]; };
+layout(std430, binding = 4) readonly buffer BufWin { uint win[]; };
+
+layout(push_constant) uniform Push { uint H; uint Tk; uint q_st; uint o_st; float scale; } p;
+
+uint g_w;
+uint g_h;
+#define KEY_BASE(j) (((g_w * p.Tk + (j)) * p.H + g_h) * D)
+#define VAL_BASE(j) KEY_BASE(j)
+#include "attn_split.glsl"
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    g_h = gl_WorkGroupID.y;
+    g_w = win[row];
+    split_attend(row * p.q_st + g_h * D, p.Tk, p.scale, row * p.o_st + g_h * D, OUT_F32);
+}

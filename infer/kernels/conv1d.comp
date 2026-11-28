@@ -1,0 +1,73 @@
+#version 460
+// K6 conv1d. MODE 0 direct (grouped and depthwise included): one thread per output (co, t, b),
+// out = epilogue(sum over ci in the group (outer) and tap k (inner), in that order, of w[co, ci, k] * x).
+// MODE 1 im2col: col[b * Tout + t, ci * KS + k] = x[b, ci, t * S - P + k * DIL] (zero outside), f16, so a
+// dense conv is im2col followed by K1 against w viewed as [Cout, Cin * KS]. Every tensor is addressed by
+// explicit strides (elements), so channel-major and time-major layouts both work.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const uint ACT = 0;
+layout(constant_id = 2) const bool HAS_BIAS = false;
+layout(constant_id = 3) const bool HAS_RES = false;
+layout(constant_id = 4) const bool RES_FIRST = false;
+layout(constant_id = 5) const bool IN_F32 = false;
+layout(constant_id = 6) const bool OUT_F32 = false;
+
+layout(std430, binding = 0) readonly buffer BufI16 { float16_t x16[]; };
+layout(std430, binding = 0) readonly buffer BufI32 { float x32[]; };
+layout(std430, binding = 1) readonly buffer BufW { float16_t w[]; };
+layout(std430, binding = 2) writeonly buffer BufO16 { float16_t o16[]; };
+layout(std430, binding = 2) writeonly buffer BufO32 { float o32[]; };
+layout(std430, binding = 3) readonly buffer BufBias { float bias[]; };
+layout(std430, binding = 4) readonly buffer BufR16 { float16_t r16[]; };
+
+layout(push_constant) uniform Push {
+    uint B; uint Cin; uint T; uint Cout; uint Tout;
+    uint KS; uint S; int P; uint DIL; uint G;
+    uint i_sc; uint i_st; uint i_sb;
+    uint o_sc; uint o_st; uint o_sb;
+    float alpha;
+} p;
+
+float xin(uint b, uint c, int t) {
+    if (t < 0 || t >= int(p.T)) return 0.0;
+    uint i = b * p.i_sb + c * p.i_sc + uint(t) * p.i_st;
+    return IN_F32 ? x32[i] : float(x16[i]);
+}
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u;
+    if (MODE == 1u) {
+        const uint cols = p.Cin * p.KS;
+        const uint total = p.B * p.Tout * cols;
+        if (gid >= total) return;
+        uint row = gid / cols, col = gid % cols;
+        uint b = row / p.Tout, t = row % p.Tout;
+        uint ci = col / p.KS, k = col % p.KS;
+        int ts = int(t * p.S) - p.P + int(k * p.DIL);
+        o16[gid] = float16_t(xin(b, ci, ts));
+        return;
+    }
+    const uint total = p.B * p.Cout * p.Tout;
+    if (gid >= total) return;
+    const uint t = gid % p.Tout;
+    const uint co = (gid / p.Tout) % p.Cout;
+    const uint b = gid / (p.Tout * p.Cout);
+    const uint cig = p.Cin / p.G;
+    const uint g = co / (p.Cout / p.G);
+    precise float s = 0.0;
+    for (uint ci = 0u; ci < cig; ++ci) {
+        const uint wb = (co * cig + ci) * p.KS;
+        for (uint k = 0u; k < p.KS; ++k) {
+            int ts = int(t * p.S) - p.P + int(k * p.DIL);
+            s = fma(float(w[wb + k]), xin(b, g * cig + ci, ts), s);
+        }
+    }
+    const uint oi = b * p.o_sb + co * p.o_sc + t * p.o_st;
+    float rv = HAS_RES ? float(r16[oi]) : 0.0;
+    float y = epilogue(s, p.alpha, HAS_BIAS, HAS_BIAS ? bias[co] : 0.0, HAS_RES, rv, ACT, RES_FIRST);
+    if (OUT_F32) o32[oi] = y; else o16[oi] = float16_t(y);
+}
