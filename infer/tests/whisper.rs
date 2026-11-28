@@ -245,3 +245,32 @@ fn t5_resume_rerun_cache() {
     let _ = std::fs::remove_dir_all(&pdir);
     eprintln!("T5: straight == rerun == resumed (3 + 5) == fresh compile, 8 windows");
 }
+
+/// The fallback's sampling path (temperature > 0, best_of 5, Philox keyed by window): the same window
+/// samples the same alone and beside another, and twice in a row; a different temperature index
+/// draws a different stream.
+#[test]
+#[ignore]
+fn t4_sampling_is_keyed_not_positional() {
+    let mut dev = open();
+    let mut w = load(&mut dev, DecKernel::Gemv);
+    let (pcm, wins) = r068();
+    let opts = Decode::with_fallback();
+    let prompt = [SOT, 50267, TRANSCRIBE, NO_TIMESTAMPS];
+    let (a, b) = (wins[2], wins[6]);
+    let sl = |x: (usize, usize)| &pcm[x.0..x.1];
+    w.encode(&mut dev, &[sl(a)]).unwrap();
+    let alone = w.sample(&mut dev, &[a], &prompt, &opts, 0.6, 3).unwrap();
+    let again = w.sample(&mut dev, &[a], &prompt, &opts, 0.6, 3).unwrap();
+    w.encode(&mut dev, &[sl(b), sl(a)]).unwrap();
+    let beside = w.sample(&mut dev, &[b, a], &prompt, &opts, 0.6, 3).unwrap();
+    w.encode(&mut dev, &[sl(a)]).unwrap();
+    let other = w.sample(&mut dev, &[a], &prompt, &opts, 0.6, 4).unwrap();
+    assert_eq!(alone, again);
+    assert_eq!(alone[0], beside[1], "sampled hypotheses of a window depend on its neighbour");
+    assert_ne!(alone, other, "temperature index must change the stream");
+    let lens: Vec<usize> = alone[0].iter().map(|h| h.0.len()).collect();
+    eprintln!("sampling: 5 hypotheses, lengths {lens:?}; alone == again == beside, other stream differs");
+    assert_no_validation_messages(&dev);
+    w.free(&mut dev);
+}
