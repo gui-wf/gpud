@@ -64,6 +64,10 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
         let to = s.out("gemm_wmma", (m * nn * 4) as u64);
         ops::gemm(&mut s.b, "k1", GemmKernel::Wmma(GemmWmmaSpec { WG_X: 64, SG: 32, WM: 2, WN: 2, PARTS: 2, ACT: 2, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, B_TILED: false }), gp, 1, ta, tw, to, Some(tb), None)?;
     }
+    if coopmat {
+        let to = s.out("gemm_wmma_blk", (m * nn * 4) as u64);
+        ops::gemm(&mut s.b, "k1blk", GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 1, WN: 1, SGM: 2, SGN: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, KSTEPS: 2 }), gp, 1, ta, tw, to, Some(tb), None)?;
+    }
     let to = s.out("gemv_rows", (4 * nn * 4) as u64);
     ops::gemv(&mut s.b, "k3", GemvRowsSpec { WG_X: 128, SG: 64, RMAX: 8, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: false },
         GemvRowsPush { R: 4, N: nn, K: k, ldx: k, ldy: nn, ldr: 0, alpha: 1.0 }, ta, tw, to, None, None, None)?;

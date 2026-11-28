@@ -25,8 +25,13 @@ pub const HARD_SLICE_MS: f64 = 50.0;
 pub const DEFAULT_SLICE_MS: f64 = 16.0;
 /// Pre-flight refusal threshold for one op's estimated time at the pessimistic rates below.
 pub const OP_EST_CAP_MS: f64 = 25.0;
-/// Pessimistic rates for the estimate (well under the 860M's peaks: ~6 TFLOP/s f32, ~90 GB/s).
-pub const EST_FLOPS: f64 = 0.4e12;
+/// Pessimistic rates for the estimate. MEASURED on the 860M (bench 2026-11-28): K1/K2 GEMMs 150-450
+/// GFLOP/s, K3 GEMV 50-160 GFLOP/s, stream read 52-75 GB/s. The first value here (0.4e12) was not
+/// pessimistic: a K3 logits GEMV estimated at 22 ms took 50.4 ms. 50 GFLOP/s is below every
+/// measured rate of a kernel big enough to matter.
+pub const EST_FLOPS: f64 = 0.05e12;
+/// K1/K2 at encoder shapes measured 150-450 GFLOP/s: their pre-flight rate.
+pub const EST_GEMM_FLOPS: f64 = 0.1e12;
 pub const EST_BYTES_PER_S: f64 = 15e9;
 
 pub type T = u32;
@@ -380,3 +385,4 @@ impl Program {
 
 /// Pessimistic time estimate of an op from its flops and bytes moved.
 pub fn est(flops: f64, bytes: f64) -> f64 { flops / EST_FLOPS + bytes / EST_BYTES_PER_S }
+pub fn est_gemm(flops: f64, bytes: f64) -> f64 { flops / EST_GEMM_FLOPS + bytes / EST_BYTES_PER_S }

@@ -4,7 +4,7 @@
 //! and adds it to the `Builder`. Programs (and the T0 tests, and the probe battery) go through these.
 
 use crate::Error;
-use crate::plan::{Bind, Builder, T, est};
+use crate::plan::{Bind, Builder, T, est, est_gemm};
 use crate::vk::*;
 
 fn e(f32: bool) -> u64 { if f32 { 4 } else { 2 } }
@@ -28,9 +28,24 @@ fn extent(dims_strides: &[(u64, u64)], inner: u64) -> u64 {
 
 // ---------------------------------------------------------------------------------------------- K1/K2
 
+/// maxComputeSharedMemorySize of the 860M under RADV (MEASURED, vulkaninfo: 65536). A pipeline over it
+/// crashes RADV's compiler (SIGFPE in libvulkan_radeon, seen with K1 4x4 tiles x 4 parts) rather than
+/// failing cleanly, so the manifest refuses it first.
+pub const SHARED_MAX: u64 = 65536;
+
+pub fn blk_shared_bytes(s: &GemmWmmaBlkSpec) -> u64 {
+    let (bm, bn) = (s.SGM as u64 * s.WM as u64 * 16, s.SGN as u64 * s.WN as u64 * 16);
+    (bm + bn) * (s.KSTEPS as u64 * 16 + 8) * 2 + bm * bn * 4
+}
+
+pub fn wmma_shared_bytes(s: &GemmWmmaSpec) -> u64 {
+    let (bm, bn, p) = (s.WM as u64 * 16, s.WN as u64 * 16, s.PARTS as u64);
+    p * bm * 16 * 2 + p * bn * 16 * 2 + p * bm * bn * 4
+}
+
 /// Which GEMM kernel and tile.
 #[derive(Clone, Copy, Debug)]
-pub enum GemmKernel { Wmma(GemmWmmaSpec), Fma(GemmFmaSpec) }
+pub enum GemmKernel { Wmma(GemmWmmaSpec), WmmaBlk(GemmWmmaBlkSpec), Fma(GemmFmaSpec) }
 
 /// C[z] = epilogue(alpha * A[z] B[z]^T + bias, res), A M x K (lda), B N x K (ldb) or tiled, C M x N.
 /// Large problems are split along M into several dispatches (bits of a row unchanged).
@@ -38,9 +53,19 @@ pub enum GemmKernel { Wmma(GemmWmmaSpec), Fma(GemmFmaSpec) }
 pub fn gemm(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: u32, a: T, w: T, c: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
     let (bm, bn, a32, b32, out32, res32, has_bias, has_res, tiled) = match k {
         GemmKernel::Wmma(s) => (s.WM * 16, s.WN * 16, false, false, s.OUT_F32, s.RES_F32, s.HAS_BIAS, s.HAS_RES, s.B_TILED),
+        GemmKernel::WmmaBlk(s) => (s.SGM * s.WM * 16, s.SGN * s.WN * 16, false, false, s.OUT_F32, s.RES_F32, s.HAS_BIAS, s.HAS_RES, false),
         GemmKernel::Fma(s) => (s.TM * 16, s.TN * 16, s.A_F32, s.B_F32, s.OUT_F32, s.RES_F32, s.HAS_BIAS, s.HAS_RES, false),
     };
-    if let GemmKernel::Wmma(s) = k { if s.WG_X != s.SG * s.PARTS { return Err(Error::Plan(format!("{label}: WG_X must be SG * PARTS"))); } }
+    if let GemmKernel::WmmaBlk(s) = k {
+        if s.WG_X != s.SG * s.SGM * s.SGN { return Err(Error::Plan(format!("{label}: WG_X must be SG * SGM * SGN"))); }
+        let shared = blk_shared_bytes(&s);
+        if shared > SHARED_MAX { return Err(Error::Plan(format!("{label}: blocked K1 needs {shared} bytes of shared memory (> {SHARED_MAX})"))); }
+    }
+    if let GemmKernel::Wmma(s) = k {
+        if s.WG_X != s.SG * s.PARTS { return Err(Error::Plan(format!("{label}: WG_X must be SG * PARTS"))); }
+        let shared = wmma_shared_bytes(&s);
+        if shared > SHARED_MAX { return Err(Error::Plan(format!("{label}: K1 tile {}x{} x {} parts needs {shared} bytes of shared memory (> {SHARED_MAX})", s.WM, s.WN, s.PARTS))); }
+    }
     if has_bias != bias.is_some() || has_res != res.is_some() { return Err(Error::Plan(format!("{label}: bias/res bindings disagree with spec"))); }
     if p.M == 0 || p.N == 0 || p.K == 0 { return Err(Error::Plan(format!("{label}: empty GEMM"))); }
     let (m, n, kk, z) = (p.M as u64, p.N as u64, p.K as u64, batch as u64);
@@ -54,37 +79,54 @@ pub fn gemm(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: 
     need(b, label, c, extent(&[(z, p.sc as u64), (m, p.ldc as u64)], n) * e(out32))?;
     if let Some(bi) = bias { need(b, label, bi, n * 4)?; }
     if let Some(r) = res { need(b, label, r, extent(&[(z, p.sr as u64), (m, p.ldr as u64)], n) * e(res32))?; }
-    let flops = |rows: u64| 2.0 * (rows * n * kk * z) as f64;
-    let bytes = |rows: u64| ((rows * kk * e(a32) + n * kk * e(b32) + rows * n * e(out32)) * z) as f64;
-    // rows per dispatch: a multiple of the tile, so the estimate stays under half the cap
+    let flops = |rows: u64, cols: u64| 2.0 * (rows * cols * kk * z) as f64;
+    let bytes = |rows: u64, cols: u64| ((rows * kk * e(a32) + cols * kk * e(b32) + rows * cols * e(out32)) * z) as f64;
+    // rows, then columns, per dispatch: multiples of the tile, so the estimate stays under half the cap.
+    // A row's (and a column's) bits do not depend on which dispatch computed it.
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
-    let mut rows = m.div_ceil(bm as u64) * bm as u64;
-    while rows > bm as u64 && est(flops(rows), bytes(rows)) > cap { rows = (rows / 2).div_ceil(bm as u64) * bm as u64; }
-    if z > 1 && rows < m { return Err(Error::Plan(format!("{label}: batched GEMM too large for one dispatch; split the batch"))); }
-    let mut r0 = 0u64;
+    let (bm, bn) = (bm as u64, bn as u64);
+    let mut rows = m.div_ceil(bm) * bm;
+    let mut cols = n.div_ceil(bn) * bn;
+    while rows > bm && est_gemm(flops(rows, cols), bytes(rows, cols)) > cap { rows = (rows / 2).div_ceil(bm) * bm; }
+    while cols > bn && est_gemm(flops(rows, cols), bytes(rows, cols)) > cap { cols = (cols / 2).div_ceil(bn) * bn; }
+    if tiled && cols < n && cols % 16 != 0 { return Err(Error::Plan(format!("{label}: tiled B splits on 16-column tiles"))); }
+    if z > 1 && (rows < m || cols < n) { return Err(Error::Plan(format!("{label}: batched GEMM too large for one dispatch; split the batch"))); }
+    let split = rows < m || cols < n;
     let mut part = 0;
+    let mut r0 = 0u64;
     while r0 < m {
         let mr = rows.min(m - r0);
-        let mut pp = p;
-        pp.M = mr as u32;
-        let aoff = r0 * p.lda as u64 * e(a32);
-        let coff = r0 * p.ldc as u64 * e(out32);
-        let roff = r0 * p.ldr as u64 * e(res32);
-        let mut binds = vec![Bind::r(0, a).at(aoff, 0), Bind::r(1, w), Bind::w(2, c).at(coff, 0)];
-        if let Some(bi) = bias { binds.push(Bind::r(3, bi)); }
-        if let Some(r) = res { binds.push(Bind::r(4, r).at(roff, 0)); }
-        let groups = [mr.div_ceil(bm as u64) as u32, n.div_ceil(bn as u64) as u32, batch];
-        let lab = if rows < m { format!("{label}#{part}") } else { label.to_string() };
-        let t = est(flops(mr), bytes(mr));
-        match k {
-            GemmKernel::Wmma(s) => {
-                let wp = GemmWmmaPush { M: pp.M, N: pp.N, K: pp.K, lda: pp.lda, ldb: pp.ldb, ldc: pp.ldc, ldr: pp.ldr, sa: pp.sa, sb: pp.sb, sc: pp.sc, sr: pp.sr, alpha: pp.alpha };
-                b.op(&lab, &s, &wp, groups, &binds, t)?;
+        let mut c0 = 0u64;
+        while c0 < n {
+            let nc = cols.min(n - c0);
+            let mut pp = p;
+            pp.M = mr as u32;
+            pp.N = nc as u32;
+            let aoff = r0 * p.lda as u64 * e(a32);
+            let woff = if tiled { (c0 / 16) * kk.div_ceil(16) * 256 * 2 } else { c0 * p.ldb as u64 * e(b32) };
+            let coff = (r0 * p.ldc as u64 + c0) * e(out32);
+            let roff = (r0 * p.ldr as u64 + c0) * e(res32);
+            let mut binds = vec![Bind::r(0, a).at(aoff, 0), Bind::r(1, w).at(woff, 0), Bind::w(2, c).at(coff, 0)];
+            if let Some(bi) = bias { binds.push(Bind::r(3, bi).at(c0 * 4, 0)); }
+            if let Some(r) = res { binds.push(Bind::r(4, r).at(roff, 0)); }
+            let groups = [mr.div_ceil(bm) as u32, nc.div_ceil(bn) as u32, batch];
+            let lab = if split { format!("{label}#{part}") } else { label.to_string() };
+            let t = est_gemm(flops(mr, nc), bytes(mr, nc));
+            match k {
+                GemmKernel::Wmma(s) => {
+                    let wp = GemmWmmaPush { M: pp.M, N: pp.N, K: pp.K, lda: pp.lda, ldb: pp.ldb, ldc: pp.ldc, ldr: pp.ldr, sa: pp.sa, sb: pp.sb, sc: pp.sc, sr: pp.sr, alpha: pp.alpha };
+                    b.op(&lab, &s, &wp, groups, &binds, t)?;
+                }
+                GemmKernel::WmmaBlk(s) => {
+                    let wp = GemmWmmaBlkPush { M: pp.M, N: pp.N, K: pp.K, lda: pp.lda, ldb: pp.ldb, ldc: pp.ldc, ldr: pp.ldr, sa: pp.sa, sb: pp.sb, sc: pp.sc, sr: pp.sr, alpha: pp.alpha };
+                    b.op(&lab, &s, &wp, groups, &binds, t)?;
+                }
+                GemmKernel::Fma(s) => b.op(&lab, &s, &pp, groups, &binds, t)?,
             }
-            GemmKernel::Fma(s) => b.op(&lab, &s, &pp, groups, &binds, t)?,
+            c0 += nc;
+            part += 1;
         }
         r0 += mr;
-        part += 1;
     }
     Ok(())
 }
@@ -107,12 +149,30 @@ pub fn gemv(b: &mut Builder, label: &str, s: GemvRowsSpec, p: GemvRowsPush, x: T
     if let Some(t) = res { need(b, label, t, extent(&[(r, p.ldr as u64)], n) * e(s.RES_F32))?; }
     if let Some(t) = scale { need(b, label, t, n * 4)?; }
     let npw = (s.WG_X / s.SG) as u64;
-    let mut binds = vec![Bind::r(0, x), Bind::r(1, w), Bind::w(2, y)];
-    if let Some(t) = bias { binds.push(Bind::r(3, t)); }
-    if let Some(t) = res { binds.push(Bind::r(4, t)); }
-    if let Some(t) = scale { binds.push(Bind::r(5, t)); }
-    let t = est(2.0 * (r * n * k) as f64, (n * k * if s.W_I8 { 1 } else { 2 }) as f64);
-    b.op(label, &s, &p, [n.div_ceil(npw) as u32, 1, 1], &binds, t)
+    let wsz = if s.W_I8 { 1 } else { 2 };
+    let t_of = |cols: u64| est(2.0 * (r * cols * k) as f64, (cols * k * wsz) as f64);
+    // split along N (output columns) so each dispatch stays under half the pre-flight cap; a column's
+    // bits do not depend on which dispatch computed it
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let mut cols = n.div_ceil(64) * 64;
+    while cols > 64 && t_of(cols) > cap { cols = (cols / 2).div_ceil(64) * 64; }
+    let (ey, er) = (e(s.OUT_F32), e(s.RES_F32));
+    let mut n0 = 0u64;
+    let mut part = 0;
+    while n0 < n {
+        let nc = cols.min(n - n0);
+        let mut pp = p;
+        pp.N = nc as u32;
+        let mut binds = vec![Bind::r(0, x), Bind::r(1, w).at(n0 * k * wsz, 0), Bind::w(2, y).at(n0 * ey, 0)];
+        if let Some(t) = bias { binds.push(Bind::r(3, t).at(n0 * 4, 0)); }
+        if let Some(t) = res { binds.push(Bind::r(4, t).at(n0 * er, 0)); }
+        if let Some(t) = scale { binds.push(Bind::r(5, t).at(n0 * 4, 0)); }
+        let lab = if cols < n { format!("{label}#{part}") } else { label.to_string() };
+        b.op(&lab, &s, &pp, [nc.div_ceil(npw) as u32, 1, 1], &binds, t_of(nc))?;
+        n0 += nc;
+        part += 1;
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------------ K4

@@ -27,7 +27,7 @@ fn battery_is_deterministic_and_gates() {
     let c = probe::run(&mut dev2).unwrap();
     assert_no_validation_messages(&dev2);
     eprintln!("battery: {} families, gpu {:.3} ms, max slice {:.3} ms, backend {}", a.families.len(), a.gpu_s * 1e3, a.max_slice_ms, a.backend.stamp());
-    assert!(a.families.len() >= 17, "every kernel family is in the battery");
+    assert!(a.families.len() >= 18, "every kernel family is in the battery");
     assert_eq!(a.digest, b.digest);
     assert_eq!(a.digest, c.digest, "a fresh device yields the same bits");
     assert_eq!(a.backend, c.backend);

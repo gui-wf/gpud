@@ -483,7 +483,7 @@ impl Device {
         for (a, b) in &pk.entries { key.extend_from_slice(&a.to_le_bytes()); key.extend_from_slice(&b.to_le_bytes()); }
         key.extend_from_slice(&pk.subgroup.unwrap_or(0).to_le_bytes());
         if let Some(p) = self.pipelines.get(&key) { return Ok(p.clone()); }
-        if kernel == Kernel::GemmWmma && !self.facts.coopmat_f16 { return Err(Error::NoDevice("K1 needs 16x16x16 f16 cooperative matrices".into())); }
+        if matches!(kernel, Kernel::GemmWmma | Kernel::GemmWmmaBlk) && !self.facts.coopmat_f16 { return Err(Error::NoDevice("K1 needs 16x16x16 f16 cooperative matrices".into())); }
         let (_, layout) = self.layout(kernel)?;
         let module = self.module(kernel)?;
         let map: Vec<vk::SpecializationMapEntry> = entries.iter().enumerate().map(|(i, (id, _))| vk::SpecializationMapEntry { constant_id: *id, offset: (i * 4) as u32, size: 4 }).collect();
@@ -690,13 +690,18 @@ impl Device {
         let all = |b: &Buffer| (b.buf, 0u64, b.bytes);
         let steps = vec![Step::Dispatch { pipeline: fill, buffers: vec![all(&out), all(&src)], push: fp, groups: [groups, 1, 1] }];
         let rec = self.record(&steps)?;
-        self.run(&rec)?;
+        let t = self.run(&rec)?;
         self.free_recording(rec);
+        if t * 1e3 > crate::plan::HARD_SLICE_MS { return Err(Error::SliceBudget(format!("probe fill took {:.1} ms", t * 1e3))); }
         let rp = ProbePush { n4, iters, value: 0 }.bytes();
         let steps = vec![Step::Dispatch { pipeline: read, buffers: vec![all(&src), all(&out)], push: rp, groups: [groups, 1, 1] }];
         let rec = self.record(&steps)?;
         let mut best = f64::MAX;
-        for _ in 0..rounds.max(1) { best = best.min(self.run(&rec)?); }
+        for _ in 0..rounds.max(1) {
+            let t = self.run(&rec)?;
+            if t * 1e3 > crate::plan::HARD_SLICE_MS { self.free_recording(rec); return Err(Error::SliceBudget(format!("probe read took {:.1} ms", t * 1e3))); }
+            best = best.min(t);
+        }
         self.free_recording(rec);
         self.free(src);
         self.free(out);

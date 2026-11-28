@@ -147,8 +147,9 @@ fn gemm_ref(c: &GemmCase, a: &[f32], w: &[f32], bias: &[f32], res: &[f32], zi: u
 fn fma_spec(c: &GemmCase, parts: u32, out_f32: bool) -> GemmFmaSpec {
     GemmFmaSpec { TM: 2, TN: 2, PARTS: parts, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: out_f32, RES_F32: false, A_F32: false, B_F32: false }
 }
-fn wmma_spec(c: &GemmCase, parts: u32, out_f32: bool, tiled: bool) -> GemmWmmaSpec {
-    GemmWmmaSpec { WG_X: 32 * parts, SG: 32, WM: 2, WN: 2, PARTS: parts, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: out_f32, RES_F32: false, B_TILED: tiled }
+fn wmma_spec(c: &GemmCase, parts: u32, out_f32: bool, tiled: bool) -> GemmWmmaSpec { wmma_spec_t(c, parts, out_f32, tiled, 2, 2) }
+fn wmma_spec_t(c: &GemmCase, parts: u32, out_f32: bool, tiled: bool, wm: u32, wn: u32) -> GemmWmmaSpec {
+    GemmWmmaSpec { WG_X: 32 * parts, SG: 32, WM: wm, WN: wn, PARTS: parts, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: out_f32, RES_F32: false, B_TILED: tiled }
 }
 
 fn bounds_out(r: &[f64], e: &[f64], out_f32: bool) -> Vec<f64> {
@@ -200,7 +201,29 @@ fn k1_gemm_wmma_against_oracle_rowmajor_and_tiled() {
             check(&format!("k1 case{ci} parts{parts} tiled"), &tl, &r, &bd);
             // the pack-time tiled layout is a pure relayout: bit-equal to the row-major path
             assert!(rm.iter().zip(&tl).all(|(x, y)| x.to_bits() == y.to_bits()), "tiled != rowmajor (case {ci})");
-            if parts == 1 { prev = Some(rm); }
+            if parts == 1 { prev = Some(rm.clone()); }
+            // the workgroup-blocked variant: the same coopMatMulAdd sequence as PARTS = 1
+            if parts == 1 {
+                for (wm, wn, sgm, sgn, ks) in [(2u32, 2u32, 2u32, 2u32, 2u32), (4, 2, 2, 2, 2), (2, 4, 2, 2, 2), (2, 2, 4, 1, 2), (2, 2, 2, 2, 4), (2, 2, 4, 2, 1), (2, 2, 4, 2, 4)] {
+                    let sp = GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: false, RES_F32: false, KSTEPS: ks };
+                    let v = run_gemm(&mut dev, GemmKernel::WmmaBlk(sp), c, &a, &w, &bias, &res, false, false);
+                    check(&format!("k1blk case{ci} {wm}x{wn} sg{sgm}x{sgn} ks{ks}"), &v, &r, &bd);
+                    assert!(rm.iter().zip(&v).all(|(x, y)| x.to_bits() == y.to_bits()), "blocked {wm}x{wn} sg{sgm}x{sgn} != K1 p1 (case {ci})");
+                }
+            }
+            // the other register tilings: tiling moves where a row is summed, never in what order
+            for (wm, wn) in [(4u32, 4u32), (2, 4), (4, 2)] {
+                let sp = wmma_spec_t(c, parts, false, true, wm, wn);
+                if ops::wmma_shared_bytes(&sp) > ops::SHARED_MAX {
+                    let mut b = Builder::new();
+                    let t = b.tensor("x", Kind::Input, 1 << 20);
+                    let p = GemmFmaPush { M: 16, N: 16, K: 16, lda: 16, ldb: 16, ldc: 16, ldr: 16, ..Default::default() };
+                    assert!(ops::gemm(&mut b, "big", GemmKernel::Wmma(sp), p, 1, t, t, t, None, None).is_err(), "over-shared tile must be refused");
+                    continue;
+                }
+                let v = run_gemm(&mut dev, GemmKernel::Wmma(wmma_spec_t(c, parts, false, true, wm, wn)), c, &a, &w, &bias, &res, true, false);
+                assert!(rm.iter().zip(&v).all(|(x, y)| x.to_bits() == y.to_bits()), "tile {wm}x{wn} != 2x2 (case {ci})");
+            }
         }
         let _ = prev;
     }
@@ -302,5 +325,50 @@ fn gemm_mutation_controls() {
     let g = run_gemm(&mut dev, GemmKernel::Fma(fma_spec(&c, 1, true)), &c, &a, &wbad, &bias, &res, false, true);
     let bad = g.iter().zip(&r).zip(&bd).filter(|((x, y), b)| (**x as f64 - **y).abs() > **b).count();
     assert!(bad >= 1, "a corrupted weight must be detected");
+    assert_no_validation_messages(&dev);
+}
+
+/// A GEMM too big for one dispatch is split by rows and columns (the logits shape: 8 x 51866 x 1280).
+/// Each column's bits must equal those of a small unsplit GEMM over the same weight rows.
+#[test]
+fn gemm_split_dispatches_equal_unsplit_columns() {
+    let mut dev = open();
+    let big = GemmCase { m: 8, n: 51866, k: 1280, batch: 1, act: o::ACT_NONE, bias: true, res: false, res_first: false, alpha: 1.0 };
+    let (a, w, bias, res) = gemm_inputs(&big, 123, false);
+    let blk = GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 1, SGN: 4, ACT: 0, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, KSTEPS: 2 });
+    for kern in [blk, GemmKernel::Fma(fma_spec(&big, 1, false))] {
+        // the plan must have split it
+        let mut b = Builder::new();
+        let t = b.tensor("x", Kind::Input, 256 << 20);
+        let p = GemmFmaPush { M: 8, N: 51866, K: 1280, lda: 1280, ldb: 1280, ldc: 51866, ldr: 0, alpha: 1.0, ..Default::default() };
+        ops::gemm(&mut b, "probe", kern, p, 1, t, t, t, Some(t), None).unwrap();
+        assert!(b.ops().len() > 1, "{kern:?}: expected a split");
+        let full = run_gemm(&mut dev, kern, &big, &a, &w, &bias, &res, false, false);
+        for c0 in [0usize, 25000, 51866 - 700] {
+            let nc = 700.min(big.n - c0);
+            let c = GemmCase { n: nc, ..big };
+            let sub = run_gemm(&mut dev, kern, &c, &a, &w[c0 * big.k..(c0 + nc) * big.k], &bias[c0..c0 + nc], &res, false, false);
+            for i in 0..big.m { for j in 0..nc {
+                assert_eq!(sub[i * nc + j].to_bits(), full[i * big.n + c0 + j].to_bits(), "{kern:?}: row {i} col {}", c0 + j);
+            } }
+        }
+    }
+    assert_no_validation_messages(&dev);
+}
+
+/// K3 split along N at the logits shape equals unsplit column slices bit for bit.
+#[test]
+fn gemv_split_dispatches_equal_unsplit_columns() {
+    let mut dev = open();
+    let (rows, n, k) = (8usize, 51866usize, 1280usize);
+    let mut r = Rng(321);
+    let x = rf16(&(0..rows * k).map(|_| r.normal() as f32).collect::<Vec<_>>());
+    let w = rf16(&(0..n * k).map(|_| (r.normal() * 0.05) as f32).collect::<Vec<_>>());
+    let full = run_gemv(&mut dev, rows, n, k, &x, &w, false, 8);
+    for c0 in [0usize, 30016, n - 512] {
+        let nc = 512;
+        let sub = run_gemv(&mut dev, rows, nc, k, &x, &w[c0 * k..(c0 + nc) * k], false, 8);
+        for i in 0..rows { for j in 0..nc { assert_eq!(sub[i * nc + j].to_bits(), full[i * n + c0 + j].to_bits(), "row {i} col {}", c0 + j); } }
+    }
     assert_no_validation_messages(&dev);
 }

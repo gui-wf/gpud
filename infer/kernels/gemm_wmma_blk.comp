@@ -1,0 +1,126 @@
+#version 460
+// K1 variant gemm_wmma_blk: the K1 contract (C = epilogue(A * B^T), same push constants and bindings,
+// B row-major N x K) with workgroup blocking. SGM x SGN subgroups share one (SGM*WM*16) x (SGN*WN*16)
+// block; the A and B tiles of each KSTEPS*16-wide K step are staged once in shared memory by every thread with
+// 16-byte loads, then each subgroup multiplies its WM x WN tiles. Every output's sum is the sequence of
+// 16x16x16 coopMatMulAdd over k tiles 0, 1, 2, ... in order, the same sequence as gemm_wmma with
+// PARTS = 1: the results are bit-identical to it (T0 checks), only staging differs.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;               // = SG * SGM * SGN
+layout(constant_id = 1) const uint SG = 32;
+layout(constant_id = 2) const uint WM = 2;
+layout(constant_id = 3) const uint WN = 2;
+layout(constant_id = 4) const uint SGM = 2;
+layout(constant_id = 5) const uint SGN = 2;
+layout(constant_id = 6) const uint ACT = 0;
+layout(constant_id = 7) const bool HAS_BIAS = false;
+layout(constant_id = 8) const bool HAS_RES = false;
+layout(constant_id = 9) const bool RES_FIRST = false;
+layout(constant_id = 10) const bool OUT_F32 = false;
+layout(constant_id = 11) const bool RES_F32 = false;
+layout(constant_id = 12) const uint KSTEPS = 2;   // 16-wide k tiles per shared-memory stage
+
+layout(std430, binding = 0) readonly buffer BufA { float16_t a[]; };
+layout(std430, binding = 0) readonly buffer BufA4 { uvec4 a4[]; };
+layout(std430, binding = 1) readonly buffer BufB { float16_t b[]; };
+layout(std430, binding = 1) readonly buffer BufB4 { uvec4 b4[]; };
+layout(std430, binding = 2) writeonly buffer BufC16 { float16_t c16[]; };
+layout(std430, binding = 2) writeonly buffer BufC32 { float c32[]; };
+layout(std430, binding = 3) readonly buffer BufBias { float bias[]; };
+layout(std430, binding = 4) readonly buffer BufR16 { float16_t r16[]; };
+layout(std430, binding = 4) readonly buffer BufR32 { float r32[]; };
+
+layout(push_constant) uniform Push {
+    uint M; uint N; uint K;
+    uint lda; uint ldb; uint ldc; uint ldr;
+    uint sa; uint sb; uint sc; uint sr;
+    float alpha;
+} p;
+
+const uint BM = SGM * WM * 16u;
+const uint BN = SGN * WN * 16u;
+const uint KS = KSTEPS * 16u; // K per stage
+const uint KP = KS + 8u;      // padded row stride in shared (elements)
+shared float16_t sA[BM * KP];
+shared float16_t sB[BN * KP];
+shared float sC[BM * BN];
+
+void stage(uint base, bool isA, uint rows, uint r0, uint k0, uint ld, uint lim) {
+    const uint WG = gl_WorkGroupSize.x;
+    for (uint e = gl_LocalInvocationID.x; e < rows * (KS / 8u); e += WG) {
+        const uint r = e / (KS / 8u), c = (e % (KS / 8u)) * 8u;
+        const uint g = r0 + r, gk = k0 + c;
+        const uint so = r * KP + c;
+        const uint idx = base + g * ld + gk;
+        if (g < lim && gk + 8u <= p.K && (idx & 7u) == 0u) {
+            uvec4 v = isA ? a4[idx / 8u] : b4[idx / 8u];
+            uint w[4] = uint[4](v.x, v.y, v.z, v.w);
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                f16vec2 h = unpackFloat2x16(w[q]);
+                if (isA) { sA[so + 2u * q] = h.x; sA[so + 2u * q + 1u] = h.y; }
+                else { sB[so + 2u * q] = h.x; sB[so + 2u * q + 1u] = h.y; }
+            }
+        } else {
+            [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                float16_t h = float16_t(0.0);
+                if (g < lim && gk + q < p.K) h = isA ? a[idx + q] : b[idx + q];
+                if (isA) sA[so + q] = h; else sB[so + q] = h;
+            }
+        }
+    }
+}
+
+void main() {
+    const uint sgid = gl_SubgroupID;
+    const uint sgm = sgid / SGN, sgn = sgid % SGN;
+    const uint m0 = gl_WorkGroupID.x * BM;
+    const uint n0 = gl_WorkGroupID.y * BN;
+    const uint z = gl_WorkGroupID.z;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[WM * WN];
+    [[unroll]] for (uint i = 0u; i < WM * WN; ++i) acc[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[WM];
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+
+    const uint KT = (p.K + 15u) / 16u;
+    for (uint k0 = 0u; k0 < p.K; k0 += KS) {
+        barrier();
+        stage(z * p.sa, true, BM, m0, k0, p.lda, p.M);
+        stage(z * p.sb, false, BN, n0, k0, p.ldb, p.N);
+        barrier();
+        [[unroll]] for (uint kk = 0u; kk < KSTEPS; ++kk) {
+            if (k0 / 16u + kk >= KT) break;
+            [[unroll]] for (uint i = 0u; i < WM; ++i) coopMatLoad(ma[i], sA, (sgm * WM * 16u + i * 16u) * KP + kk * 16u, KP, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0u; j < WN; ++j) {
+                coopMatLoad(mb, sB, (sgn * WN * 16u + j * 16u) * KP + kk * 16u, KP, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint i = 0u; i < WM; ++i) acc[i * WN + j] = coopMatMulAdd(ma[i], mb, acc[i * WN + j]);
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < WM; ++i) {
+        [[unroll]] for (uint j = 0u; j < WN; ++j) {
+            coopMatStore(acc[i * WN + j], sC, (sgm * WM * 16u + i * 16u) * BN + sgn * WN * 16u + j * 16u, BN, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    barrier();
+    const uint WG = gl_WorkGroupSize.x;
+    for (uint e = gl_LocalInvocationID.x; e < BM * BN; e += WG) {
+        uint r = e / BN, c = e % BN;
+        uint gm = m0 + r, gn = n0 + c;
+        if (gm >= p.M || gn >= p.N) continue;
+        float bv = HAS_BIAS ? bias[gn] : 0.0;
+        float rv = 0.0;
+        if (HAS_RES) {
+            uint ri = z * p.sr + gm * p.ldr + gn;
+            rv = RES_F32 ? r32[ri] : float(r16[ri]);
+        }
+        float y = epilogue(sC[e], p.alpha, HAS_BIAS, bv, HAS_RES, rv, ACT, RES_FIRST);
+        uint ci = z * p.sc + gm * p.ldc + gn;
+        if (OUT_F32) c32[ci] = y; else c16[ci] = float16_t(y);
+    }
+}

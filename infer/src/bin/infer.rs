@@ -1,1 +1,229 @@
-fn main() {}
+//! spirivia-infer: bench and verify on the same engine the worker uses.
+//!
+//!   spirivia-infer facts                         device facts, heap budgets
+//!   spirivia-infer verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate]
+//!                                                warm-up battery + gate, pipeline binaries, blob hashes
+//!   spirivia-infer bench [--rounds N] [--json FILE]
+//!                                                the core's measured decisions: K1 vs K2 at encoder
+//!                                                shapes, K1/K2 vs K3 at decoder row counts, K3 f16 vs
+//!                                                int8 at the logits shape, residence (GTT vs carve-out)
+//!
+//! Every program is calibrated first (each op alone, timestamps read) and runs in slices of at most
+//! 16 ms of GPU time; any slice over 50 ms aborts the run.
+
+use spirivia_infer::ops::{self, GemmKernel};
+use spirivia_infer::plan::{Builder, Kind, Program, DEFAULT_SLICE_MS};
+use spirivia_infer::vk::*;
+use spirivia_infer::{blob, probe, Error};
+use std::path::PathBuf;
+
+fn arg(args: &[String], k: &str) -> Option<String> { args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned()) }
+
+fn cpu_s() -> f64 {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    let t = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 * 1e-6;
+    t(ru.ru_utime) + t(ru.ru_stime)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let r = match args.get(1).map(|s| s.as_str()) {
+        Some("facts") => facts(),
+        Some("verify") => verify(&args),
+        Some("bench") => bench(&args),
+        _ => { eprintln!("usage: spirivia-infer facts | verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate] | bench [--rounds N] [--json FILE]"); std::process::exit(2) }
+    };
+    if let Err(e) = r { eprintln!("error: {e}"); std::process::exit(1); }
+}
+
+fn facts() -> Result<(), Error> {
+    let dev = Device::open(DeviceOptions::default())?;
+    println!("{:#?}", dev.facts());
+    for (i, (b, u)) in dev.heap_budget().iter().enumerate() { println!("heap {i}: budget {} MiB, usage {} MiB", b >> 20, u >> 20); }
+    Ok(())
+}
+
+fn verify(args: &[String]) -> Result<(), Error> {
+    let validate = args.iter().any(|a| a == "--validate");
+    let cache = arg(args, "--cache").map(PathBuf::from);
+    let mut dev = Device::open(DeviceOptions { validation: validate, cache_dir: cache })?;
+    let t0 = cpu_s();
+    let rep = probe::run(&mut dev)?;
+    let cpu = cpu_s() - t0;
+    println!("backend {}", rep.backend.stamp());
+    for (f, d) in &rep.families { println!("  {f:<14} {}", &blake3::Hash::from(*d).to_hex()[..16]); }
+    println!("battery digest {} (gpu {:.3} ms, max slice {:.3} ms, cpu {:.3} s incl. pipeline creation)", &blake3::Hash::from(rep.digest).to_hex()[..16], rep.gpu_s * 1e3, rep.max_slice_ms, cpu);
+    if let Some(d) = arg(args, "--probe-dir") { println!("gate: {:?}", probe::gate(&PathBuf::from(d), &rep)?); }
+    if let Some(b) = arg(args, "--blob") {
+        let bl = blob::Blob::open(&PathBuf::from(&b))?;
+        bl.verify()?;
+        println!("blob {b}: {} entries, index {}", bl.entries.len(), &blake3::Hash::from(bl.index_hash).to_hex()[..16]);
+    }
+    if validate {
+        let m = dev.take_messages();
+        if !m.is_empty() { for x in &m { eprintln!("{x}"); } return Err(Error::Vulkan(format!("{} validation messages", m.len()))); }
+        println!("validation: clean");
+    }
+    Ok(())
+}
+
+struct Bench { dev: Device, rounds: usize, rows: Vec<serde_json::Value> }
+
+impl Bench {
+    /// Calibrate every program of a group, then run them round-robin (`rounds` times each), so that
+    /// contention from other GPU users spreads over all variants alike. Reports the best and the median
+    /// GPU time per run (timestamps include time the queue was preempted by other contexts) and the
+    /// process CPU time per run.
+    fn group(&mut self, items: Vec<(String, Program, f64, f64)>) -> Result<(), Error> {
+        let mut items = items;
+        for it in items.iter_mut() { it.1.calibrate(&mut self.dev, DEFAULT_SLICE_MS)?; }
+        let n = items.len();
+        let mut g = vec![Vec::new(); n];
+        let mut cpu = vec![0.0; n];
+        for _ in 0..self.rounds {
+            for (i, it) in items.iter().enumerate() {
+                let c0 = cpu_s();
+                g[i].push(it.1.run(&mut self.dev)?.gpu_s);
+                cpu[i] += cpu_s() - c0;
+            }
+        }
+        for (i, (name, p, flops, bytes)) in items.into_iter().enumerate() {
+            let mut v = g[i].clone();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let (best, med) = (v[0], v[v.len() / 2]);
+            let c = cpu[i] / self.rounds as f64;
+            println!("{name:<40} best {:>8.3} ms  med {:>8.3} ms  {:>7.1} GFLOP/s {:>6.1} GB/s  cpu {:>6.3} ms  slices {}",
+                best * 1e3, med * 1e3, flops / best / 1e9, bytes / best / 1e9, c * 1e3, p.slices.len());
+            self.rows.push(serde_json::json!({ "name": name, "best_ms": best * 1e3, "median_ms": med * 1e3, "gflops": flops / best / 1e9, "gbps": bytes / best / 1e9, "cpu_ms": c * 1e3, "slices": p.slices.len() }));
+            p.free(&mut self.dev);
+        }
+        Ok(())
+    }
+}
+
+fn fill(dev: &mut Device, p: &Program, t: u32, bytes: u64, seed: u64) -> Result<(), Error> {
+    let mut s = seed;
+    let v: Vec<u8> = (0..bytes / 2).flat_map(|_| { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); spirivia_infer::f16_bits(((s >> 40) as f32 / 16777216.0 - 0.5) * 0.2).to_le_bytes() }).collect();
+    p.write(dev, t, 0, &v)
+}
+
+fn gemm_prog(dev: &mut Device, k: GemmKernel, m: u32, n: u32, kk: u32, tiled: bool) -> Result<Program, Error> {
+    let mut b = Builder::new();
+    let ta = b.tensor("a", Kind::Input, (m * kk * 2) as u64);
+    let wb = if tiled { (n.div_ceil(16) * kk.div_ceil(16) * 512) as u64 } else { (n * kk * 2) as u64 };
+    let tw = b.tensor("w", Kind::Weight, wb);
+    let tc = b.tensor("c", Kind::Intermediate, (m * n * 2) as u64);
+    let tz = b.tensor("sink", Kind::Output, 16);
+    let p = GemmFmaPush { M: m, N: n, K: kk, lda: kk, ldb: kk, ldc: n, ldr: n, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 };
+    ops::gemm(&mut b, "gemm", k, p, 1, ta, tw, tc, None, None)?;
+    // keep the output alive: copy 16 bytes of it out
+    ops::probe(&mut b, "sink", ProbeSpec { MODE: 1 }, 1, 1, Some(tc), tz, 0)?;
+    let prog = b.finish(dev)?;
+    fill(dev, &prog, ta, (m * kk * 2) as u64, 1)?;
+    fill(dev, &prog, tw, wb, 2)?;
+    Ok(prog)
+}
+
+fn gemv_prog(dev: &mut Device, rows: u32, n: u32, k: u32, i8w: bool) -> Result<Program, Error> {
+    let mut b = Builder::new();
+    let tx = b.tensor("x", Kind::Input, (rows * k * 2) as u64);
+    let tw = b.tensor("w", Kind::Weight, (n * k * if i8w { 1 } else { 2 }) as u64);
+    let ts = i8w.then(|| b.tensor("s", Kind::Weight, (n * 4) as u64));
+    let ty = b.tensor("y", Kind::Output, (rows * n * 2) as u64);
+    let rmax = rows.next_power_of_two().max(8);
+    ops::gemv(&mut b, "gemv", GemvRowsSpec { WG_X: 256, SG: 64, RMAX: rmax, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, X_F32: false, W_I8: i8w },
+        GemvRowsPush { R: rows, N: n, K: k, ldx: k, ldy: n, ldr: 0, alpha: 1.0 }, tx, tw, ty, None, None, ts)?;
+    let p = b.finish(dev)?;
+    fill(dev, &p, tx, (rows * k * 2) as u64, 3)?;
+    fill(dev, &p, tw, (n * k * if i8w { 1 } else { 2 }) as u64, 4)?;
+    if let Some(t) = ts { p.write(dev, t, 0, &vec![0u8; (n * 4) as usize])?; }
+    Ok(p)
+}
+
+fn wmma_cfg(wm: u32, wn: u32, parts: u32, tiled: bool) -> GemmKernel { GemmKernel::Wmma(GemmWmmaSpec { WG_X: 32 * parts, SG: 32, WM: wm, WN: wn, PARTS: parts, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, B_TILED: tiled }) }
+fn blk(wm: u32, wn: u32, sgm: u32, sgn: u32) -> GemmKernel { blk_k(wm, wn, sgm, sgn, 2) }
+fn blk_k(wm: u32, wn: u32, sgm: u32, sgn: u32, ks: u32) -> GemmKernel { GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, KSTEPS: ks }) }
+fn wmma(parts: u32) -> GemmKernel { GemmKernel::Wmma(GemmWmmaSpec { WG_X: 32 * parts, SG: 32, WM: 2, WN: 2, PARTS: parts, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, B_TILED: false }) }
+fn wmma_t(parts: u32) -> GemmKernel { match wmma(parts) { GemmKernel::Wmma(s) => GemmKernel::Wmma(GemmWmmaSpec { B_TILED: true, ..s }), k => k } }
+fn fma(tm: u32, tn: u32) -> GemmKernel { GemmKernel::Fma(GemmFmaSpec { TM: tm, TN: tn, PARTS: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, A_F32: false, B_F32: false }) }
+
+fn bench(args: &[String]) -> Result<(), Error> {
+    let rounds: usize = arg(args, "--rounds").and_then(|s| s.parse().ok()).unwrap_or(5);
+    let dev = Device::open(DeviceOptions::default())?;
+    println!("device {} ({}), compute queue family {}, LOW priority {}", dev.facts().name, dev.facts().driver_info, dev.facts().queue_family, dev.facts().global_priority_low);
+    let mut b = Bench { dev, rounds, rows: vec![] };
+    let only = arg(args, "--only");
+    let on = |sec: &str| only.as_deref().map(|o| o.split(',').any(|x| x == sec)).unwrap_or(true);
+
+    // residence: K13 stream_read, GTT vs the carve-out (64 MiB in the carve-out: it is shared with the
+    // display; the budget is checked first), sizes grown from small
+    if on("residence") {
+    println!("-- residence (K13 stream_read, best of {rounds})");
+    let budget = b.dev.heap_budget();
+    for &(res, mb) in &[(Residence::Gtt, 16u64), (Residence::Gtt, 256), (Residence::Carveout, 16), (Residence::Carveout, 64)] {
+        if res == Residence::Carveout {
+            let dl = b.dev.facts().residence_types.iter().find(|r| r.0 == Residence::Carveout).map(|r| r.1);
+            let heap = dl.map(|t| b.dev.facts().memory_types[t as usize].1 as usize).unwrap_or(0);
+            let (bud, used) = budget.get(heap).copied().unwrap_or((0, 0));
+            if bud.saturating_sub(used) < (mb << 20) + (192 << 20) { println!("carve-out {mb} MiB skipped: heap budget {} MiB, used {} MiB", bud >> 20, used >> 20); continue; }
+        }
+        let gbs = b.dev.probe_read(res, mb << 20, rounds as u32)?;
+        println!("stream_read {res:?} {mb} MiB: {gbs:.1} GB/s");
+        b.rows.push(serde_json::json!({ "name": format!("stream_read {res:?} {mb}MiB"), "gbps": gbs }));
+    }
+
+    }
+    // K1 vs K2 at encoder shapes (Whisper turbo d=1280: qkv 3840, fc1 5120; wav2vec2 1024/4096),
+    // sizes grown from small
+    if on("encoder") {
+    println!("-- encoder GEMMs (M = frames of one window)");
+    for &(m, n, k) in &[(256u32, 1280u32, 1280u32), (1500, 1280, 1280), (1500, 3840, 1280), (1500, 5120, 1280), (1500, 1280, 5120), (1499, 4096, 1024)] {
+        let fl = 2.0 * (m as f64) * (n as f64) * (k as f64);
+        let by = ((m * k + n * k + m * n) * 2) as f64;
+        let mut items = Vec::new();
+        for (lab, kern, tiled) in [("K1 wmma 2x2 p1", wmma(1), false), ("K1 wmma 2x2 p1 tiled", wmma_t(1), true), ("K1 wmma 2x4 p1 tiled", wmma_cfg(2, 4, 1, true), true),
+            ("K1blk 2x2 sg2x2", blk(2, 2, 2, 2), false), ("K1blk 4x2 sg2x2", blk(4, 2, 2, 2), false), ("K1blk 2x4 sg2x2", blk(2, 4, 2, 2), false),
+            ("K1blk 2x2 sg4x2", blk(2, 2, 4, 2), false), ("K1blk 2x2 sg2x2 ks4", blk_k(2, 2, 2, 2, 4), false), ("K1blk 2x2 sg4x2 ks4", blk_k(2, 2, 4, 2, 4), false), ("K1blk 2x2 sg4x2 ks1", blk_k(2, 2, 4, 2, 1), false), ("K1blk 2x2 sg2x4", blk(2, 2, 2, 4), false), ("K1blk 4x4 sg1x2", blk(4, 4, 1, 2), false),
+            ("K2 fma 4x4", fma(4, 4), false)] {
+            let p = gemm_prog(&mut b.dev, kern, m, n, k, tiled)?;
+            items.push((format!("{lab} {m}x{n}x{k}"), p, fl, by));
+        }
+        b.group(items)?;
+    }
+
+    }
+    // decoder row counts: K1/K2 GEMM vs K3 GEMV (Whisper decoder 1280 x 1280; beam 5 x windows)
+    if on("decoder") {
+    println!("-- decoder rows (N = K = 1280)");
+    for &rows in &[1u32, 5, 10, 20, 40] {
+        let (n, k) = (1280u32, 1280u32);
+        let fl = 2.0 * (rows * n * k) as f64;
+        let by = (n * k * 2) as f64;
+        let items = vec![
+            (format!("K3 gemv f16 R={rows}"), gemv_prog(&mut b.dev, rows, n, k, false)?, fl, by),
+            (format!("K1 wmma p4 M={rows}"), gemm_prog(&mut b.dev, wmma(4), rows, n, k, false)?, fl, by),
+            (format!("K2 fma 1x2 M={rows}"), gemm_prog(&mut b.dev, fma(1, 2), rows, n, k, false)?, fl, by),
+            (format!("K1blk 1x2 sg1x4 M={rows}"), gemm_prog(&mut b.dev, blk(1, 2, 1, 4), rows, n, k, false)?, fl, by),
+            (format!("K1blk 2x2 sg1x4 M={rows}"), gemm_prog(&mut b.dev, blk(2, 2, 1, 4), rows, n, k, false)?, fl, by),
+        ];
+        b.group(items)?;
+    }
+
+    }
+    // logits: 51866 x 1280, f16 vs int8 weights (the int8 Precision)
+    if on("logits") {
+    println!("-- logits (N = 51866, K = 1280)");
+    for &rows in &[5u32, 40] {
+        let fl = 2.0 * rows as f64 * 51866.0 * 1280.0;
+        let mut items = Vec::new();
+        for i8w in [false, true] {
+            items.push((format!("K3 logits {} R={rows}", if i8w { "int8" } else { "f16" }), gemv_prog(&mut b.dev, rows, 51866, 1280, i8w)?, fl, 51866.0 * 1280.0 * if i8w { 1.0 } else { 2.0 }));
+        }
+        items.push((format!("K1blk logits 2x2 sg1x4 M={rows}"), gemm_prog(&mut b.dev, blk(2, 2, 1, 4), rows, 51866, 1280, false)?, fl, 51866.0 * 1280.0 * 2.0));
+        b.group(items)?;
+    }
+    }
+    if let Some(f) = arg(args, "--json") { std::fs::write(f, serde_json::to_vec_pretty(&b.rows).unwrap())?; }
+    Ok(())
+}
