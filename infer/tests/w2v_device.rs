@@ -13,12 +13,15 @@ use spirivia_infer::vk::Device;
 
 /// The packed blob of the checkpoint, built once into the fixture directory (packing is deterministic).
 fn blob() -> Blob {
-    let p = dir().join("w2v-pt.blob");
+    let p = dir().join("w2v-pt-split.blob");
     if !p.exists() { w2v::pack(&checkpoint(), &p).expect("pack"); }
     Blob::open(&p).expect("blob")
 }
 
-fn weights(dev: &mut Device) -> Weights { Weights::load(dev, &blob()).expect("weights") }
+/// The precision plan under test: W2V_PRECISION=f16 for the F16Store plan, else the split plan.
+fn precision() -> w2v::Precision { if std::env::var("W2V_PRECISION").as_deref() == Ok("f16") { w2v::Precision::F16Store } else { w2v::Precision::F32Split } }
+
+fn weights(dev: &mut Device) -> Weights { Weights::load(dev, &blob(), precision()).expect("weights") }
 
 struct Golden { st: Vec<u8>, meta: serde_json::Value }
 impl Golden {
@@ -66,6 +69,15 @@ fn t1(tag: &str) {
         assert!(v.as_f64().unwrap() < 65504.0 / 8.0, "{tag}: f16 storage point {k} reaches {v}: the precision plan needs f32 there");
     }
     let (_, wave) = g.get("wave");
+    // the plan's emulation: the f16 plan's lives in the golden, the split plan's in its own pinned file
+    let (plan, ek) = match precision() {
+        w2v::Precision::F16Store => (Golden::load(tag), "emu"),
+        w2v::Precision::F32Split => {
+            let sg = Golden::load(&format!("split_{tag}"));
+            assert_eq!(sg.meta["split_generator_crc32"].as_u64().unwrap() as u32, split_generator_crc(), "stale fixture golden_split_{tag}");
+            (sg, "emus")
+        }
+    };
     let mut dev = open();
     let w = weights(&mut dev);
     let samples = wave.len();
@@ -93,9 +105,13 @@ fn t1(tag: &str) {
     let mut first_fail = None;
     for n in &names {
         let (sh, r) = g.get(&format!("ref.{n}"));
-        let (_, e) = g.get(&format!("emu.{n}"));
+        let (_, e) = plan.get(&format!("{ek}.{n}"));
         let rows = sh[0] as u32;
         let d = p.tap(&mut dev, n, 0, rows).expect("tap");
+        if let Ok(dd) = std::env::var("W2V_DUMP") {
+            let bytes: Vec<u8> = d.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(format!("{dd}/{tag}.{n}.f32"), bytes).unwrap();
+        }
         let (gm, gr) = maxdiff(&d, &e);
         let (pm, pr) = maxdiff(&e, &r);
         let (rm, _) = maxdiff(&d, &r);
@@ -110,7 +126,7 @@ fn t1(tag: &str) {
         if !ok && first_fail.is_none() { first_fail = Some(n.clone()); }
     }
     let (_, r) = g.get("ref.emissions");
-    let (_, e) = g.get("emu.emissions");
+    let (_, e) = plan.get(&format!("{ek}.emissions"));
     let d = em[0].as_ref().unwrap();
     let (gm, gr) = maxdiff(d, &r);
     let (pm, pr) = maxdiff(&e, &r);
@@ -327,7 +343,13 @@ fn profile_bucket() {
     let labels: Vec<String> = p.prog.op_labels().iter().map(|s| s.to_string()).collect();
     let mut per: Vec<(f64, String, f64)> = p.prog.measured.clone().unwrap().iter().zip(&labels).zip(p.prog.ops_est()).map(|((t, l), e)| (*t * 1e3, l.clone(), e * 1e3)).collect();
     let mut by_kind: std::collections::BTreeMap<String, f64> = Default::default();
-    for (t, l, _) in &per { *by_kind.entry(l.split(['.', '#']).filter(|s| !s.starts_with('L') || s.len() > 3).last().unwrap_or("").to_string()).or_default() += t; }
+    for (t, l, _) in &per {
+        // "L12.fc1.gemm#3" -> "fc1.gemm"; "pos.gemm7" -> "pos.gemm"; "c3.im2col#1" -> "c3.im2col"
+        let base = l.split('#').next().unwrap();
+        let parts: Vec<&str> = base.split('.').filter(|s| !(s.starts_with('L') && s[1..].chars().all(|c| c.is_ascii_digit()))).collect();
+        let k = parts.join(".").trim_end_matches(|c: char| c.is_ascii_digit()).to_string();
+        *by_kind.entry(k).or_default() += t;
+    }
     if std::env::var("W2V_SLICES").is_ok() {
         let m = p.prog.measured.clone().unwrap();
         for round in 0..2 {
@@ -341,7 +363,9 @@ fn profile_bucket() {
     per.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
     eprintln!("bucket {spec}: {} ops, total {:.2} ms, {} slices", labels.len(), cal.gpu_s * 1e3, p.prog.slices.len());
     for (t, l, e) in per.iter().take(12) { eprintln!("  {t:8.3} ms  (est {e:7.3})  {l}"); }
-    for (k, t) in by_kind { eprintln!("  kind {k:<12} {t:9.3} ms"); }
+    let mut kinds: Vec<(String, f64)> = by_kind.into_iter().collect();
+    kinds.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    for (k, t) in kinds { eprintln!("  kind {k:<14} {t:9.3} ms"); }
     assert_no_validation_messages(&dev);
     p.free(&mut dev);
     w.free(&mut dev);

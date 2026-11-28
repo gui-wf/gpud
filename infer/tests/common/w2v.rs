@@ -22,6 +22,11 @@ pub fn generator_crc() -> u32 {
     crc32(&std::fs::read(p).expect("generator source"))
 }
 
+pub fn split_generator_crc() -> u32 {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/wav2vec2_split_ref.py");
+    crc32(&std::fs::read(p).expect("split generator source"))
+}
+
 pub fn dir() -> PathBuf {
     PathBuf::from(std::env::var("SPIRIVIA_INFER_FIXTURES").expect("SPIRIVIA_INFER_FIXTURES must name the wav2vec2 fixture directory (tools/wav2vec2_ref.py output)"))
 }

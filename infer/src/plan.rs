@@ -23,8 +23,10 @@ pub const HARD_SLICE_MS: f64 = 50.0;
 /// Default slice budget: one 60 Hz frame. No compositor frame-pacing probe can run headless here, so
 /// this is a stated choice (ESTIMATED), not a measurement; it is a parameter of `calibrate`.
 pub const DEFAULT_SLICE_MS: f64 = 16.0;
-/// Pre-flight refusal threshold for one op's estimated time at the pessimistic rates below.
-pub const OP_EST_CAP_MS: f64 = 25.0;
+/// Pre-flight refusal threshold for one op's estimated time at the pessimistic rates below (ops split
+/// themselves at half of it). 25 ms let single wav2vec2 ops MEASURE 12-17 ms, and on the shared GPU a
+/// packed slice then read up to 56 ms; 12 ms keeps every op near 6 ms.
+pub const OP_EST_CAP_MS: f64 = 12.0;
 /// Pessimistic rates for the estimate. MEASURED on the 860M (bench 2026-11-28): K1/K2 GEMMs 150-450
 /// GFLOP/s, K3 GEMV 50-160 GFLOP/s, stream read 52-75 GB/s. The first value here (0.4e12) was not
 /// pessimistic: a K3 logits GEMV estimated at 22 ms took 50.4 ms. 50 GFLOP/s is below every

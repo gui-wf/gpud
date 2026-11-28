@@ -1,7 +1,8 @@
 #version 460
 // K6 conv1d. MODE 0 direct (grouped and depthwise included): one thread per output (co, t, b),
 // out = epilogue(sum over ci in the group (outer) and tap k (inner), in that order, of w[co, ci, k] * x).
-// MODE 1 im2col: col[b * Tout + t, ci * KS + k] = x[b, ci, t * S - P + k * DIL] (zero outside), f16, so a
+// MODE 1 im2col: col[b * Tout + t, ci * KS + k] = x[b, ci, t * S - P + k * DIL] (zero outside), f16 (or
+// f32 with OUT_F32, for the K1 A_SPLIT path), so a
 // dense conv is im2col followed by K1 against w viewed as [Cout, Cin * KS]. Every tensor is addressed by
 // explicit strides (elements), so channel-major and time-major layouts both work.
 #extension GL_GOOGLE_include_directive : require
@@ -48,7 +49,8 @@ void main() {
         uint b = row / p.Tout, t = row % p.Tout;
         uint ci = col / p.KS, k = col % p.KS;
         int ts = int(t * p.S) - p.P + int(k * p.DIL);
-        o16[gid] = float16_t(xin(b, ci, ts));
+        float v = xin(b, ci, ts);
+        if (OUT_F32) o32[gid] = v; else o16[gid] = float16_t(v);
         return;
     }
     const uint total = p.B * p.Cout * p.Tout;

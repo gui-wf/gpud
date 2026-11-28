@@ -84,7 +84,7 @@ fn bidir(dev: &mut Device, bsz: usize, h: usize, tq: usize, tk: usize, d: usize,
     let hd = (h * d) as u32;
     let p = AttnBidirPush { Tq: tq as u32, Tk: tk as u32, q_st: hd, q_sh: d as u32, q_sb: tq as u32 * hd, k_st: hd, k_sh: d as u32, k_sb: tk as u32 * hd,
         v_st: hd, v_sh: d as u32, v_sb: tk as u32 * hd, o_st: hd, o_sh: d as u32, o_sb: tq as u32 * hd, scale };
-    ops::attn_bidir(&mut run.b, "attn", AttnBidirSpec { WG_X: 64, D: d as u32, KC: 32, OUT_F32: true, HAS_KLEN: klen.is_some() }, p, bsz as u32, h as u32, tqt, tkt, tvt, to, tl).unwrap();
+    ops::attn_bidir(&mut run.b, "attn", AttnBidirSpec { WG_X: 64, D: d as u32, KC: 32, OUT_F32: true, HAS_KLEN: klen.is_some(), QKV_F32: false }, p, bsz as u32, h as u32, tqt, tkt, tvt, to, tl).unwrap();
     as_f32(&run.go(dev)[0])
 }
 

@@ -35,7 +35,8 @@ pub const SHARED_MAX: u64 = 65536;
 
 pub fn blk_shared_bytes(s: &GemmWmmaBlkSpec) -> u64 {
     let (bm, bn) = (s.SGM as u64 * s.WM as u64 * 16, s.SGN as u64 * s.WN as u64 * 16);
-    (bm + bn) * (s.KSTEPS as u64 * 16 + 8) * 2 + bm * bn * 4
+    let kp = s.KSTEPS as u64 * 16 + 8;
+    (bm + bn) * kp * 2 + if s.DIRECT_C { 4 } else { bm * bn * 4 } + if s.A_SPLIT { bm * kp * 2 } else { 2 } + if s.B_SPLIT { bn * kp * 2 } else { 2 }
 }
 
 pub fn wmma_shared_bytes(s: &GemmWmmaSpec) -> u64 {
@@ -62,9 +63,24 @@ pub struct Offs { pub a: u64, pub w: u64, pub c: u64, pub bias: u64, pub res: u6
 /// `gemm` on views: operand X starts `off.X` bytes into its tensor.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_at(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: u32, a: T, w: T, c: T, bias: Option<T>, res: Option<T>, off: Offs) -> Result<(), Error> {
+    gemm_split(b, label, k, p, batch, a, w, None, c, bias, res, off)
+}
+
+/// `gemm_at` with the weights' low halves (`wlo`, same layout and offset as `w`) for the K1 B_SPLIT
+/// variant: required exactly when the spec has B_SPLIT.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_split(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: u32, a: T, w: T, wlo: Option<T>, c: T, bias: Option<T>, res: Option<T>, off: Offs) -> Result<(), Error> {
+    let bsplit = matches!(k, GemmKernel::WmmaBlk(s) if s.B_SPLIT);
+    if let GemmKernel::WmmaBlk(s) = k {
+        if s.DIRECT_C {
+            let (bm, bn) = (s.SGM * s.WM * 16, s.SGN * s.WN * 16);
+            if !s.OUT_F32 || p.M % bm != 0 || p.N % bn != 0 { return Err(Error::Plan(format!("{label}: DIRECT_C needs f32 output and full {bm}x{bn} tiles (M {}, N {})", p.M, p.N))); }
+        }
+    }
+    if bsplit != wlo.is_some() { return Err(Error::Plan(format!("{label}: weight low halves given iff B_SPLIT"))); }
     let (bm, bn, a32, b32, out32, res32, has_bias, has_res, tiled) = match k {
         GemmKernel::Wmma(s) => (s.WM * 16, s.WN * 16, false, false, s.OUT_F32, s.RES_F32, s.HAS_BIAS, s.HAS_RES, s.B_TILED),
-        GemmKernel::WmmaBlk(s) => (s.SGM * s.WM * 16, s.SGN * s.WN * 16, false, false, s.OUT_F32, s.RES_F32, s.HAS_BIAS, s.HAS_RES, false),
+        GemmKernel::WmmaBlk(s) => (s.SGM * s.WM * 16, s.SGN * s.WN * 16, s.A_SPLIT, false, s.OUT_F32, s.RES_F32, s.HAS_BIAS, s.HAS_RES, false),
         GemmKernel::Fma(s) => (s.TM * 16, s.TN * 16, s.A_F32, s.B_F32, s.OUT_F32, s.RES_F32, s.HAS_BIAS, s.HAS_RES, false),
     };
     if let GemmKernel::WmmaBlk(s) = k {
@@ -86,11 +102,15 @@ pub fn gemm_at(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batc
         need(b, label, w, off.w + ((z - 1) * p.sb as u64 + nt * kt * 256) * 2)?;
     } else {
         need(b, label, w, off.w + extent(&[(z, p.sb as u64), (n, p.ldb as u64)], kk) * e(b32))?;
+        if let Some(wl) = wlo { need(b, label, wl, off.w + extent(&[(z, p.sb as u64), (n, p.ldb as u64)], kk) * 2)?; }
     }
     need(b, label, c, off.c + extent(&[(z, p.sc as u64), (m, p.ldc as u64)], n) * e(out32))?;
     if let Some(bi) = bias { need(b, label, bi, off.bias + n * 4)?; }
     if let Some(r) = res { need(b, label, r, off.res + extent(&[(z, p.sr as u64), (m, p.ldr as u64)], n) * e(res32))?; }
-    let flops = |rows: u64, cols: u64| 2.0 * (rows * cols * kk * z) as f64;
+    let mmas = match k { GemmKernel::WmmaBlk(s) => 1.0 + s.A_SPLIT as u8 as f64 + s.B_SPLIT as u8 as f64, _ => 1.0 };
+    // the matrix units run whole k stages: K pads up to the stage width (K = 10 costs a 32-wide stage)
+    let kpad = match k { GemmKernel::WmmaBlk(s) => kk.div_ceil(16 * s.KSTEPS as u64) * 16 * s.KSTEPS as u64, GemmKernel::Wmma(_) => kk.div_ceil(16) * 16, _ => kk };
+    let flops = |rows: u64, cols: u64| mmas * 2.0 * (rows * cols * kpad * z) as f64;
     let bytes = |rows: u64, cols: u64| ((rows * kk * e(a32) + cols * kk * e(b32) + rows * cols * e(out32)) * z) as f64;
     // rows, then columns, per dispatch: multiples of the tile, so the estimate stays under half the cap.
     // A row's (and a column's) bits do not depend on which dispatch computed it.
@@ -119,6 +139,7 @@ pub fn gemm_at(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batc
             let roff = (r0 * p.ldr as u64 + c0) * e(res32);
             let mut binds = vec![Bind::r(0, a).at(off.a + aoff, 0), Bind::r(1, w).at(off.w + woff, 0), Bind::w(2, c).at(off.c + coff, 0)];
             if let Some(bi) = bias { binds.push(Bind::r(3, bi).at(off.bias + c0 * 4, 0)); }
+            if let Some(wl) = wlo { binds.push(Bind::r(5, wl).at(off.w + woff, 0)); }
             if let Some(r) = res { binds.push(Bind::r(4, r).at(off.res + roff, 0)); }
             let groups = [mr.div_ceil(bm) as u32, nc.div_ceil(bn) as u32, batch];
             let lab = if split { format!("{label}#{part}") } else { label.to_string() };
@@ -232,9 +253,9 @@ pub fn attn_bidir(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidirPu
     if s.HAS_KLEN != klen.is_some() { return Err(Error::Plan(format!("{label}: klen binding disagrees with spec"))); }
     let (bb, h, d) = (batch as u64, heads as u64, s.D as u64);
     let (tq, tk) = (p.Tq as u64, p.Tk as u64);
-    need(b, label, q, extent(&[(bb, p.q_sb as u64), (h, p.q_sh as u64), (tq, p.q_st as u64)], d) * 2)?;
-    need(b, label, k, extent(&[(bb, p.k_sb as u64), (h, p.k_sh as u64), (tk, p.k_st as u64)], d) * 2)?;
-    need(b, label, v, extent(&[(bb, p.v_sb as u64), (h, p.v_sh as u64), (tk, p.v_st as u64)], d) * 2)?;
+    need(b, label, q, extent(&[(bb, p.q_sb as u64), (h, p.q_sh as u64), (tq, p.q_st as u64)], d) * e(s.QKV_F32))?;
+    need(b, label, k, extent(&[(bb, p.k_sb as u64), (h, p.k_sh as u64), (tk, p.k_st as u64)], d) * e(s.QKV_F32))?;
+    need(b, label, v, extent(&[(bb, p.v_sb as u64), (h, p.v_sh as u64), (tk, p.v_st as u64)], d) * e(s.QKV_F32))?;
     need(b, label, o, extent(&[(bb, p.o_sb as u64), (h, p.o_sh as u64), (tq, p.o_st as u64)], d) * e(s.OUT_F32))?;
     if let Some(l) = klen { need(b, label, l, bb * 4)?; }
     // split along query rows (multiples of the workgroup) under half the pre-flight cap: one query's
@@ -250,7 +271,7 @@ pub fn attn_bidir(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidirPu
         let nq = chunk.min(tq - q0);
         let mut pp = p;
         pp.Tq = nq as u32;
-        let mut binds = vec![Bind::r(0, q).at(q0 * p.q_st as u64 * 2, 0), Bind::r(1, k), Bind::r(2, v), Bind::w(3, o).at(q0 * p.o_st as u64 * e(s.OUT_F32), 0)];
+        let mut binds = vec![Bind::r(0, q).at(q0 * p.q_st as u64 * e(s.QKV_F32), 0), Bind::r(1, k), Bind::r(2, v), Bind::w(3, o).at(q0 * p.o_st as u64 * e(s.OUT_F32), 0)];
         if let Some(l) = klen { binds.push(Bind::r(4, l)); }
         let lab = if chunk < tq { format!("{label}#{part}") } else { label.to_string() };
         b.op(&lab, &s, &pp, [nq.div_ceil(wg) as u32, heads, batch], &binds, t_of(nq))?;
@@ -343,18 +364,21 @@ pub fn conv1d_at(b: &mut Builder, label: &str, s: Conv1dSpec, mut p: Conv1dPush,
     if p.Tout as i64 > expect_tout.max(0) { return Err(Error::Plan(format!("{label}: Tout {} > {}", p.Tout, expect_tout))); }
     if s.MODE == 1 {
         let n = bb * p.Tout as u64 * cin * p.KS as u64;
-        need(b, label, o, n * 2)?;
+        let eo = e(s.OUT_F32);
+        need(b, label, o, n * eo)?;
         // MEASURED on the 860M: 0.34 ns per element (gathered reads), so the estimate charges 0.6 ns
         let t_of = |n: u64| n as f64 * 0.6e-9;
         let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
         if t_of(n) <= cap { return b.op(label, &s, &p, grid1d(n), &[Bind::r(0, x).at(xoff, 0), Bind::w(2, o)], t_of(n)); }
         // split per batch row and along output time (rows b * Tout + t are contiguous in the output):
-        // frames [t0, t0 + nt) read input from t0 * S on, exact only without left padding
-        if p.P != 0 { return Err(Error::Plan(format!("{label}: im2col over the pre-flight cap needs P == 0 to split"))); }
+        // frames [t0, t0 + nt) read input from t0 * S - P on. The first chunk keeps the left padding;
+        // every later one starts at or after input 0 (chunk * S >= P), so it is a view with P = 0 and
+        // the right edge is still zero past the view's T.
         let cols = cin * p.KS as u64;
         let tout = p.Tout as u64;
         let mut chunk = tout;
         while chunk > 1 && t_of(chunk * cols) > cap { chunk = chunk.div_ceil(2); }
+        if p.P < 0 || (chunk < tout && chunk * (p.S as u64) < p.P as u64) { return Err(Error::Plan(format!("{label}: im2col chunk {chunk} too short for left padding {}", p.P))); }
         let (ein, full_t) = (e(s.IN_F32), p.T);
         let mut part = 0;
         for bi in 0..bb {
@@ -364,10 +388,12 @@ pub fn conv1d_at(b: &mut Builder, label: &str, s: Conv1dSpec, mut p: Conv1dPush,
                 let mut q = p;
                 q.B = 1;
                 q.Tout = nt as u32;
-                q.T = full_t - (t0 * p.S as u64) as u32;
-                let xo = xoff + (bi * p.i_sb as u64 + t0 * p.S as u64 * p.i_st as u64) * ein;
-                let oo = (bi * tout + t0) * cols * 2;
-                b.op(&format!("{label}#{part}"), &s, &q, grid1d(nt * cols), &[Bind::r(0, x).at(xo, 0), Bind::w(2, o).at(oo, nt * cols * 2)], t_of(nt * cols))?;
+                let start = if t0 == 0 { 0 } else { t0 * p.S as u64 - p.P as u64 };
+                if t0 > 0 { q.P = 0; }
+                q.T = (full_t as u64).saturating_sub(start) as u32;
+                let xo = xoff + (bi * p.i_sb as u64 + start * p.i_st as u64) * ein;
+                let oo = (bi * tout + t0) * cols * eo;
+                b.op(&format!("{label}#{part}"), &s, &q, grid1d(nt * cols), &[Bind::r(0, x).at(xo, 0), Bind::w(2, o).at(oo, nt * cols * eo)], t_of(nt * cols))?;
                 t0 += nt;
                 part += 1;
             }

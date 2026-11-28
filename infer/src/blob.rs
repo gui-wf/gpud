@@ -40,6 +40,13 @@ pub struct Entry {
 }
 
 /// f16 bits of every value, round to nearest even.
+/// The K1 split pair of f32 values: hi = f16(x), lo = f16((x - hi) * 2^11) (the B_SPLIT layout).
+pub fn split_f16(v: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    let hi: Vec<f32> = v.iter().map(|x| half::f16::from_f32(*x).to_f32()).collect();
+    let lo = v.iter().zip(&hi).map(|(x, h)| half::f16::from_f32((x - h) * 2048.0).to_f32()).collect();
+    (hi, lo)
+}
+
 pub fn to_f16(v: &[f32]) -> Vec<u16> { v.iter().map(|x| half::f16::from_f32(*x).to_bits()).collect() }
 
 /// The K1 `B_TILED` layout of an n x k row-major f16 matrix: tile (nt, kt) at ((nt * KT) + kt) * 256,
