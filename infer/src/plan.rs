@@ -351,6 +351,13 @@ impl Program {
         Ok(st)
     }
 
+    /// `run` without the after-the-fact ceiling check (diagnostics: which slice overran).
+    pub fn run_unchecked(&self, dev: &mut Device) -> Result<RunStats, Error> {
+        let rec = self.recording.as_ref().ok_or_else(|| Error::Plan("not recorded".into()))?;
+        let s = dev.run_slices(rec)?;
+        Ok(RunStats { gpu_s: s.iter().sum(), slices_s: s })
+    }
+
     fn buffer_of(&self, t: T) -> Result<(&Buffer, u64), Error> {
         if let Some(i) = self.owned_index[t as usize] { return Ok((&self.owned[i], 0)); }
         if let (Some(a), Some((_, off))) = (&self.arena, self.ext[t as usize]) {
@@ -374,6 +381,8 @@ impl Program {
     pub fn pipelines(&self) -> &[Pipeline] { &self.pipes }
     pub fn op_labels(&self) -> Vec<&str> { self.ops.iter().map(|o| o.label.as_str()).collect() }
     pub fn est_s(&self) -> f64 { self.ops.iter().map(|o| o.est_s).sum() }
+    /// Per-op pessimistic estimates (seconds), in op order.
+    pub fn ops_est(&self) -> Vec<f64> { self.ops.iter().map(|o| o.est_s).collect() }
 
     pub fn free(mut self, dev: &mut Device) {
         if let Some(r) = self.recording.take() { dev.free_recording(r); }
