@@ -6,6 +6,12 @@
 //   OP 20     add, 21 mul (a, b same shape)
 //   OP 22     GLU over rows of 2 * cols: out[r, c] = a[r, c] * sigmoid(a[r, cols + c])
 //   OP 30     2-D strided copy: out[i * os0 + j * os1] = a[i * is0 + j * is1], i < rows, j < cols
+//   OP 31     row mask: rows x cols, batches of is0 rows; out = a where (row % is0) < len[row / is0]
+//             (u32 lengths at binding 1), else +0.0 exactly (padded frames before a conv over time)
+//   OP 32     rotary embedding (HF rotate_half form): rows x cols, heads of is0 = head dim, position =
+//             row % is1; table b (f32) [positions, is0]: cos in [0, is0/2), sin in [is0/2, is0);
+//             out[d] = a[d] * cos - a[d + h] * sin (d < h), a[d] * cos + a[d - h] * sin (d >= h),
+//             each product rounded, then the sum (as torch's q * cos + rotate_half(q) * sin)
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
@@ -18,6 +24,7 @@ layout(std430, binding = 0) readonly buffer BufA16 { float16_t a16[]; };
 layout(std430, binding = 0) readonly buffer BufA32 { float a32[]; };
 layout(std430, binding = 1) readonly buffer BufB16 { float16_t b16[]; };
 layout(std430, binding = 1) readonly buffer BufB32 { float b32[]; };
+layout(std430, binding = 1) readonly buffer BufBU { uint bu[]; };
 layout(std430, binding = 2) writeonly buffer BufO16 { float16_t o16[]; };
 layout(std430, binding = 2) writeonly buffer BufO32 { float o32[]; };
 
@@ -40,6 +47,26 @@ void main() {
         if (gid >= p.rows * p.cols) return;
         uint i = gid / p.cols, j = gid % p.cols;
         st(i * p.os0 + j * p.os1, lda(i * p.is0 + j * p.is1));
+        return;
+    }
+    if (OP == 32u) {
+        if (gid >= p.rows * p.cols) return;
+        uint r = gid / p.cols, c = gid % p.cols;
+        uint hd = p.is0, h = hd / 2u, d = c % hd, j = d % h;
+        uint pos = r % p.is1;
+        float cs = b32[pos * hd + j], sn = b32[pos * hd + h + j];
+        float x = lda(gid);
+        float other = d < h ? -lda(gid + h) : lda(gid - h);
+        precise float t1 = x * cs;
+        precise float t2 = other * sn;
+        precise float y = t1 + t2;
+        st(gid, y);
+        return;
+    }
+    if (OP == 31u) {
+        if (gid >= p.rows * p.cols) return;
+        uint r = gid / p.cols;
+        st(gid, (r % p.is0) < bu[r / p.is0] ? lda(gid) : 0.0);
         return;
     }
     if (gid >= p.n) return;

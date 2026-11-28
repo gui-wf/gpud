@@ -66,7 +66,7 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     }
     if coopmat {
         let to = s.out("gemm_wmma_blk", (m * nn * 4) as u64);
-        ops::gemm(&mut s.b, "k1blk", GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 1, WN: 1, SGM: 2, SGN: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, KSTEPS: 2 }), gp, 1, ta, tw, to, Some(tb), None)?;
+        ops::gemm(&mut s.b, "k1blk", GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 1, WN: 1, SGM: 2, SGN: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false }), gp, 1, ta, tw, to, Some(tb), None)?;
     }
     let to = s.out("gemv_rows", (4 * nn * 4) as u64);
     ops::gemv(&mut s.b, "k3", GemvRowsSpec { WG_X: 128, SG: 64, RMAX: 8, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: false },
@@ -82,7 +82,7 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     let tk = s.in16("k", (t * d) as usize, 1.0);
     let tv = s.in16("v", (t * d) as usize, 1.0);
     let to = s.out("attn_bidir", (t * d * 4) as u64);
-    ops::attn_bidir(&mut s.b, "k5a", AttnBidirSpec { WG_X: 64, D: d, KC: 32, OUT_F32: true, HAS_KLEN: false },
+    ops::attn_bidir(&mut s.b, "k5a", AttnBidirSpec { WG_X: 64, D: d, KC: 32, OUT_F32: true, HAS_KLEN: false, QKV_F32: false, CHUNK_ACC: false },
         AttnBidirPush { Tq: t, Tk: t, q_st: d, q_sh: 0, q_sb: 0, k_st: d, k_sh: 0, k_sb: 0, v_st: d, v_sh: 0, v_sb: 0, o_st: d, o_sh: 0, o_sb: 0, scale: 0.125 }, 1, 1, tq, tk, tv, to, None)?;
     let tp = s.in16("pe", ((2 * t - 1) * d) as usize, 1.0);
     let tu = s.in32("u", d as usize, 0.3);
