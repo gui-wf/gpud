@@ -292,18 +292,25 @@ pub fn norm(b: &mut Builder, label: &str, s: NormSpec, mut p: NormPush, x: T, y:
 /// Bidirectional attention over B batches x H heads; klen (u32 per batch) when HAS_KLEN.
 #[allow(clippy::too_many_arguments)]
 pub fn attn_bidir(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidirPush, batch: u32, heads: u32, q: T, k: T, v: T, o: T, klen: Option<T>) -> Result<(), Error> {
+    attn_bidir_at(b, label, s, p, batch, heads, (q, 0), (k, 0), (v, 0), (o, 0), klen)
+}
+
+/// `attn_bidir` with each of q, k, v, o starting `off` elements into its tensor (q, k and v as column
+/// ranges of one fused projection; the offset is a binding offset, so the kernel is unchanged).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_bidir_at(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidirPush, batch: u32, heads: u32, (q, qo): (T, u64), (k, ko): (T, u64), (v, vo): (T, u64), (o, oo): (T, u64), klen: Option<T>) -> Result<(), Error> {
     if s.HAS_KLEN != klen.is_some() { return Err(Error::Plan(format!("{label}: klen binding disagrees with spec"))); }
     let (bb, h, d) = (batch as u64, heads as u64, s.D as u64);
     let (tq, tk) = (p.Tq as u64, p.Tk as u64);
-    need(b, label, q, extent(&[(bb, p.q_sb as u64), (h, p.q_sh as u64), (tq, p.q_st as u64)], d) * e(s.QKV_F32))?;
-    need(b, label, k, extent(&[(bb, p.k_sb as u64), (h, p.k_sh as u64), (tk, p.k_st as u64)], d) * e(s.QKV_F32))?;
-    need(b, label, v, extent(&[(bb, p.v_sb as u64), (h, p.v_sh as u64), (tk, p.v_st as u64)], d) * e(s.QKV_F32))?;
-    need(b, label, o, extent(&[(bb, p.o_sb as u64), (h, p.o_sh as u64), (tq, p.o_st as u64)], d) * e(s.OUT_F32))?;
+    need(b, label, q, (qo + extent(&[(bb, p.q_sb as u64), (h, p.q_sh as u64), (tq, p.q_st as u64)], d)) * e(s.QKV_F32))?;
+    need(b, label, k, (ko + extent(&[(bb, p.k_sb as u64), (h, p.k_sh as u64), (tk, p.k_st as u64)], d)) * e(s.QKV_F32))?;
+    need(b, label, v, (vo + extent(&[(bb, p.v_sb as u64), (h, p.v_sh as u64), (tk, p.v_st as u64)], d)) * e(s.QKV_F32))?;
+    need(b, label, o, (oo + extent(&[(bb, p.o_sb as u64), (h, p.o_sh as u64), (tq, p.o_st as u64)], d)) * e(s.OUT_F32))?;
     if let Some(l) = klen { need(b, label, l, bb * 4)?; }
     // Split along batch, then heads, then query rows so each dispatch stays under half the pre-flight
     // cap. A query row's result depends only on its own q row and its batch's keys (visited in the same
     // order from key 0), never on which dispatch computed it, so the split changes no bits.
-    let t_of = |nb: u64, nh: u64, nq: u64| est((nb * nh * nq * tk * (4 * d + 30)) as f64, (nb * nh * (nq + 2 * tk) * d * 2) as f64);
+    let t_of = |nb: u64, nh: u64, nq: u64| est((nb * nh * nq * tk * (4 * d + 30)) as f64, (nb * nh * (nq + 2 * tk) * d * e(s.QKV_F32)) as f64);
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let (mut nb, mut nh, mut nq) = (bb, h, tq);
     while nb > 1 && t_of(nb, nh, nq) > cap { nb = nb.div_ceil(2); }
@@ -324,11 +331,11 @@ pub fn attn_bidir(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidirPu
                 let cq = nq.min(tq - t0);
                 let mut pp = p;
                 pp.Tq = cq as u32;
-                let qo = (b0 * p.q_sb as u64 + h0 * p.q_sh as u64 + t0 * p.q_st as u64) * e(s.QKV_F32);
-                let ko = (b0 * p.k_sb as u64 + h0 * p.k_sh as u64) * e(s.QKV_F32);
-                let vo = (b0 * p.v_sb as u64 + h0 * p.v_sh as u64) * e(s.QKV_F32);
-                let oo = (b0 * p.o_sb as u64 + h0 * p.o_sh as u64 + t0 * p.o_st as u64) * eo;
-                let mut binds = vec![Bind::r(0, q).at(qo, 0), Bind::r(1, k).at(ko, 0), Bind::r(2, v).at(vo, 0), Bind::w(3, o).at(oo, 0)];
+                let qa = (qo + b0 * p.q_sb as u64 + h0 * p.q_sh as u64 + t0 * p.q_st as u64) * e(s.QKV_F32);
+                let ka = (ko + b0 * p.k_sb as u64 + h0 * p.k_sh as u64) * e(s.QKV_F32);
+                let va = (vo + b0 * p.v_sb as u64 + h0 * p.v_sh as u64) * e(s.QKV_F32);
+                let oa = (oo + b0 * p.o_sb as u64 + h0 * p.o_sh as u64 + t0 * p.o_st as u64) * eo;
+                let mut binds = vec![Bind::r(0, q).at(qa, 0), Bind::r(1, k).at(ka, 0), Bind::r(2, v).at(va, 0), Bind::w(3, o).at(oa, extent(&[(cb, p.o_sb as u64), (ch, p.o_sh as u64), (cq, p.o_st as u64)], d) * eo)];
                 if let Some(l) = klen { binds.push(Bind::r(4, l).at(b0 * 4, 0)); }
                 let lab = if split { format!("{label}#{part}") } else { label.to_string() };
                 b.op(&lab, &s, &pp, [cq.div_ceil(wg) as u32, ch as u32, cb as u32], &binds, t_of(cb, ch, cq))?;

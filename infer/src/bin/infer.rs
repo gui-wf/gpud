@@ -31,6 +31,13 @@
 //!   spirivia-infer transcribe --blob FILE --tokenizer tokenizer.json [--precision fma|split|f16w]
 //!                  [--attention full|local] [--slots N] [--validate] [--json FILE] <wav>...
 //!                                                Parakeet-TDT-0.6b-v3: tokens (frame, duration) and words
+//!   spirivia-infer pack-granite <export.safetensors> <out.blob>
+//!                                                granite weight blob from tools/granite_ref.py export
+//!   spirivia-infer granite-embed --blob B --model-dir M --in texts.json --out vecs.f32 [--batch N]
+//!                     [--one] [--precision f16|f32] [--cache DIR] [--validate]
+//!                                                embed a JSON list of texts (CLS + L2, as spirivia-embed);
+//!                                                --one embeds them one call per text (the query lane);
+//!                                                prints CPU-s (load, warm-up, work) and GPU-s
 
 use spirivia_infer::ops::{self, GemmKernel};
 use spirivia_infer::plan::{Builder, Kind, Program, DEFAULT_SLICE_MS};
@@ -62,6 +69,8 @@ fn main() {
         Some("diarize") => diarize(&args),
         Some("pack-parakeet") => pack_parakeet(&args),
         Some("transcribe") => transcribe(&args),
+        Some("pack-granite") => pack_granite(&args),
+        Some("granite-embed") => granite_embed(&args),
         _ => { eprintln!("usage: spirivia-infer facts | verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate] | bench [--rounds N] [--json FILE] | pack-w2v SAFETENSORS BLOB | align --blob BLOB --req REQ.json [--precision f16|split] [--batch N] [--out OUT.json] [--validate]"); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e}"); std::process::exit(1); }
@@ -552,5 +561,63 @@ fn transcribe(args: &[String]) -> Result<(), Error> {
     eprintln!("max slice {max_slice:.2} ms over {submits} submissions");
     eprintln!("transcribe: {} files, {audio:.1} audio-s, work cpu {c_work:.3} s, gpu {gpu:.3} s, validation messages {}", wavs.len(), msgs.len());
     if validate && !msgs.is_empty() { for x in msgs.iter().take(20) { eprintln!("{x}"); } return Err(Error::Vulkan(format!("{} validation messages", msgs.len()))); }
+    Ok(())
+}
+
+fn pack_granite(args: &[String]) -> Result<(), Error> {
+    let (Some(i), Some(o)) = (args.get(2), args.get(3)) else { return Err(Error::Input("pack-granite <export.safetensors> <out.blob>".into())) };
+    let e = spirivia_infer::models::granite::pack(std::path::Path::new(i), std::path::Path::new(o))?;
+    println!("{} entries, {} MiB", e.len(), e.iter().map(|x| x.len).sum::<u64>() >> 20);
+    Ok(())
+}
+
+fn granite_embed(args: &[String]) -> Result<(), Error> {
+    use spirivia_infer::models::granite::{self, Granite, Weights};
+    let need = |k: &str| arg(args, k).ok_or_else(|| Error::Input(format!("granite-embed needs {k}")));
+    let t0 = std::time::Instant::now();
+    let c0 = cpu_s();
+    let texts: Vec<String> = serde_json::from_slice(&std::fs::read(need("--in")?)?).map_err(|e| Error::Input(e.to_string()))?;
+    let batch: u32 = arg(args, "--batch").and_then(|s| s.parse().ok()).unwrap_or(4);
+    let one = args.iter().any(|a| a == "--one");
+    let mut dev = Device::open(DeviceOptions { validation: args.iter().any(|a| a == "--validate"), cache_dir: arg(args, "--cache").map(PathBuf::from) })?;
+    let blob = blob::Blob::open(std::path::Path::new(&need("--blob")?))?;
+    let pr = granite::Precision::parse(&arg(args, "--precision").unwrap_or_else(|| "f32".into())).ok_or_else(|| Error::Input("--precision f16|f32".into()))?;
+    let w = Weights::load(&mut dev, &blob, pr)?;
+    drop(blob);
+    let tok = granite::tokenizer(std::path::Path::new(&need("--model-dir")?))?;
+    let mut g = Granite::new(w, tok, granite::SLICE_MS);
+    let c_load = cpu_s();
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let ids = g.tokenize(&refs)?;
+    // warm-up: every bucket this input needs (a resident worker pays it once)
+    let lens: Vec<usize> = ids.iter().map(|t| t.len()).collect();
+    let mut need_b: Vec<_> = Granite::schedule(&lens, if one { 1 } else { batch })?.into_iter().map(|(b, _)| b).collect();
+    need_b.sort();
+    need_b.dedup();
+    g.warm(&mut dev, &need_b)?;
+    let gpu_warm = g.gpu_s;
+    let c_warm = cpu_s();
+    let tw = std::time::Instant::now();
+    let vecs = if one {
+        let mut v = Vec::with_capacity(texts.len());
+        for t in &refs { v.extend(g.embed(&mut dev, &[t], 1)?); }
+        v
+    } else { g.embed(&mut dev, &refs, batch)? };
+    let work_wall = tw.elapsed().as_secs_f64();
+    let c_work = cpu_s();
+    let bytes: Vec<u8> = vecs.iter().flatten().flat_map(|x| x.to_le_bytes()).collect();
+    std::fs::write(need("--out")?, bytes)?;
+    let msgs = dev.take_messages();
+    let backend = g.backend(&dev).hex();
+    let tokens: usize = lens.iter().sum();
+    println!("{}", serde_json::json!({
+        "texts": texts.len(), "tokens": tokens, "precision": pr.name(), "batch": if one { 1 } else { batch },
+        "cpu_load_s": c_load - c0, "cpu_warm_s": c_warm - c_load, "cpu_work_s": c_work - c_warm, "cpu_total_s": cpu_s() - c0,
+        "gpu_warm_s": gpu_warm, "gpu_work_s": g.gpu_s - gpu_warm, "max_slice_ms": g.max_slice_ms,
+        "wall_work_s": work_wall, "wall_total_s": t0.elapsed().as_secs_f64(), "programs": need_b.len(),
+        "validation_messages": msgs.len(), "backend": backend,
+    }));
+    if !msgs.is_empty() { eprintln!("validation:\n{}", msgs.join("\n")); }
+    g.free(&mut dev);
     Ok(())
 }

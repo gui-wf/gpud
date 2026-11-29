@@ -5,6 +5,7 @@ pub mod whisper;
 pub mod resnet293;
 pub mod nemotron;
 pub mod parakeet;
+pub mod granite;
 
 use crate::Error;
 

@@ -57,7 +57,7 @@ fn stats(a: &[f32], b: &[f32]) -> (f64, f64) {
 #[ignore]
 fn t1_encoder_golden() {
     let mut dev = open();
-    let mut w = load(&mut dev, DecKernel::Gemv);
+    let w = load(&mut dev, DecKernel::Gemv);
     let mut first_fail: Option<String> = None;
     let mut pooled: std::collections::BTreeMap<usize, (f64, f64, f64, f64, usize)> = Default::default();
     for gi in [0usize, 3, 14] {

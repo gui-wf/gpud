@@ -16,6 +16,7 @@ libc = "0.2"
 flate2 = "1"
 safetensors = "0.4"
 serde_json = { workspace = true }
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 
 [build-dependencies]
 blake3 = "1"
@@ -23,3 +24,7 @@ blake3 = "1"
 [[bin]]
 name = "spirivia-infer"
 path = "src/bin/infer.rs"
+
+[dev-dependencies]
+spirivia-library.workspace = true
+toml.workspace = true

@@ -21,11 +21,11 @@ layout(constant_id = 6) const bool CHUNK_ACC = false;
 layout(std430, binding = 0) readonly buffer BufQ { float16_t q[]; };
 layout(std430, binding = 1) readonly buffer BufK { float16_t k[]; };
 layout(std430, binding = 2) readonly buffer BufV { float16_t v[]; };
-layout(std430, binding = 3) writeonly buffer BufO16 { float16_t o16[]; };
-layout(std430, binding = 3) writeonly buffer BufO32 { float o32[]; };
 layout(std430, binding = 0) readonly buffer BufQ32 { float q32[]; };
 layout(std430, binding = 1) readonly buffer BufK32 { float k32[]; };
 layout(std430, binding = 2) readonly buffer BufV32 { float v32[]; };
+layout(std430, binding = 3) writeonly buffer BufO16 { float16_t o16[]; };
+layout(std430, binding = 3) writeonly buffer BufO32 { float o32[]; };
 layout(std430, binding = 4) readonly buffer BufLen { uint klen[]; };
 
 layout(push_constant) uniform Push {
