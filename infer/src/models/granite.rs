@@ -82,10 +82,37 @@ pub fn pack(safetensors: &Path, out: &Path) -> Result<Vec<blob::Entry>, Error> {
     let file = std::fs::File::open(safetensors)?;
     let map = unsafe { memmap2::Mmap::map(&file)? };
     let st = safetensors::SafeTensors::deserialize(&map).map_err(|e| Error::Blob(e.to_string()))?;
-    let get = |n: &str| -> Result<(Vec<u64>, Vec<f32>), Error> {
+    pack_from(|n: &str| -> Result<(Vec<u64>, Vec<f32>), Error> {
         let t = st.tensor(n).map_err(|e| Error::Blob(format!("{n}: {e}")))?;
         Ok((t.shape().iter().map(|x| *x as u64).collect(), blob::tensor_f32(&t)?))
-    };
+    }, out)
+}
+
+/// Pack options: they enter the blob's content address.
+pub const PACK_OPTIONS: &str = "granite-embedding-107m f16rows+f32 v1";
+
+/// Pack the production ONNX itself (what tools/granite_ref.py `export` writes, taken in process):
+/// each MatMul's initializer weight [in, out] transposed to the torch Linear layout [out, in] under its
+/// HF name (from the node's output path), every other named initializer as is.
+pub fn pack_onnx(onnx_path: &Path, out: &Path) -> Result<Vec<blob::Entry>, Error> {
+    let g = crate::onnx::read(&std::fs::read(onnx_path)?)?;
+    let mut t: BTreeMap<String, (Vec<u64>, Vec<f32>)> = BTreeMap::new();
+    for n in &g.nodes {
+        let (Some(w), Some(o)) = (n.inputs.get(1), n.outputs.first()) else { continue };
+        let Some(x) = (n.op == "MatMul").then(|| g.init.get(w)).flatten() else { continue };
+        let [k, m] = x.dims[..] else { return Err(Error::Blob(format!("{w}: MatMul weight {:?}", x.dims))) };
+        let parts: Vec<&str> = o.trim_matches('/').split('/').collect();
+        let name = format!("{}.weight", parts[..parts.len().saturating_sub(1)].join("."));
+        let (k, m) = (k as usize, m as usize);
+        let mut tr = vec![0f32; k * m];
+        for i in 0..k { for j in 0..m { tr[j * k + i] = x.data[i * m + j]; } }
+        t.insert(name, (vec![m as u64, k as u64], tr));
+    }
+    for (k, v) in &g.init { if !k.starts_with("onnx::") { t.insert(k.clone(), (v.dims.clone(), v.data.clone())); } }
+    pack_from(|n: &str| t.get(n).cloned().ok_or_else(|| Error::Blob(format!("{}: no tensor {n}", onnx_path.display()))), out)
+}
+
+fn pack_from(get: impl Fn(&str) -> Result<(Vec<u64>, Vec<f32>), Error>, out: &Path) -> Result<Vec<blob::Entry>, Error> {
     let mut ts: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
     let (ws, w) = get("embeddings.word_embeddings.weight")?;
     if ws != [VOCAB as u64, D as u64] { return Err(Error::Blob(format!("word table {ws:?}"))); }

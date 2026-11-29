@@ -122,6 +122,56 @@ pub fn address(checkpoint: &[u8; 32], options: &str) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+/// A source file's identity: a Hugging Face cache file is stored under its sha256 (the blob the
+/// snapshot links to), so its name is its content hash; any other file is hashed (blake3).
+pub fn source_id(file: &Path) -> Result<[u8; 32], Error> {
+    let real = std::fs::canonicalize(file)?;
+    let name = real.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+    if name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(*blake3::hash(format!("sha256:{name}").as_bytes()).as_bytes());
+    }
+    checkpoint_hash(&[real])
+}
+
+/// The cache file a checkpoint packs into: `<cache>/<stem>-<address>.blob`, the address over the
+/// sources' content identities (in order), the pack rev and the pack options.
+pub fn cache_path(cache: &Path, stem: &str, sources: &[PathBuf], options: &str) -> Result<PathBuf, Error> {
+    let id = if let [one] = sources { source_id(one)? } else {
+        let mut h = blake3::Hasher::new();
+        for s in sources { h.update(&source_id(s)?); }
+        *h.finalize().as_bytes()
+    };
+    let addr = address(&id, options);
+    Ok(cache.join(format!("{stem}-{}.blob", &blake3::Hash::from(addr).to_hex()[..32])))
+}
+
+fn open_verified(path: &Path) -> Result<Blob, Error> { let b = Blob::open(path)?; b.verify()?; Ok(b) }
+
+/// The verified blob of a checkpoint, packed on first use: an existing cache file is opened and every
+/// entry checked against the index; a missing or corrupt one is (re)packed by `pack` into a private
+/// temporary file, verified, and renamed into place (a reader never sees a partial blob).
+pub fn cached(cache: &Path, stem: &str, sources: &[PathBuf], options: &str, pack: impl FnOnce(&Path) -> Result<(), Error>) -> Result<PathBuf, Error> {
+    for s in sources { if !s.exists() { return Err(Error::Input(format!("checkpoint {} does not exist", s.display()))); } }
+    let path = cache_path(cache, stem, sources, options)?;
+    if path.exists() {
+        match open_verified(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) => { eprintln!("spirivia-infer: {}: {e}; repacking", path.display()); std::fs::remove_file(&path)?; }
+        }
+    }
+    std::fs::create_dir_all(cache)?;
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    let tmp = cache.join(format!(".{name}.{}.partial.blob", std::process::id()));
+    let t0 = std::time::Instant::now();
+    let r = pack(&tmp).and_then(|_| open_verified(&tmp).map(drop)).and_then(|_| std::fs::rename(&tmp, &path).map_err(Error::from));
+    if r.is_err() {
+        for x in [tmp.clone(), tmp.with_extension("tmp"), tmp.with_extension("data.tmp")] { let _ = std::fs::remove_file(x); }
+    }
+    r?;
+    eprintln!("spirivia-infer: packed {} in {:.1} s", path.display(), t0.elapsed().as_secs_f64());
+    Ok(path)
+}
+
 /// Read a safetensors tensor as f32 (F32, F16, BF16 sources).
 pub fn tensor_f32(t: &safetensors::tensor::TensorView<'_>) -> Result<Vec<f32>, Error> {
     use safetensors::Dtype;

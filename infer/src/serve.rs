@@ -57,28 +57,37 @@ const SLICE_RETRY_S: u64 = 2;
 
 // ----------------------------------------------------------------------------------------- config
 
-/// Where each model's weights live and which plan it runs (one Precision per Backend).
+/// Where each model's SOURCE checkpoint lives (the files the production CPU path loads). The worker
+/// packs each into a weight blob on first use, in `ServeConfig::blob_dir`, content-addressed by
+/// (checkpoint content, pack rev, pack options) and verified on every load; a corrupt or stale blob
+/// is rebuilt. A value may be `hf:<owner>/<name>[@<rev>][:<file>]` (see `resolve_hf`).
 #[derive(Clone, Debug, Default)]
 pub struct ModelPaths {
-    /// Whisper: the HF snapshot dir (safetensors, tokenizer, generation_config) and the blob cache.
+    /// Whisper: the HF snapshot dir (model.safetensors, tokenizer, generation_config).
     pub whisper_dir: Option<PathBuf>,
-    pub whisper_cache: Option<PathBuf>,
-    pub w2v_blob: Option<PathBuf>,
-    /// The checkpoint's vocab.json (whisperx's align dictionary).
+    /// wav2vec2: the HF model.safetensors and the checkpoint's vocab.json (whisperx's align dictionary).
+    pub w2v_checkpoint: Option<PathBuf>,
     pub w2v_vocab: Option<PathBuf>,
-    pub resnet_blob: Option<PathBuf>,
-    pub nemotron_blob: Option<PathBuf>,
-    pub parakeet_blob: Option<PathBuf>,
+    /// WeSpeaker resnet293-LM: the production ONNX.
+    pub resnet_onnx: Option<PathBuf>,
+    /// Nemotron-3-Diarization: the HF model.safetensors.
+    pub nemotron_checkpoint: Option<PathBuf>,
+    pub parakeet_checkpoint: Option<PathBuf>,
     pub parakeet_tokenizer: Option<PathBuf>,
-    pub granite_blob: Option<PathBuf>,
+    /// granite-embedding-107m: the spirivia-embed model dir (model.onnx, tokenizer.json).
     pub granite_dir: Option<PathBuf>,
 }
+
+/// The config keys of `ModelPaths`, in its order.
+pub const MODEL_KEYS: [&str; 8] = ["whisper_dir", "w2v_checkpoint", "w2v_vocab", "resnet_onnx", "nemotron_checkpoint", "parakeet_checkpoint", "parakeet_tokenizer", "granite_dir"];
 
 #[derive(Clone, Debug)]
 pub struct ServeConfig {
     /// Bound here unless systemd passed a listening socket (LISTEN_FDS).
     pub socket: PathBuf,
     pub models: ModelPaths,
+    /// Packed weight blobs (the worker's own; rebuilt from the sources when missing or corrupt).
+    pub blob_dir: Option<PathBuf>,
     /// Pipeline binary cache.
     pub cache_dir: Option<PathBuf>,
     /// Behaviour battery records (probe.rs gate).
@@ -106,6 +115,7 @@ impl Default for ServeConfig {
         ServeConfig {
             socket: default_socket(),
             models: ModelPaths::default(),
+            blob_dir: None,
             cache_dir: None,
             probe_dir: None,
             idle_s: 300,
@@ -130,6 +140,24 @@ pub fn expand(p: &str) -> PathBuf {
     PathBuf::from(p.replace("%t", &run).replace("%S", &state))
 }
 
+/// `hf:<owner>/<name>[@<rev>][:<file>]`: a file (or the snapshot dir) of a Hugging Face cache
+/// snapshot, the cache being $HF_HUB_CACHE, else $HF_HOME/hub, else $XDG_CACHE_HOME/huggingface/hub,
+/// else ~/.cache/huggingface/hub (huggingface_hub's own order). `rev` is a ref (`main`, the default,
+/// or `refs/pr/4`) read from the repo's refs/, else a commit hash. Any other value is a plain path.
+pub fn resolve_hf(v: &str) -> PathBuf {
+    let Some(spec) = v.strip_prefix("hf:") else { return expand(v) };
+    let env = |k: &str| std::env::var_os(k).filter(|x| !x.is_empty()).map(PathBuf::from);
+    let home = env("HOME").unwrap_or_else(|| "/tmp".into());
+    let hub = env("HF_HUB_CACHE").or_else(|| env("HF_HOME").map(|h| h.join("hub")))
+        .unwrap_or_else(|| env("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache")).join("huggingface/hub"));
+    let (repo_rev, file) = spec.split_once(':').map_or((spec, None), |(a, b)| (a, Some(b)));
+    let (repo, rev) = repo_rev.split_once('@').unwrap_or((repo_rev, "main"));
+    let dir = hub.join(format!("models--{}", repo.replace('/', "--")));
+    let commit = std::fs::read_to_string(dir.join("refs").join(rev)).map(|s| s.trim().to_string()).unwrap_or_else(|_| rev.to_string());
+    let snap = dir.join("snapshots").join(commit);
+    match file { Some(f) => snap.join(f), None => snap }
+}
+
 /// $SPIRIVIA_GPU_SOCKET, else $XDG_RUNTIME_DIR/spirivia/gpu.sock.
 pub fn default_socket() -> PathBuf {
     if let Some(p) = std::env::var_os("SPIRIVIA_GPU_SOCKET") { return PathBuf::from(p); }
@@ -143,9 +171,15 @@ impl ServeConfig {
         let mut c = ServeConfig::default();
         let p = |k: &str| v.get(k).and_then(Value::as_str).map(expand);
         let m = v.get("models").cloned().unwrap_or(Value::Null);
-        let mp = |k: &str| m.get(k).and_then(Value::as_str).map(expand);
+        let mp = |k: &str| m.get(k).and_then(Value::as_str).map(resolve_hf);
+        if let Some(o) = m.as_object() {
+            if let Some(k) = o.keys().find(|k| !MODEL_KEYS.contains(&k.as_str())) {
+                return Err(Error::Input(format!("models.{k}: unknown key (models are configured by their source checkpoints: {})", MODEL_KEYS.join(", "))));
+            }
+        }
         if let Some(s) = p("socket") { c.socket = s; }
         c.cache_dir = p("cache_dir");
+        c.blob_dir = p("blob_dir");
         c.probe_dir = p("probe_dir");
         if let Some(x) = v.get("idle_s").and_then(Value::as_u64) { c.idle_s = x; }
         if let Some(x) = v.get("exit_s").and_then(Value::as_u64) { c.exit_s = x; }
@@ -157,9 +191,9 @@ impl ServeConfig {
         if let Some(x) = p("meminfo") { c.meminfo = x; }
         if let Some(x) = p("psi") { c.psi = x; }
         c.models = ModelPaths {
-            whisper_dir: mp("whisper_dir"), whisper_cache: mp("whisper_cache"), w2v_blob: mp("w2v_blob"), w2v_vocab: mp("w2v_vocab"),
-            resnet_blob: mp("resnet_blob"), nemotron_blob: mp("nemotron_blob"), parakeet_blob: mp("parakeet_blob"),
-            parakeet_tokenizer: mp("parakeet_tokenizer"), granite_blob: mp("granite_blob"), granite_dir: mp("granite_dir"),
+            whisper_dir: mp("whisper_dir"), w2v_checkpoint: mp("w2v_checkpoint"), w2v_vocab: mp("w2v_vocab"),
+            resnet_onnx: mp("resnet_onnx"), nemotron_checkpoint: mp("nemotron_checkpoint"), parakeet_checkpoint: mp("parakeet_checkpoint"),
+            parakeet_tokenizer: mp("parakeet_tokenizer"), granite_dir: mp("granite_dir"),
         };
         Ok(c)
     }
@@ -458,21 +492,65 @@ const MODELS: [&str; 6] = [WHISPER, W2V, NEMOTRON, RESNET, PARAKEET, GRANITE];
 /// budget after the load.
 fn load_estimate_mb(cfg: &ServeConfig, model: &str) -> u64 {
     let m = &cfg.models;
-    let size = |p: &Option<PathBuf>| p.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|x| x.len() >> 20).unwrap_or(0);
+    // the packed blob once it exists; before that the pack's peak (the source's tensors as f32 and
+    // their packed copies), about twice the source
+    let size = |src: &Option<PathBuf>| -> u64 {
+        let Some(src) = src.as_ref() else { return 0 };
+        let packed = source(model, m).ok().and_then(|(stem, s, opt)| cfg.blob_dir.as_ref().and_then(|d| blob::cache_path(d, stem, &s, opt).ok()));
+        if let Some(b) = packed.and_then(|b| std::fs::metadata(b).ok()) { return b.len() >> 20; }
+        2 * std::fs::metadata(src).map(|x| x.len() >> 20).unwrap_or(0)
+    };
     match model {
-        // blob (written on first load into the cache) about 1.6 GB, caches 0.62 GB, encoder arenas
-        WHISPER => 1600 + 620 + 4 * 40 + 200,
-        W2V => size(&m.w2v_blob) + 600,
-        RESNET => size(&m.resnet_blob) + 400,
-        NEMOTRON => size(&m.nemotron_blob) + 500,
-        PARAKEET => size(&m.parakeet_blob) + 800,
-        GRANITE => size(&m.granite_blob) + 200,
+        // blob about 1.6 GB, caches 0.62 GB, encoder arenas
+        WHISPER => size(&m.whisper_dir.as_ref().map(|d| d.join("model.safetensors"))).max(1600) + 620 + 4 * 40 + 200,
+        W2V => size(&m.w2v_checkpoint) + 600,
+        RESNET => size(&m.resnet_onnx) + 400,
+        NEMOTRON => size(&m.nemotron_checkpoint) + 500,
+        PARAKEET => size(&m.parakeet_checkpoint) + 800,
+        GRANITE => size(&m.granite_dir.as_ref().map(|d| d.join("model.onnx"))) + 200,
         _ => 0,
     }
 }
 
+/// A configured source path that exists, else an error naming the option (no CPU fallback here: the
+/// caller chose this worker).
 fn need(p: &Option<PathBuf>, what: &str) -> Result<PathBuf, Error> {
-    p.clone().ok_or_else(|| Error::Input(format!("this worker has no {what} configured")))
+    let p = p.clone().ok_or_else(|| Error::Input(format!("this worker has no models.{what} configured (services.spirivia.processing.gpu.models.{what})")))?;
+    if !p.exists() { return Err(Error::Input(format!("models.{what} = {} does not exist (services.spirivia.processing.gpu.models.{what})", p.display()))); }
+    Ok(p)
+}
+
+fn need_blob_dir(cfg: &ServeConfig) -> Result<PathBuf, Error> {
+    cfg.blob_dir.clone().ok_or_else(|| Error::Input("this worker has no blob_dir configured (where packed weights are kept)".into()))
+}
+
+/// A model's blob cache stem, source files (their content identities address the blob) and pack options.
+fn source(model: &str, m: &ModelPaths) -> Result<(&'static str, Vec<PathBuf>, &'static str), Error> {
+    Ok(match model {
+        WHISPER => ("whisper", vec![need(&m.whisper_dir, "whisper_dir")?.join("model.safetensors")], whisper::PACK_OPTIONS),
+        W2V => ("w2v", vec![need(&m.w2v_checkpoint, "w2v_checkpoint")?], "wav2vec2-xlsr-53-pt f16rows+split+f32 v1"),
+        RESNET => ("resnet293", vec![need(&m.resnet_onnx, "resnet_onnx")?], "resnet293 onnx f16rows+f32 v1"),
+        NEMOTRON => ("nemotron", vec![need(&m.nemotron_checkpoint, "nemotron_checkpoint")?], "nemotron-3-diarization f16hi+lo+f32 v1"),
+        PARAKEET => ("parakeet", vec![need(&m.parakeet_checkpoint, "parakeet_checkpoint")?], "parakeet-tdt-0.6b-v3 f16hi+lo+f32 v1"),
+        GRANITE => ("granite", vec![need(&m.granite_dir, "granite_dir")?.join("model.onnx")], granite::PACK_OPTIONS),
+        other => return Err(Error::Input(format!("unknown model {other}"))),
+    })
+}
+
+/// The model's verified blob, packed from its source on first use (blob::cached).
+pub fn model_blob(cfg: &ServeConfig, model: &str) -> Result<PathBuf, Error> {
+    let (stem, src, opt) = source(model, &cfg.models)?;
+    let dir = need_blob_dir(cfg)?;
+    let s = src[0].clone();
+    blob::cached(&dir, stem, &src, opt, |out| match model {
+        WHISPER => whisper::pack_to(&s, out),
+        W2V => w2v::pack(&s, out).map(drop),
+        RESNET => resnet293::pack(&s, out).map(drop),
+        NEMOTRON => nemotron::pack(&s, out).map(drop),
+        PARAKEET => parakeet::pack(&s, out).map(drop),
+        GRANITE => granite::pack_onnx(&s, out).map(drop),
+        _ => unreachable!(),
+    })
 }
 
 impl DeviceState {
@@ -545,30 +623,31 @@ impl DeviceState {
 
     fn load(&mut self, model: &str) -> Result<Loaded, Error> {
         let m = self.cfg.models.clone();
-        let dev = &mut self.dev;
         let t0 = Instant::now();
+        let bp = model_blob(&self.cfg, model)?;
+        let dev = &mut self.dev;
         let l = match model {
-            WHISPER => Loaded::Whisper(Box::new(whisper::Whisper::load(dev, &need(&m.whisper_dir, "whisper_dir")?, &need(&m.whisper_cache, "whisper_cache")?, whisper::DEFAULT_DEC)?)),
+            WHISPER => Loaded::Whisper(Box::new(whisper::Whisper::load_blob(dev, &need(&m.whisper_dir, "whisper_dir")?, &bp, whisper::DEFAULT_DEC)?)),
             PARAKEET => {
-                let b = blob::Blob::open(&need(&m.parakeet_blob, "parakeet_blob")?)?;
+                let b = blob::Blob::open(&bp)?;
                 let v = m.parakeet_tokenizer.as_ref().map(|t| parakeet::Vocab::load(t)).transpose()?;
                 Loaded::Parakeet(Box::new(parakeet::Parakeet::new(dev, &b, parakeet::Precision::F32FmaTree)?), v)
             }
             W2V => {
-                let b = blob::Blob::open(&need(&m.w2v_blob, "w2v_blob")?)?;
+                let b = blob::Blob::open(&bp)?;
                 let vocab = std::fs::read_to_string(need(&m.w2v_vocab, "w2v_vocab")?)?;
                 let d = align::dict_from_vocab(&vocab).map_err(Error::Input)?;
                 Loaded::W2v(Box::new(w2v::Wav2Vec2::new(w2v::Weights::load(dev, &b, w2v::Precision::F32Split)?, w2v::SLICE_MS)), d)
             }
-            RESNET => { let b = blob::Blob::open(&need(&m.resnet_blob, "resnet_blob")?)?; Loaded::Resnet(Box::new(resnet293::Resnet293::new(resnet293::Weights::load(dev, &b)?, resnet293::SLICE_MS))) }
+            RESNET => { let b = blob::Blob::open(&bp)?; Loaded::Resnet(Box::new(resnet293::Resnet293::new(resnet293::Weights::load(dev, &b)?, resnet293::SLICE_MS))) }
             NEMOTRON => {
-                let b = blob::Blob::open(&need(&m.nemotron_blob, "nemotron_blob")?)?;
+                let b = blob::Blob::open(&bp)?;
                 let mut n = nemotron::Nemotron::new(dev, &b, nemotron::Precision::F32Fma, nemotron::SLICE_MS)?;
                 n.warm(dev, &[self.cfg.diarize_slots])?;
                 Loaded::Nemotron(Box::new(n))
             }
             GRANITE => {
-                let b = blob::Blob::open(&need(&m.granite_blob, "granite_blob")?)?;
+                let b = blob::Blob::open(&bp)?;
                 let w = granite::Weights::load(dev, &b, granite::Precision::F32)?;
                 Loaded::Granite(Box::new(granite::Granite::new(w, granite::tokenizer(&need(&m.granite_dir, "granite_dir")?)?, granite::SLICE_MS)))
             }
