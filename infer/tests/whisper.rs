@@ -274,3 +274,61 @@ fn t4_sampling_is_keyed_not_positional() {
     assert_no_validation_messages(&dev);
     w.free(&mut dev);
 }
+
+/// Continuous decoder batching: windows admitted one at a time into whichever cross slot is free,
+/// joining and leaving at step boundaries, tagged by two interleaved "jobs", give exactly the tokens
+/// and score bits of `transcribe` (same windows, fixed encoder batches). A window dropped mid-decode
+/// (cancel) and admitted again later decodes to the same bits. Language detection on a free slot,
+/// beside live windows, finds the language `transcribe`'s Auto finds, and disturbs none of them.
+#[test]
+#[ignore]
+fn t4_stream_equals_transcribe() {
+    let (pcm, wins) = r068();
+    let wins = &wins[..10];
+    let mut dev = open();
+    let mut w = load(&mut dev, DecKernel::Gemv);
+    let want = run(&mut w, &mut dev, &pcm, wins);
+    let opts = Decode::whisperx_default();
+    let mut s = w.stream(&opts).unwrap();
+    let sl = |i: usize| pcm[wins[i].0.min(pcm.len())..wins[i].1.min(pcm.len())].to_vec();
+    let mut got: Vec<Option<(Vec<u32>, u32)>> = vec![None; wins.len()];
+    // job A: even windows, job B: odd windows; admission alternates, one window per free slot per step
+    let mut queue: std::collections::VecDeque<usize> = (0..wins.len()).collect();
+    let mut steps = 0usize;
+    let mut dropped = false;
+    let mut detected = None;
+    while got.iter().any(|g| g.is_none()) {
+        if s.free_slots() > 0 && detected.is_none() && steps == 3 {
+            detected = Some(w.stream_detect(&mut dev, &s, &pcm).unwrap().0);
+        }
+        if s.free_slots() > 0 {
+            if let Some(i) = queue.pop_front() {
+                w.stream_admit(&mut dev, &mut s, vec![StreamWin { tag: i as u64, window: wins[i], pcm: sl(i), lang: 50267 }]).unwrap();
+            }
+        }
+        // cancel window 1 once it has decoded a few steps; it comes back at the end of the queue
+        if !dropped && steps == 6 && s.tags().contains(&1) {
+            let gone = w.stream_drop(&mut s, |t| t == 1);
+            assert_eq!(gone.len(), 1);
+            queue.push_back(1);
+            dropped = true;
+        }
+        for (tag, o) in w.stream_step(&mut dev, &mut s).unwrap() {
+            assert!(o.cost.gpu_s > 0.0 && o.cost.cpu_s > 0.0, "cost attributed");
+            got[tag as usize] = Some((o.tokens, o.score.to_bits()));
+        }
+        steps += 1;
+        assert!(steps < 20_000, "stream does not finish");
+    }
+    assert!(s.is_idle());
+    assert!(dropped, "the drop path ran");
+    let got: Vec<(Vec<u32>, u32)> = got.into_iter().map(Option::unwrap).collect();
+    for (i, (a, b)) in want.iter().zip(&got).enumerate() { assert_eq!(a, b, "window {i}: stream != transcribe"); }
+    // Auto: transcribe's detection (slot 0, alone) == the stream's (a free slot beside live windows)
+    let mut auto = 0;
+    w.transcribe(&mut dev, &pcm, &wins[..1], Lang::Auto, &opts, |_, _| {}).map(|l| auto = l).unwrap();
+    assert_eq!(detected, Some(auto), "language detection on a free slot");
+    assert_no_validation_messages(&dev);
+    eprintln!("T4 stream: {} windows over {steps} steps == transcribe; drop + readmit equal; lang {auto}", wins.len());
+    w.free(&mut dev);
+}

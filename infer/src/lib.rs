@@ -14,6 +14,8 @@ pub mod oracle;
 pub mod ops;
 pub mod plan;
 pub mod probe;
+pub mod serve;
+pub mod client;
 pub mod vk;
 
 pub use backend::Backend;

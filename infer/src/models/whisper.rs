@@ -425,8 +425,13 @@ pub fn mel_filters() -> Vec<f32> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_encoder(dev: &mut Device, w: &Weights, cross: &CrossCache, nb: usize, taps: bool) -> Result<EncProg, Error> {
-    if nb == 0 || nb > MAX_WINDOWS { return Err(Error::Plan(format!("encoder bucket {nb}"))); }
+pub fn build_encoder(dev: &mut Device, w: &Weights, cross: &CrossCache, nb: usize, taps: bool) -> Result<EncProg, Error> { build_encoder_at(dev, w, cross, nb, 0, taps) }
+
+/// The encoder of `nb` windows writing cross slots `slot0..slot0 + nb` (the continuous decoder admits
+/// windows into whichever slots are free). Only the cross K/V views move; every op and its bits are
+/// those of `build_encoder`.
+pub fn build_encoder_at(dev: &mut Device, w: &Weights, cross: &CrossCache, nb: usize, slot0: usize, taps: bool) -> Result<EncProg, Error> {
+    if nb == 0 || slot0 + nb > MAX_WINDOWS { return Err(Error::Plan(format!("encoder bucket {nb} at slot {slot0}"))); }
     let mut c = Ctx::new(w);
     let pcm = c.b.tensor("pcm", Kind::Input, (nb * N_SAMPLES * 4) as u64);
     let th = c.b.tensor("hann", Kind::Weight, (N_FFT * 4) as u64);
@@ -507,8 +512,9 @@ pub fn build_encoder(dev: &mut Device, w: &Weights, cross: &CrossCache, nb: usiz
     tap(&mut c, 32, enc, false)?;
     for l in 0..DEC_LAYERS {
         let (kc, vc) = (c.b.external(&format!("xk{l}"), Kind::Cache, Device::handle(&cross.k[l])), c.b.external(&format!("xv{l}"), Kind::Cache, Device::handle(&cross.v[l])));
-        let kv = c.b.view(&format!("xk{l}.w"), kc, 0, (m * D * 2) as u64)?;
-        let vv = c.b.view(&format!("xv{l}.w"), vc, 0, (m * D * 2) as u64)?;
+        let off = (slot0 * ENC_T * D * 2) as u64;
+        let kv = c.b.view(&format!("xk{l}.w"), kc, off, (m * D * 2) as u64)?;
+        let vv = c.b.view(&format!("xv{l}.w"), vc, off, (m * D * 2) as u64)?;
         c.mm(&format!("dec.{l}.xk"), enc, m, D, &format!("dec.{l}.xa.k"), D, false, 0, None, false, Some(kv))?;
         c.mm(&format!("dec.{l}.xv"), enc, m, D, &format!("dec.{l}.xa.v"), D, true, 0, None, false, Some(vv))?;
     }
@@ -702,6 +708,19 @@ fn report_slow(what: &str, p: &Program, slice_ms: f64) {
     }
 }
 
+/// faster-whisper's fallback test of one decoded window.
+fn needs_fallback(o: &WindowOut, opts: &Decode) -> bool {
+    opts.compression_ratio_threshold.map(|t| o.compression_ratio > t).unwrap_or(false) || opts.log_prob_threshold.map(|t| o.avg_logprob < t).unwrap_or(false)
+}
+
+/// Every temperature failed: faster-whisper keeps the best avg_logprob among those under the
+/// compression threshold, else among all.
+fn all_failed(all: &[WindowOut], opts: &Decode) -> WindowOut {
+    let under: Vec<&WindowOut> = all.iter().filter(|o| opts.compression_ratio_threshold.map(|t| o.compression_ratio <= t).unwrap_or(true)).collect();
+    let pool: Vec<&WindowOut> = if under.is_empty() { all.iter().collect() } else { under };
+    pool.into_iter().fold(None::<&WindowOut>, |a, x| match a { Some(y) if y.avg_logprob >= x.avg_logprob => Some(y), _ => Some(x) }).unwrap().clone()
+}
+
 // ------------------------------------------------------------------------------------------- engine
 
 pub struct Whisper {
@@ -711,7 +730,14 @@ pub struct Whisper {
     pub selfc: SelfCache,
     pub kern: DecKernel,
     pub slice_ms: f64,
-    enc: BTreeMap<usize, EncProg>,
+    /// Encoder programs by (windows, first cross slot), least recently used first in `enc_lru`.
+    enc: BTreeMap<(usize, usize), EncProg>,
+    enc_lru: Vec<(usize, usize)>,
+    /// Built encoder programs kept at most (each holds its own arena, about 40 MB per window).
+    pub enc_keep: usize,
+    /// Every pipeline an encoder program used, kept past the program's eviction: Backend names the
+    /// pipelines that decided bits, not the programs that happen to be resident.
+    enc_pipes: Vec<Pipeline>,
     dec: BTreeMap<(u32, bool, usize), DecProg>,
     sup: Vec<u32>,
     lang_sup: Vec<u32>,
@@ -731,6 +757,105 @@ struct Beam { toks: Vec<u32>, hist: Vec<u32>, score: f32 }
 
 struct WinState { beams: Vec<Beam>, hyps: Vec<(f32, Vec<u32>)>, done: bool, top_finished: bool }
 
+/// CTranslate2's length limits of one beam search.
+struct BeamLimits { max_len: usize, max_cand: usize }
+
+impl BeamLimits {
+    fn new(opts: &Decode, prompt_len: usize) -> Result<BeamLimits, Error> {
+        let beam = opts.beam_size;
+        if 2 * beam > TOPK as usize { return Err(Error::Input(format!("beam {beam} needs {} candidates", 2 * beam))); }
+        // CTranslate2: max_length = min(448 / 2, 448 - start_step), start_step = prompt length - 1
+        let max_len = (opts.max_length / 2).min(opts.max_length - (prompt_len - 1));
+        let max_cand = (beam as f32 * opts.patience).round() as usize;
+        Ok(BeamLimits { max_len, max_cand })
+    }
+}
+
+/// Self-KV slot of beam `b` of the window in cross slot `w`.
+fn kv_slot(w: usize, beam: usize, b: usize) -> u32 { (w * beam + b) as u32 }
+
+/// The prompt and the start token of the window in cross slot `w`: row p at position p.
+fn prompt_rows(w: usize, beam: usize, prompt: &[u32], opts: &Decode) -> Vec<Row> {
+    let s0 = kv_slot(w, beam, 0);
+    prompt.iter().enumerate().map(|(p, &t)| Row { id: t, slot: s0, ind: vec![s0; p + 1], win: w as u32, blank: opts.suppress_blank && p + 1 == prompt.len() }).collect()
+}
+
+/// First step not expanded: the candidates of the prompt's last row, scores = log-probs.
+fn first_cands(o: &StepOut, i: usize) -> Vec<Cand> {
+    (0..TOPK as usize).map(|j| Cand { score: o.lps[i][j], flat: o.ids[i][j] as u64, beam: 0, id: o.ids[i][j] }).collect()
+}
+
+fn sort_cands(c: &mut Vec<Cand>, beam: usize) {
+    c.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then(a.flat.cmp(&b.flat)));
+    c.truncate(2 * beam);
+}
+
+impl WinState {
+    fn new(w: usize, beam: usize, prompt_len: usize) -> WinState {
+        WinState { beams: vec![Beam { toks: vec![], hist: vec![kv_slot(w, beam, 0); prompt_len], score: 0.0 }], hyps: vec![], done: false, top_finished: false }
+    }
+
+    /// CT2: register finished candidates, keep beam_size active ones (step `step` of this window).
+    fn register(&mut self, c: &[Cand], step: usize, w: usize, beam: usize, lim: &BeamLimits) {
+        let last = step + 1 == lim.max_len;
+        let mut secondary = beam;
+        let mut next = Vec::with_capacity(beam);
+        for kk in 0..beam {
+            let cand = c[kk];
+            let mut nb = kk;
+            if cand.id == EOT || last {
+                if kk == 0 { self.top_finished = true; }
+                let parent = &self.beams[cand.beam];
+                let mut toks = parent.toks.clone();
+                if cand.id != EOT { toks.push(cand.id); }
+                self.hyps.push((cand.score, toks));
+                for (j, cj) in c.iter().enumerate().take(2 * beam).skip(secondary) {
+                    if cj.id != EOT { nb = j; secondary = j + 1; break; }
+                }
+            }
+            next.push(c[nb]);
+        }
+        let finished = last || self.hyps.len() >= lim.max_cand;
+        if finished { self.done = true; return; }
+        let old = std::mem::take(&mut self.beams);
+        self.beams = next.iter().map(|cd| {
+            let p = &old[cd.beam];
+            let mut toks = p.toks.clone();
+            toks.push(cd.id);
+            // the parent row's history including the position it just wrote
+            let mut hist = p.hist.clone();
+            if step > 0 { hist.push(kv_slot(w, beam, cd.beam)); }
+            Beam { toks, hist, score: cd.score }
+        }).collect();
+    }
+
+    /// This window's rows for the next step, beam order.
+    fn rows(&self, w: usize, beam: usize) -> Vec<Row> {
+        self.beams.iter().enumerate().map(|(b, bm)| {
+            let mut ind = bm.hist.clone();
+            ind.push(kv_slot(w, beam, b));
+            Row { id: *bm.toks.last().unwrap(), slot: kv_slot(w, beam, b), ind, win: w as u32, blank: false }
+        }).collect()
+    }
+
+    /// Candidates of beam `b` from row `i` of a step.
+    fn expand(&self, c: &mut Vec<Cand>, o: &StepOut, i: usize, b: usize) {
+        let base = self.beams[b].score;
+        for j in 0..TOPK as usize {
+            let s = base + o.lps[i][j];
+            c.push(Cand { score: s, flat: b as u64 * VOCAB as u64 + o.ids[i][j] as u64, beam: b, id: o.ids[i][j] });
+        }
+    }
+
+    /// finalize: score / length ^ penalty, best first -> (tokens, final score, cumulative log-prob)
+    fn finalize(self, opts: &Decode) -> (Vec<u32>, f32, f32) {
+        let mut h: Vec<(f32, f32, Vec<u32>)> = self.hyps.into_iter().map(|(sc, t)| (sc / (t.len() as f32).powf(opts.length_penalty), sc, t)).collect();
+        h.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let (f, c, t) = h.into_iter().next().unwrap_or((f32::NEG_INFINITY, f32::NEG_INFINITY, vec![]));
+        (t, f, c)
+    }
+}
+
 impl Whisper {
     pub fn load(dev: &mut Device, model_dir: &Path, cache: &Path, kern: DecKernel) -> Result<Whisper, Error> {
         let bp = pack(model_dir, cache)?;
@@ -746,7 +871,7 @@ impl Whisper {
         let selfc = SelfCache { k: mk(dev, SLOTS * CTX * D * 2, DEC_LAYERS)?, v: mk(dev, SLOTS * CTX * D * 2, DEC_LAYERS)? };
         // zero the caches once: no read of uninitialised memory anywhere (validation, determinism)
         for b in cross.k.iter().chain(&cross.v).chain(&selfc.k).chain(&selfc.v) { let z = vec![0u8; b.bytes as usize]; dev.upload(b, 0, &z)?; }
-        Ok(Whisper { weights, tokens, cross, selfc, kern, slice_ms: 4.0, enc: BTreeMap::new(), dec: BTreeMap::new(), sup, lang_sup, swap_rows: None, gpu_s: 0.0, max_slice_ms: 0.0 })
+        Ok(Whisper { weights, tokens, cross, selfc, kern, slice_ms: 4.0, enc: BTreeMap::new(), enc_lru: Vec::new(), enc_keep: 4, enc_pipes: Vec::new(), dec: BTreeMap::new(), sup, lang_sup, swap_rows: None, gpu_s: 0.0, max_slice_ms: 0.0 })
     }
 
     fn suppress(&self, opts: &Decode) -> Vec<u32> {
@@ -757,14 +882,28 @@ impl Whisper {
         v
     }
 
-    pub fn encoder(&mut self, dev: &mut Device, nb: usize) -> Result<&mut EncProg, Error> {
-        if !self.enc.contains_key(&nb) {
-            let mut e = build_encoder(dev, &self.weights, &self.cross, nb, false)?;
+    pub fn encoder(&mut self, dev: &mut Device, nb: usize) -> Result<&mut EncProg, Error> { self.encoder_at(dev, nb, 0) }
+
+    pub fn encoder_at(&mut self, dev: &mut Device, nb: usize, slot0: usize) -> Result<&mut EncProg, Error> {
+        let key = (nb, slot0);
+        self.enc_lru.retain(|k| *k != key);
+        self.enc_lru.push(key);
+        if !self.enc.contains_key(&key) {
+            // keep the arenas bounded: drop the least recently used programs first (their pipelines
+            // stay in the device cache, so a rebuild is a re-record, not a compile)
+            while self.enc.len() >= self.enc_keep.max(1) {
+                let old = self.enc_lru.remove(0);
+                if let Some(e) = self.enc.remove(&old) { e.prog.free(dev); }
+            }
+            let mut e = build_encoder_at(dev, &self.weights, &self.cross, nb, slot0, false)?;
             e.prog.calibrate(dev, self.slice_ms)?;
             report_slow("encoder", &e.prog, self.slice_ms);
-            self.enc.insert(nb, e);
+            for p in e.prog.pipelines() {
+                if !self.enc_pipes.iter().any(|q| q.kernel == p.kernel && q.binary_hash == p.binary_hash && q.spec == p.spec && q.subgroup == p.subgroup) { self.enc_pipes.push(p.clone()); }
+            }
+            self.enc.insert(key, e);
         }
-        Ok(self.enc.get_mut(&nb).unwrap())
+        Ok(self.enc.get_mut(&key).unwrap())
     }
 
     fn decoder(&mut self, dev: &mut Device, rows: usize, full: bool, sup: &[u32]) -> Result<&DecProg, Error> {
@@ -784,15 +923,18 @@ impl Whisper {
     /// Every pipeline built so far (they enter Backend).
     pub fn backend(&self, dev: &Device, opts: &Decode) -> Backend {
         let mut ps: Vec<&Pipeline> = Vec::new();
-        for e in self.enc.values() { ps.extend(e.prog.pipelines()); }
+        ps.extend(self.enc_pipes.iter());
         for d in self.dec.values() { ps.extend(d.prog.pipelines()); }
         Backend::derive(&self.weights.blob_index, &format!("f16 dec={}", self.kern.name()), &opts.fingerprint(), &ps, dev.facts())
     }
 
     /// Encode up to MAX_WINDOWS windows into cross slots 0..n (pcm per window, right-padded to 30 s).
-    pub fn encode(&mut self, dev: &mut Device, pcm: &[&[f32]]) -> Result<f64, Error> {
+    pub fn encode(&mut self, dev: &mut Device, pcm: &[&[f32]]) -> Result<f64, Error> { self.encode_at(dev, pcm, 0) }
+
+    /// `encode` into cross slots `slot0..slot0 + pcm.len()`.
+    pub fn encode_at(&mut self, dev: &mut Device, pcm: &[&[f32]], slot0: usize) -> Result<f64, Error> {
         let nb = pcm.len();
-        let e = self.encoder(dev, nb)?;
+        let e = self.encoder_at(dev, nb, slot0)?;
         let mut buf = vec![0f32; nb * N_SAMPLES];
         for (i, x) in pcm.iter().enumerate() {
             let n = x.len().min(N_SAMPLES);
@@ -817,9 +959,14 @@ impl Whisper {
 
     /// whisperx / CTranslate2 language detection on cross slot 0 (the encoder must have run on the
     /// record's first 30 s): the language token with the highest logit after SOT.
-    pub fn detect_language(&mut self, dev: &mut Device) -> Result<u32, Error> {
+    pub fn detect_language(&mut self, dev: &mut Device) -> Result<u32, Error> { self.detect_language_at(dev, 0, 0) }
+
+    /// Language detection on cross slot `win`, writing position 0 of self-KV slot `kv` (a slot no live
+    /// row reads: the continuous decoder passes the first beam slot of the window's own, still free,
+    /// cross slot).
+    pub fn detect_language_at(&mut self, dev: &mut Device, win: u32, kv: u32) -> Result<u32, Error> {
         let sup = self.lang_sup.clone();
-        let o = self.run_step(dev, &[Row { id: SOT, slot: 0, ind: vec![0], win: 0, blank: false }], false, &sup)?;
+        let o = self.run_step(dev, &[Row { id: SOT, slot: kv, ind: vec![kv], win, blank: false }], false, &sup)?;
         Ok(o.ids[0][0])
     }
 
@@ -829,67 +976,21 @@ impl Whisper {
         let beam = opts.beam_size;
         if n * beam > RMAX as usize || n * prompt.len() > RMAX as usize { return Err(Error::Input("too many rows".into())); }
         let sup = self.suppress(opts);
-        let k = TOPK as usize;
-        if 2 * beam > k { return Err(Error::Input(format!("beam {beam} needs {} candidates", 2 * beam))); }
-        // CTranslate2: max_length = min(448 / 2, 448 - start_step), start_step = prompt length - 1
-        let max_len = (opts.max_length / 2).min(opts.max_length - (prompt.len() - 1));
-        let max_cand = (beam as f32 * opts.patience).round() as usize;
-        let slot = |w: usize, b: usize| (w * beam + b) as u32;
+        let lim = BeamLimits::new(opts, prompt.len())?;
         // the prompt and the start token in one step: row (w, p) at position p
         let mut rows = Vec::new();
-        for w in 0..n {
-            for (p, &t) in prompt.iter().enumerate() {
-                rows.push(Row { id: t, slot: slot(w, 0), ind: vec![slot(w, 0); p + 1], win: w as u32, blank: opts.suppress_blank && p + 1 == prompt.len() });
-            }
-        }
+        for w in 0..n { rows.extend(prompt_rows(w, beam, prompt, opts)); }
         let o = self.run_step(dev, &rows, false, &sup)?;
         let mut st: Vec<WinState> = Vec::with_capacity(n);
         let mut cands: Vec<Vec<Cand>> = Vec::with_capacity(n);
         for w in 0..n {
             let i = w * prompt.len() + prompt.len() - 1;
-            // first step not expanded: the candidates of the single row, scores = log-probs
-            let c: Vec<Cand> = (0..k).map(|j| Cand { score: o.lps[i][j], flat: o.ids[i][j] as u64, beam: 0, id: o.ids[i][j] }).collect();
-            cands.push(c);
-            st.push(WinState { beams: vec![Beam { toks: vec![], hist: vec![slot(w, 0); prompt.len()], score: 0.0 }], hyps: vec![], done: false, top_finished: false });
+            cands.push(first_cands(&o, i));
+            st.push(WinState::new(w, beam, prompt.len()));
         }
         let mut step = 0usize;
         loop {
-            // CT2: register finished candidates, keep beam_size active ones
-            for w in 0..n {
-                if st[w].done { continue; }
-                let last = step + 1 == max_len;
-                let c = &cands[w];
-                let mut secondary = beam;
-                let mut next = Vec::with_capacity(beam);
-                for kk in 0..beam {
-                    let cand = c[kk];
-                    let mut nb = kk;
-                    if cand.id == EOT || last {
-                        if kk == 0 { st[w].top_finished = true; }
-                        let parent = &st[w].beams[cand.beam];
-                        let mut toks = parent.toks.clone();
-                        if cand.id != EOT { toks.push(cand.id); }
-                        st[w].hyps.push((cand.score, toks));
-                        for (j, cj) in c.iter().enumerate().take(2 * beam).skip(secondary) {
-                            if cj.id != EOT { nb = j; secondary = j + 1; break; }
-                        }
-                    }
-                    next.push(c[nb]);
-                }
-                let finished = last || st[w].hyps.len() >= max_cand;
-                if finished { st[w].done = true; continue; }
-                let old = std::mem::take(&mut st[w].beams);
-                st[w].beams = next.iter().enumerate().map(|(kk, cd)| {
-                    let p = &old[cd.beam];
-                    let mut toks = p.toks.clone();
-                    toks.push(cd.id);
-                    // the parent row's history including the position it just wrote
-                    let mut hist = p.hist.clone();
-                    if step > 0 { hist.push(slot(w, cd.beam)); }
-                    let _ = kk;
-                    Beam { toks, hist, score: cd.score }
-                }).collect();
-            }
+            for w in 0..n { if !st[w].done { st[w].register(&cands[w], step, w, beam, &lim); } }
             if st.iter().all(|s| s.done) { break; }
             step += 1;
             // rows of the alive windows
@@ -897,12 +998,7 @@ impl Whisper {
             let mut owner = Vec::new();
             for w in 0..n {
                 if st[w].done { continue; }
-                for (b, bm) in st[w].beams.iter().enumerate() {
-                    let mut ind = bm.hist.clone();
-                    ind.push(slot(w, b));
-                    rows.push(Row { id: *bm.toks.last().unwrap(), slot: slot(w, b), ind, win: w as u32, blank: false });
-                    owner.push((w, b));
-                }
+                for (b, r) in st[w].rows(w, beam).into_iter().enumerate() { rows.push(r); owner.push((w, b)); }
             }
             let swap = self.swap_rows.and_then(|(a, b)| {
                 let ra = owner.iter().position(|&o| o == (a, 0))?;
@@ -911,43 +1007,36 @@ impl Whisper {
             });
             let o = self.run_step_swap(dev, &rows, false, &sup, swap)?;
             for w in 0..n { cands[w].clear(); }
-            for (i, &(w, b)) in owner.iter().enumerate() {
-                let base = st[w].beams[b].score;
-                for j in 0..k {
-                    let s = base + o.lps[i][j];
-                    cands[w].push(Cand { score: s, flat: b as u64 * VOCAB as u64 + o.ids[i][j] as u64, beam: b, id: o.ids[i][j] });
-                }
-            }
-            for c in cands.iter_mut() {
-                c.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then(a.flat.cmp(&b.flat)));
-                c.truncate(2 * beam);
-            }
+            for (i, &(w, b)) in owner.iter().enumerate() { st[w].expand(&mut cands[w], &o, i, b); }
+            for c in cands.iter_mut() { sort_cands(c, beam); }
             // the beams' histories now include this step's position: done in the next registration
-            // pass through `hist.push(slot(w, parent))` (step > 0)
+            // pass through `hist.push(kv_slot(w, beam, parent))` (step > 0)
         }
-        // finalize: score / length ^ penalty, best first
-        Ok(st.into_iter().map(|s| {
-            let mut h: Vec<(f32, f32, Vec<u32>)> = s.hyps.into_iter().map(|(sc, t)| (sc / (t.len() as f32).powf(opts.length_penalty), sc, t)).collect();
-            h.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-            let (f, c, t) = h.into_iter().next().unwrap_or((f32::NEG_INFINITY, f32::NEG_INFINITY, vec![]));
-            (t, f, c)
-        }).collect())
+        Ok(st.into_iter().map(|s| s.finalize(opts)).collect())
     }
 
     /// Sampling at temperature `temp` (CTranslate2 greedy search with a random sampler over the full
     /// vocabulary, `best_of` hypotheses per window), Philox keyed by (window, temperature index, step,
     /// hypothesis). Returns per window and hypothesis (tokens, cumulative log-prob).
     pub fn sample(&mut self, dev: &mut Device, keys: &[(usize, usize)], prompt: &[u32], opts: &Decode, temp: f32, ti: u32) -> Result<Vec<Vec<(Vec<u32>, f32)>>, Error> {
+        let wins: Vec<usize> = (0..keys.len()).collect();
+        self.sample_at(dev, keys, &wins, opts.best_of, prompt, opts, temp, ti)
+    }
+
+    /// `sample` with window w's encoding in cross slot `wins[w]` and its hypotheses in self-KV slots
+    /// `wins[w] * stride + b` (`sample` itself: slots 0..n, stride best_of).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_at(&mut self, dev: &mut Device, keys: &[(usize, usize)], wins: &[usize], stride: usize, prompt: &[u32], opts: &Decode, temp: f32, ti: u32) -> Result<Vec<Vec<(Vec<u32>, f32)>>, Error> {
         let n = keys.len();
         let h = opts.best_of;
-        if n * h > RMAX as usize { return Err(Error::Input("too many rows".into())); }
+        if wins.len() != n || h > stride || wins.iter().any(|&w| (w + 1) * stride > RMAX as usize) || n * h > RMAX as usize { return Err(Error::Input("too many rows".into())); }
         let sup = self.suppress(opts);
         let max_len = (opts.max_length / 2).min(opts.max_length - (prompt.len() - 1));
-        let slot = |w: usize, b: usize| (w * h + b) as u32;
+        let slot = |w: usize, b: usize| (wins[w] * stride + b) as u32;
         let mut seqs: Vec<Vec<(Vec<u32>, f32, Vec<u32>, bool)>> = (0..n).map(|w| (0..h).map(|b| (vec![], 0.0f32, vec![slot(w, b); prompt.len() - 1], false)).collect()).collect();
         // prompt per hypothesis row (each its own slot: the hypotheses are independent sequences)
         let mut rows = Vec::new();
-        for w in 0..n { for b in 0..h { for (p, &t) in prompt.iter().enumerate().take(prompt.len() - 1) { rows.push(Row { id: t, slot: slot(w, b), ind: vec![slot(w, b); p + 1], win: w as u32, blank: false }); } } }
+        for w in 0..n { for b in 0..h { for (p, &t) in prompt.iter().enumerate().take(prompt.len() - 1) { rows.push(Row { id: t, slot: slot(w, b), ind: vec![slot(w, b); p + 1], win: wins[w] as u32, blank: false }); } } }
         if rows.len() > RMAX as usize {
             for chunk in rows.chunks(RMAX as usize) { self.run_step(dev, chunk, false, &sup)?; }
         } else { self.run_step(dev, &rows, false, &sup)?; }
@@ -961,7 +1050,7 @@ impl Whisper {
                     let mut ind = s.2.clone();
                     ind.push(slot(w, b));
                     let id = if step == 0 { prompt[prompt.len() - 1] } else { *s.0.last().unwrap() };
-                    rows.push(Row { id, slot: slot(w, b), ind, win: w as u32, blank: opts.suppress_blank && step == 0 });
+                    rows.push(Row { id, slot: slot(w, b), ind, win: wins[w] as u32, blank: opts.suppress_blank && step == 0 });
                     owner.push((w, b));
                 }
             }
@@ -1009,13 +1098,9 @@ impl Whisper {
             let slices: Vec<&[f32]> = chunk.iter().map(|&(a, b)| &pcm[a.min(pcm.len())..b.min(pcm.len())]).collect();
             self.encode(dev, &slices)?;
             let res = self.beam(dev, chunk.len(), &prompt, opts)?;
-            let mut outs: Vec<WindowOut> = res.into_iter().zip(chunk).map(|((toks, score, cum), &w)| {
-                let text = self.tokens.text(&toks);
-                let cr = compression_ratio(&text);
-                WindowOut { window: w, avg_logprob: cum / (toks.len() as f32 + 1.0), tokens: toks, score, text, temperature: 0.0, compression_ratio: cr, cost: Cost::default() }
-            }).collect();
+            let mut outs: Vec<WindowOut> = res.into_iter().zip(chunk).map(|((toks, score, cum), &w)| self.window_out(w, toks, score, cum, 0.0)).collect();
             if opts.fallback {
-                let needs = |o: &WindowOut| opts.compression_ratio_threshold.map(|t| o.compression_ratio > t).unwrap_or(false) || opts.log_prob_threshold.map(|t| o.avg_logprob < t).unwrap_or(false);
+                let needs = |o: &WindowOut| needs_fallback(o, opts);
                 let mut all: Vec<Vec<WindowOut>> = outs.iter().map(|o| vec![o.clone()]).collect();
                 let mut pending: Vec<usize> = (0..outs.len()).filter(|&i| needs(&outs[i])).collect();
                 for (ti, &t) in opts.temperatures.iter().enumerate().skip(1) {
@@ -1031,23 +1116,14 @@ impl Whisper {
                     let mut still = Vec::new();
                     for (pi, &i) in pending.iter().enumerate() {
                         // faster-whisper: the best of best_of by (final) score, then the fallback test
-                        let best = sampled[pi].iter().map(|(toks, cum)| (cum / (toks.len() as f32).powf(opts.length_penalty), toks, *cum))
-                            .fold(None::<(f32, &Vec<u32>, f32)>, |a, x| match a { Some(y) if y.0 >= x.0 => Some(y), _ => Some(x) }).unwrap();
-                        let text = self.tokens.text(best.1);
-                        let o = WindowOut { window: chunk[i], tokens: best.1.clone(), score: best.0, avg_logprob: best.2 / (best.1.len() as f32 + 1.0), compression_ratio: compression_ratio(&text), text, temperature: t, cost: Cost::default() };
+                        let o = self.best_sampled(chunk[i], &sampled[pi], opts, t);
                         let bad = needs(&o);
                         all[i].push(o.clone());
                         if bad { still.push(i); } else { outs[i] = o; }
                     }
                     pending = still;
                 }
-                for i in pending {
-                    // every temperature failed: faster-whisper keeps the best avg_logprob among those under
-                    // the compression threshold, else among all
-                    let under: Vec<&WindowOut> = all[i].iter().filter(|o| opts.compression_ratio_threshold.map(|t| o.compression_ratio <= t).unwrap_or(true)).collect();
-                    let pool: Vec<&WindowOut> = if under.is_empty() { all[i].iter().collect() } else { under };
-                    outs[i] = pool.into_iter().fold(None::<&WindowOut>, |a, x| match a { Some(y) if y.avg_logprob >= x.avg_logprob => Some(y), _ => Some(x) }).unwrap().clone();
-                }
+                for i in pending { outs[i] = all_failed(&all[i], opts); }
             }
             let (cpu, gpu) = (cpu_now() - c0, self.gpu_s - g0);
             let nw = outs.len() as f64;
@@ -1059,12 +1135,185 @@ impl Whisper {
         Ok(lang_id)
     }
 
+    /// One decoded window from its tokens and scores.
+    fn window_out(&self, window: (usize, usize), toks: Vec<u32>, score: f32, cum: f32, temperature: f32) -> WindowOut {
+        let text = self.tokens.text(&toks);
+        let cr = compression_ratio(&text);
+        WindowOut { window, avg_logprob: cum / (toks.len() as f32 + 1.0), tokens: toks, score, text, temperature, compression_ratio: cr, cost: Cost::default() }
+    }
+
+    /// faster-whisper: the best of best_of sampled hypotheses by (final) score.
+    fn best_sampled(&self, window: (usize, usize), hyps: &[(Vec<u32>, f32)], opts: &Decode, t: f32) -> WindowOut {
+        let best = hyps.iter().map(|(toks, cum)| (cum / (toks.len() as f32).powf(opts.length_penalty), toks, *cum))
+            .fold(None::<(f32, &Vec<u32>, f32)>, |a, x| match a { Some(y) if y.0 >= x.0 => Some(y), _ => Some(x) }).unwrap();
+        let text = self.tokens.text(best.1);
+        WindowOut { window, tokens: best.1.clone(), score: best.0, avg_logprob: best.2 / (best.1.len() as f32 + 1.0), compression_ratio: compression_ratio(&text), text, temperature: t, cost: Cost::default() }
+    }
+
+    // ------------------------------------------------------------------------- continuous decoder
+
+    /// A continuous decoder for `opts` (see [`Stream`]).
+    pub fn stream(&self, opts: &Decode) -> Result<Stream, Error> {
+        if opts.beam_size * MAX_WINDOWS > RMAX as usize { return Err(Error::Input(format!("beam {} x {MAX_WINDOWS} windows > {RMAX} rows", opts.beam_size))); }
+        if opts.fallback && opts.best_of > opts.beam_size { return Err(Error::Input(format!("best_of {} > beam {}: a window's fallback samples in its own beam slots", opts.best_of, opts.beam_size))); }
+        BeamLimits::new(opts, 4)?;
+        Ok(Stream { opts: opts.clone(), sup: self.suppress(opts), live: (0..MAX_WINDOWS).map(|_| None).collect() })
+    }
+
+    /// whisperx's language of a record (its first 30 s) on a free cross slot of `s`: the slot stays
+    /// free (the prompt of the window admitted there later overwrites what detection wrote).
+    pub fn stream_detect(&mut self, dev: &mut Device, s: &Stream, head: &[f32]) -> Result<(u32, Cost), Error> {
+        let w = s.live.iter().position(|l| l.is_none()).ok_or_else(|| Error::Input("no free cross slot".into()))?;
+        let (c0, g0) = (cpu_now(), self.gpu_s);
+        let head = &head[..head.len().min(N_SAMPLES)];
+        self.encode_at(dev, &[head], w)?;
+        let id = self.detect_language_at(dev, w as u32, kv_slot(w, s.opts.beam_size, 0))?;
+        Ok((id, Cost { cpu_s: cpu_now() - c0, gpu_s: self.gpu_s - g0 }))
+    }
+
+    /// Admit windows into free cross slots (lowest first): each contiguous run of slots is encoded
+    /// by one encoder program. The windows' prompts run in the next `stream_step`.
+    pub fn stream_admit(&mut self, dev: &mut Device, s: &mut Stream, wins: Vec<StreamWin>) -> Result<(), Error> {
+        let free: Vec<usize> = (0..MAX_WINDOWS).filter(|&w| s.live[w].is_none()).collect();
+        if wins.len() > free.len() { return Err(Error::Input(format!("{} windows, {} free slots", wins.len(), free.len()))); }
+        let placed: Vec<(usize, StreamWin)> = free.into_iter().zip(wins).collect();
+        let mut i = 0;
+        while i < placed.len() {
+            let mut j = i + 1;
+            while j < placed.len() && placed[j].0 == placed[j - 1].0 + 1 { j += 1; }
+            let (c0, g0) = (cpu_now(), self.gpu_s);
+            let pcm: Vec<&[f32]> = placed[i..j].iter().map(|(_, w)| w.pcm.as_slice()).collect();
+            self.encode_at(dev, &pcm, placed[i].0)?;
+            let n = (j - i) as f64;
+            let cost = Cost { cpu_s: (cpu_now() - c0) / n, gpu_s: (self.gpu_s - g0) / n };
+            for (slot, w) in &placed[i..j] {
+                s.live[*slot] = Some(Live { tag: w.tag, window: w.window, prompt: [SOT, w.lang, TRANSCRIBE, NO_TIMESTAMPS], st: WinState::new(*slot, s.opts.beam_size, 4), cands: Vec::new(), step: 0, fresh: true, cost: cost.clone(), steps: 0 });
+            }
+            i = j;
+        }
+        Ok(())
+    }
+
+    /// One decoder step over every live window: finished windows leave (returned with their cost),
+    /// admitted windows run their prompt, the rest one beam step. The windows' bits are those of
+    /// `transcribe` (beam search state is per window; rows are batch-invariant).
+    pub fn stream_step(&mut self, dev: &mut Device, s: &mut Stream) -> Result<Vec<(u64, WindowOut)>, Error> {
+        let opts = s.opts.clone();
+        let beam = opts.beam_size;
+        let lim = BeamLimits::new(&opts, 4)?;
+        let (c0, g0) = (cpu_now(), self.gpu_s);
+        let mut finished = Vec::new();
+        for w in 0..MAX_WINDOWS {
+            let Some(l) = s.live[w].as_mut() else { continue };
+            if l.fresh { continue; }
+            l.st.register(&l.cands, l.step, w, beam, &lim);
+            if l.st.done { finished.push(w); }
+        }
+        let mut rows = Vec::new();
+        let mut owner: Vec<(usize, Option<usize>)> = Vec::new();
+        let mut weight = [0usize; MAX_WINDOWS];
+        for w in 0..MAX_WINDOWS {
+            let Some(l) = s.live[w].as_mut() else { continue };
+            if l.fresh {
+                for r in prompt_rows(w, beam, &l.prompt, &opts) { rows.push(r); owner.push((w, None)); weight[w] += 1; }
+            } else if !l.st.done {
+                l.step += 1;
+                for (b, r) in l.st.rows(w, beam).into_iter().enumerate() { rows.push(r); owner.push((w, Some(b))); weight[w] += 1; }
+            } else {
+                weight[w] += 1;
+            }
+        }
+        if !rows.is_empty() {
+            let sup = s.sup.clone();
+            let o = self.run_step(dev, &rows, false, &sup)?;
+            for (w, l) in s.live.iter_mut().enumerate() { if let Some(l) = l { if !l.fresh && !l.st.done { l.cands.clear(); } let _ = w; } }
+            for (i, &(w, ob)) in owner.iter().enumerate() {
+                let l = s.live[w].as_mut().unwrap();
+                match ob {
+                    Some(b) => { let st = &l.st; st.expand(&mut l.cands, &o, i, b); }
+                    // the prompt's last row gives the window's first candidates (not expanded)
+                    None if i + 1 == owner.len() || owner[i + 1].0 != w => { l.cands = first_cands(&o, i); }
+                    None => {}
+                }
+            }
+            for l in s.live.iter_mut().flatten() {
+                if l.fresh { l.fresh = false; } else if !l.st.done { sort_cands(&mut l.cands, beam); }
+            }
+        }
+        let (cpu, gpu) = (cpu_now() - c0, self.gpu_s - g0);
+        let total: usize = weight.iter().sum();
+        for w in 0..MAX_WINDOWS {
+            if let Some(l) = s.live[w].as_mut() {
+                if weight[w] == 0 { continue; }
+                let f = weight[w] as f64 / total.max(1) as f64;
+                l.cost.cpu_s += cpu * f;
+                l.cost.gpu_s += gpu * f;
+                l.steps += 1;
+            }
+        }
+        let mut out = Vec::new();
+        for w in finished {
+            let l = s.live[w].take().unwrap();
+            let (toks, score, cum) = l.st.finalize(&opts);
+            let (c1, g1) = (cpu_now(), self.gpu_s);
+            let mut o = self.window_out(l.window, toks, score, cum, 0.0);
+            if opts.fallback && needs_fallback(&o, &opts) {
+                // the window's encoding is still in cross slot w (only this window writes it): sample
+                // there, in the window's own beam slots, one temperature at a time
+                let mut all = vec![o.clone()];
+                let mut ok = false;
+                for (ti, &t) in opts.temperatures.iter().enumerate().skip(1) {
+                    let hyps = self.sample_at(dev, &[l.window], &[w], beam, &l.prompt, &opts, t, ti as u32)?;
+                    let c = self.best_sampled(l.window, &hyps[0], &opts, t);
+                    let bad = needs_fallback(&c, &opts);
+                    all.push(c.clone());
+                    if !bad { o = c; ok = true; break; }
+                }
+                if !ok { o = all_failed(&all, &opts); }
+            }
+            o.cost = Cost { cpu_s: l.cost.cpu_s + cpu_now() - c1, gpu_s: l.cost.gpu_s + self.gpu_s - g1 };
+            out.push((l.tag, o));
+        }
+        Ok(out)
+    }
+
+    /// Take live windows out of the decoder (cancel, pause): their slots free at once; the windows
+    /// restart from their audio if submitted again (bits do not depend on it).
+    pub fn stream_drop(&mut self, s: &mut Stream, drop: impl Fn(u64) -> bool) -> Vec<(u64, (usize, usize))> {
+        let mut gone = Vec::new();
+        for l in s.live.iter_mut() {
+            if l.as_ref().is_some_and(|x| drop(x.tag)) { let x = l.take().unwrap(); gone.push((x.tag, x.window)); }
+        }
+        gone
+    }
+
     pub fn free(self, dev: &mut Device) {
         for (_, e) in self.enc { e.prog.free(dev); }
         for (_, d) in self.dec { d.prog.free(dev); }
         for b in self.cross.k.into_iter().chain(self.cross.v).chain(self.selfc.k).chain(self.selfc.v) { dev.free(b); }
         self.weights.free(dev);
     }
+}
+
+// ------------------------------------------------------------------------------- continuous decoder
+
+/// A window handed to the continuous decoder: its samples (at most 30 s are encoded), its language
+/// token and a caller tag that comes back with its transcript.
+pub struct StreamWin { pub tag: u64, pub window: (usize, usize), pub pcm: Vec<f32>, pub lang: u32 }
+
+struct Live { tag: u64, window: (usize, usize), prompt: [u32; 4], st: WinState, cands: Vec<Cand>, step: usize, fresh: bool, cost: Cost, steps: usize }
+
+/// Continuous decoder batching: up to MAX_WINDOWS windows decode side by side, each in its own cross
+/// slot (and its beam's self-KV slots); a window joins at a step boundary as soon as a slot is free
+/// and leaves when its beam search ends, so the decoder rows stay full across windows and jobs.
+/// Rows are batch-invariant (T4) and each window's search state is its own, so the company a window
+/// keeps never shows in its bits: tokens and scores equal `transcribe`'s (tests/whisper.rs checks).
+pub struct Stream { pub opts: Decode, sup: Vec<u32>, live: Vec<Option<Live>> }
+
+impl Stream {
+    pub fn free_slots(&self) -> usize { self.live.iter().filter(|l| l.is_none()).count() }
+    pub fn is_idle(&self) -> bool { self.live.iter().all(|l| l.is_none()) }
+    pub fn tags(&self) -> Vec<u64> { self.live.iter().flatten().map(|l| l.tag).collect() }
 }
 
 /// The parsed reference windows file (`prod_whisper.py windows`): {"samples", "windows": [[a, b], ..]}.

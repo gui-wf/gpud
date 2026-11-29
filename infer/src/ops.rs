@@ -459,9 +459,21 @@ pub fn attn_cross(b: &mut Builder, label: &str, s: AttnCrossSpec, p: AttnCrossPu
     need(b, label, vc, windows as u64 * tk * h * d * 2)?;
     need(b, label, o, extent(&[(r, p.o_st as u64), (h, d)], d) * e(s.OUT_F32))?;
     need(b, label, win, r * 4)?;
-    let binds = [Bind::r(0, q), Bind::r(1, kc), Bind::r(2, vc), Bind::w(3, o), Bind::r(4, win)];
-    let t = est((r * h * tk * (4 * d + 30)) as f64, (r * h * tk * d * 4) as f64);
-    b.op(label, &s, &p, [rows, p.H, 1], &binds, t)
+    // one workgroup per (row, head), each independent: split along rows so every dispatch stays under
+    // half the pre-flight cap (row r0 of a chunk is q/o/win at row r0's offset)
+    let t_of = |n: u64| est((n * h * tk * (4 * d + 30)) as f64, (n * h * tk * d * 4) as f64);
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let per = (1..=r).rev().find(|&n| t_of(n) <= cap).unwrap_or(1);
+    let mut r0 = 0u64;
+    while r0 < r {
+        let n = per.min(r - r0);
+        let lab = if n == r { label.to_string() } else { format!("{label}#{}", r0 / per) };
+        let binds = [Bind::r(0, q).at(r0 * p.q_st as u64 * 2, 0), Bind::r(1, kc), Bind::r(2, vc),
+            Bind::w(3, o).at(r0 * p.o_st as u64 * e(s.OUT_F32), 0), Bind::r(4, win).at(r0 * 4, 0)];
+        b.op(&lab, &s, &p, [n as u32, p.H, 1], &binds, t_of(n))?;
+        r0 += n;
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------------ K6

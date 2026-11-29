@@ -1,0 +1,1120 @@
+//! spirivia-gpud: the one process that owns the device, behind a private Unix socket.
+//!
+//! Wire format (private to this module, client.rs and the lab's gpu.py): every frame is
+//! `u32 LE json length, u32 LE binary length, JSON, binary`. The binary part carries f32 LE audio
+//! (16 kHz mono) on requests and f32 LE vectors on embedding replies. The first frame of a connection
+//! is `{"op": "hello", "version": 1}`; another version is refused, not guessed.
+//!
+//! Requests (`op`): transcribe, align, diarize, embed_speakers, embed_text (work, tagged with the
+//! caller's `job`), status, cancel, pause, resume. A work request is answered by `part` frames in
+//! order (transcribe: one per window as it finishes), then one `done` frame carrying the `Backend`
+//! stamp that decided the bits and the request's `cost` {cpu_s, gpu_s}; or one `error` frame of kind
+//! `busy` (with `retry_after_s`), `paused`, `device_lost`, `cancelled` or `input`.
+//!
+//! Threads: one accept loop, one thread per connection (parses and validates the request into domain
+//! types, writes the replies) and the device thread, the only one that touches Vulkan. The device
+//! thread keeps one queue per model and serves them round robin, one unit at a time: one decoder step
+//! (Whisper: continuous batching over every live window of every job), one diarizer chunk step
+//! (Nemotron: files join and leave the slots at chunk boundaries), one batch of segments, spans or
+//! windows. Cancel and pause act between units, so at most one unit (whose submissions are each
+//! bounded by the slice budget) runs after them.
+//!
+//! Cost: the device thread's CLOCK_THREAD_CPUTIME_ID over each unit, split over the unit's items by
+//! their share of its rows, plus the connection thread's own CPU for the request; GPU seconds from the
+//! programs' timestamp queries, split the same way. jobsd checks the sum against the worker unit's
+//! cgroup (gpu-worker-unattributed).
+//!
+//! Sizing: before a model loads and at every batch formation the worker reads MemAvailable, the memory
+//! PSI and VK_EXT_memory_budget. A load that does not fit what is free (after the reserve) evicts idle
+//! models first (least recently used) and else answers busy; batch sizes shrink to what fits (bits do
+//! not depend on the batch). Models idle for `idle_s` are evicted; with nothing loaded and no
+//! connection for `exit_s` the process exits (socket activation starts it again).
+
+use crate::models::{align, granite, nemotron, parakeet, resnet293, wav2vec2 as w2v, whisper};
+use crate::vk::{Device, DeviceOptions};
+use crate::{blob, probe, Error};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const PROTOCOL: u64 = 1;
+pub const WHISPER: &str = "whisper-large-v3-turbo";
+pub const PARAKEET: &str = "parakeet-tdt-0.6b-v3";
+pub const W2V: &str = "wav2vec2-xlsr-53-pt";
+pub const RESNET: &str = "resnet293";
+pub const NEMOTRON: &str = "nemotron-3-diarization";
+pub const GRANITE: &str = "granite-embedding-107m";
+/// Frames larger than this are refused (an hour of audio is 230 MB).
+const MAX_FRAME: usize = 1 << 30;
+
+// ----------------------------------------------------------------------------------------- config
+
+/// Where each model's weights live and which plan it runs (one Precision per Backend).
+#[derive(Clone, Debug, Default)]
+pub struct ModelPaths {
+    /// Whisper: the HF snapshot dir (safetensors, tokenizer, generation_config) and the blob cache.
+    pub whisper_dir: Option<PathBuf>,
+    pub whisper_cache: Option<PathBuf>,
+    pub w2v_blob: Option<PathBuf>,
+    /// The checkpoint's vocab.json (whisperx's align dictionary).
+    pub w2v_vocab: Option<PathBuf>,
+    pub resnet_blob: Option<PathBuf>,
+    pub nemotron_blob: Option<PathBuf>,
+    pub parakeet_blob: Option<PathBuf>,
+    pub parakeet_tokenizer: Option<PathBuf>,
+    pub granite_blob: Option<PathBuf>,
+    pub granite_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ServeConfig {
+    /// Bound here unless systemd passed a listening socket (LISTEN_FDS).
+    pub socket: PathBuf,
+    pub models: ModelPaths,
+    /// Pipeline binary cache.
+    pub cache_dir: Option<PathBuf>,
+    /// Behaviour battery records (probe.rs gate).
+    pub probe_dir: Option<PathBuf>,
+    /// A model unused this long is evicted.
+    pub idle_s: u64,
+    /// Exit after this long with nothing loaded and no connection.
+    pub exit_s: u64,
+    /// RAM kept free for the desktop and the jobs beyond what the worker may take.
+    pub reserve_mb: u64,
+    /// Memory PSI `some avg10` above this evicts idle models and shrinks batches to 1.
+    pub psi_limit: f64,
+    /// Queued work items per model before new requests are answered busy.
+    pub max_queue: usize,
+    /// Khronos validation (tests); every message fails the request that produced it.
+    pub validation: bool,
+    /// Nemotron files diarized side by side.
+    pub diarize_slots: u32,
+    pub meminfo: PathBuf,
+    pub psi: PathBuf,
+}
+
+impl Default for ServeConfig {
+    fn default() -> Self {
+        ServeConfig {
+            socket: default_socket(),
+            models: ModelPaths::default(),
+            cache_dir: None,
+            probe_dir: None,
+            idle_s: 300,
+            exit_s: 600,
+            reserve_mb: 1024,
+            psi_limit: 10.0,
+            max_queue: 4096,
+            validation: false,
+            diarize_slots: 1,
+            meminfo: "/proc/meminfo".into(),
+            psi: "/proc/pressure/memory".into(),
+        }
+    }
+}
+
+/// systemd's `%t` (XDG_RUNTIME_DIR) and `%S` (XDG_STATE_HOME) in a configured path: the Nix module
+/// writes them so the config holds no per-user absolute path.
+pub fn expand(p: &str) -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into());
+    let run = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
+    let state = std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| home.join(".local/state").to_string_lossy().into_owned());
+    PathBuf::from(p.replace("%t", &run).replace("%S", &state))
+}
+
+/// $SPIRIVIA_GPU_SOCKET, else $XDG_RUNTIME_DIR/spirivia/gpu.sock.
+pub fn default_socket() -> PathBuf {
+    if let Some(p) = std::env::var_os("SPIRIVIA_GPU_SOCKET") { return PathBuf::from(p); }
+    let run = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    run.join("spirivia/gpu.sock")
+}
+
+impl ServeConfig {
+    /// The JSON config the Nix module writes (every key optional; paths absolute).
+    pub fn from_json(v: &Value) -> Result<ServeConfig, Error> {
+        let mut c = ServeConfig::default();
+        let p = |k: &str| v.get(k).and_then(Value::as_str).map(expand);
+        let m = v.get("models").cloned().unwrap_or(Value::Null);
+        let mp = |k: &str| m.get(k).and_then(Value::as_str).map(expand);
+        if let Some(s) = p("socket") { c.socket = s; }
+        c.cache_dir = p("cache_dir");
+        c.probe_dir = p("probe_dir");
+        if let Some(x) = v.get("idle_s").and_then(Value::as_u64) { c.idle_s = x; }
+        if let Some(x) = v.get("exit_s").and_then(Value::as_u64) { c.exit_s = x; }
+        if let Some(x) = v.get("reserve_mb").and_then(Value::as_u64) { c.reserve_mb = x; }
+        if let Some(x) = v.get("psi_limit").and_then(Value::as_f64) { c.psi_limit = x; }
+        if let Some(x) = v.get("max_queue").and_then(Value::as_u64) { c.max_queue = x as usize; }
+        if let Some(x) = v.get("validation").and_then(Value::as_bool) { c.validation = x; }
+        if let Some(x) = v.get("diarize_slots").and_then(Value::as_u64) { c.diarize_slots = (x as u32).max(1); }
+        if let Some(x) = p("meminfo") { c.meminfo = x; }
+        if let Some(x) = p("psi") { c.psi = x; }
+        c.models = ModelPaths {
+            whisper_dir: mp("whisper_dir"), whisper_cache: mp("whisper_cache"), w2v_blob: mp("w2v_blob"), w2v_vocab: mp("w2v_vocab"),
+            resnet_blob: mp("resnet_blob"), nemotron_blob: mp("nemotron_blob"), parakeet_blob: mp("parakeet_blob"),
+            parakeet_tokenizer: mp("parakeet_tokenizer"), granite_blob: mp("granite_blob"), granite_dir: mp("granite_dir"),
+        };
+        Ok(c)
+    }
+}
+
+// ------------------------------------------------------------------------------------------ frames
+
+pub fn write_frame(w: &mut impl Write, j: &Value, bin: &[u8]) -> std::io::Result<()> {
+    let js = serde_json::to_vec(j).map_err(std::io::Error::other)?;
+    let mut head = [0u8; 8];
+    head[..4].copy_from_slice(&(js.len() as u32).to_le_bytes());
+    head[4..].copy_from_slice(&(bin.len() as u32).to_le_bytes());
+    w.write_all(&head)?;
+    w.write_all(&js)?;
+    w.write_all(bin)?;
+    w.flush()
+}
+
+pub fn read_frame(r: &mut impl Read) -> std::io::Result<(Value, Vec<u8>)> {
+    let mut head = [0u8; 8];
+    r.read_exact(&mut head)?;
+    let jl = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
+    let bl = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
+    if jl > MAX_FRAME || bl > MAX_FRAME { return Err(std::io::Error::other("frame too large")); }
+    let mut js = vec![0u8; jl];
+    r.read_exact(&mut js)?;
+    let mut bin = vec![0u8; bl];
+    r.read_exact(&mut bin)?;
+    let j = serde_json::from_slice(&js).map_err(std::io::Error::other)?;
+    Ok((j, bin))
+}
+
+pub fn f32s(b: &[u8]) -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
+pub fn f32_bytes(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
+
+fn thread_cpu() -> f64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+}
+
+/// MiB of MemAvailable.
+pub fn mem_available_mb(meminfo: &Path) -> Option<u64> {
+    let s = std::fs::read_to_string(meminfo).ok()?;
+    let l = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    Some(l.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024)
+}
+
+/// Memory PSI `some avg10` (percent of time some task stalled on memory over 10 s).
+pub fn psi_some_avg10(psi: &Path) -> Option<f64> {
+    let s = std::fs::read_to_string(psi).ok()?;
+    let l = s.lines().find(|l| l.starts_with("some "))?;
+    l.split_whitespace().find_map(|f| f.strip_prefix("avg10="))?.parse().ok()
+}
+
+// ------------------------------------------------------------------------------------ domain types
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Cost { pub cpu_s: f64, pub gpu_s: f64 }
+
+impl Cost {
+    fn add(&mut self, o: Cost) { self.cpu_s += o.cpu_s; self.gpu_s += o.gpu_s; }
+    fn json(&self) -> Value { json!({"cpu_s": self.cpu_s, "gpu_s": self.gpu_s}) }
+}
+
+/// What the device thread sends back to a connection.
+enum Reply {
+    Part(Value, Vec<u8>),
+    Done(Value, Vec<u8>),
+    Fail(Fail),
+}
+
+#[derive(Clone, Debug)]
+pub enum Fail {
+    Busy { retry_after_s: u64, why: String },
+    Paused,
+    DeviceLost,
+    Cancelled,
+    Input(String),
+}
+
+impl Fail {
+    fn json(&self) -> Value {
+        match self {
+            Fail::Busy { retry_after_s, why } => json!({"type": "error", "kind": "busy", "retry_after_s": retry_after_s, "message": why}),
+            Fail::Paused => json!({"type": "error", "kind": "paused", "message": "the job is paused"}),
+            Fail::DeviceLost => json!({"type": "error", "kind": "device_lost", "message": "the GPU device was lost; the worker restarts, retry by window"}),
+            Fail::Cancelled => json!({"type": "error", "kind": "cancelled", "message": "the job was cancelled"}),
+            Fail::Input(m) => json!({"type": "error", "kind": "input", "message": m}),
+        }
+    }
+}
+
+/// A validated work request.
+enum Work {
+    Transcribe { model: String, audio: Arc<Vec<f32>>, windows: Vec<(usize, usize)>, lang: Option<String>, decode: whisper::Decode },
+    Align { audio: Arc<Vec<f32>>, segs: Vec<align::SegIn>, spans: Vec<Vec<(usize, usize)>> },
+    Diarize { audio: Arc<Vec<f32>> },
+    EmbedSpeakers { audio: Arc<Vec<f32>>, spans: Vec<(usize, usize)> },
+    EmbedText { texts: Vec<String> },
+}
+
+impl Work {
+    fn model(&self) -> &str {
+        match self { Work::Transcribe { model, .. } => model, Work::Align { .. } => W2V, Work::Diarize { .. } => NEMOTRON, Work::EmbedSpeakers { .. } => RESNET, Work::EmbedText { .. } => GRANITE }
+    }
+}
+
+fn decode_opts(v: &Value) -> Result<whisper::Decode, String> {
+    let mut d = whisper::Decode::whisperx_default();
+    if v.is_null() || v.as_str() == Some("whisperx_default") { return Ok(d); }
+    if v.as_str() == Some("with_fallback") { return Ok(whisper::Decode::with_fallback()); }
+    let o = v.as_object().ok_or("decode: an object or \"whisperx_default\"")?;
+    for (k, x) in o {
+        match k.as_str() {
+            "beam_size" => d.beam_size = x.as_u64().ok_or("beam_size")? as usize,
+            "patience" => d.patience = x.as_f64().ok_or("patience")? as f32,
+            "length_penalty" => d.length_penalty = x.as_f64().ok_or("length_penalty")? as f32,
+            "max_length" => d.max_length = x.as_u64().ok_or("max_length")? as usize,
+            "suppress_blank" => d.suppress_blank = x.as_bool().ok_or("suppress_blank")?,
+            "suppress_tokens" => d.suppress_tokens = x.as_array().ok_or("suppress_tokens")?.iter().filter_map(Value::as_i64).collect(),
+            "fallback" => d.fallback = x.as_bool().ok_or("fallback")?,
+            "temperatures" => d.temperatures = x.as_array().ok_or("temperatures")?.iter().filter_map(Value::as_f64).map(|t| t as f32).collect(),
+            "best_of" => d.best_of = x.as_u64().ok_or("best_of")? as usize,
+            "compression_ratio_threshold" => d.compression_ratio_threshold = x.as_f64().map(|t| t as f32),
+            "log_prob_threshold" => d.log_prob_threshold = x.as_f64().map(|t| t as f32),
+            other => return Err(format!("decode: unknown option {other}")),
+        }
+    }
+    Ok(d)
+}
+
+fn pairs(v: &Value, what: &str, n: usize) -> Result<Vec<(usize, usize)>, String> {
+    let a = v.as_array().ok_or_else(|| format!("{what}: a list of [start, end] sample pairs"))?;
+    a.iter().map(|p| {
+        let (s, e) = (p.get(0).and_then(Value::as_u64), p.get(1).and_then(Value::as_u64));
+        match (s, e) {
+            (Some(s), Some(e)) if s <= e && (e as usize) <= n => Ok((s as usize, e as usize)),
+            _ => Err(format!("{what}: bad pair {p} (audio has {n} samples)")),
+        }
+    }).collect()
+}
+
+/// Parse a work request once, at the edge (Audio16k, Span: validated here, never again).
+fn parse_work(j: &Value, bin: &[u8]) -> Result<Work, String> {
+    let op = j["op"].as_str().unwrap_or("");
+    if bin.len() % 4 != 0 { return Err("audio: f32 LE samples".into()); }
+    let audio = || Arc::new(f32s(bin));
+    match op {
+        "transcribe" => {
+            let a = audio();
+            let model = j["model"].as_str().unwrap_or(WHISPER).to_string();
+            if model != WHISPER && model != PARAKEET { return Err(format!("transcribe: unknown model {model}")); }
+            // a window may end past the audio (the last VAD window rounded up): the engine reads up to
+            // the audio's end, as whisperx does
+            let windows = pairs(&j["windows"], "windows", usize::MAX)?;
+            if let Some(w) = windows.iter().find(|w| w.0 > a.len()) { return Err(format!("windows: [{}, {}] starts past the audio ({} samples)", w.0, w.1, a.len())); }
+            let lang = j["lang"].as_str().filter(|l| *l != "auto").map(str::to_string);
+            Ok(Work::Transcribe { model, windows, lang, decode: decode_opts(&j["decode"])?, audio: a })
+        }
+        "align" => {
+            let a = audio();
+            let segs: Vec<align::SegIn> = j["segments"].as_array().ok_or("segments: [[start_s, end_s, text], ...]")?.iter().map(|s| {
+                Ok(align::SegIn { start: s[0].as_f64().ok_or("segment start")?, end: s[1].as_f64().ok_or("segment end")?, text: s[2].as_str().ok_or("segment text")?.to_string() })
+            }).collect::<Result<_, String>>()?;
+            let spans: Vec<Vec<(usize, usize)>> = j["sentence_spans"].as_array().ok_or("sentence_spans: per segment [[a, b], ...]")?.iter()
+                .map(|ss| ss.as_array().map(|a| a.iter().map(|p| (p[0].as_u64().unwrap_or(0) as usize, p[1].as_u64().unwrap_or(0) as usize)).collect()).unwrap_or_default()).collect();
+            if spans.len() != segs.len() { return Err(format!("{} segments, {} sentence span lists", segs.len(), spans.len())); }
+            Ok(Work::Align { audio: a, segs, spans })
+        }
+        "diarize" => Ok(Work::Diarize { audio: audio() }),
+        "embed_speakers" => { let a = audio(); let spans = pairs(&j["spans"], "spans", a.len())?; Ok(Work::EmbedSpeakers { audio: a, spans }) }
+        "embed_text" => Ok(Work::EmbedText { texts: j["texts"].as_array().ok_or("texts: a list of strings")?.iter().map(|t| t.as_str().map(str::to_string).ok_or("texts: strings")).collect::<Result<_, _>>()? }),
+        other => Err(format!("unknown op {other}")),
+    }
+}
+
+// ------------------------------------------------------------------------------------- shared state
+
+/// What the connection threads may read without the device thread: status, paused jobs.
+#[derive(Default)]
+struct Shared {
+    loaded: Vec<String>,
+    resident_mb: u64,
+    queued: usize,
+    paused: HashSet<String>,
+    attributed: Cost,
+    served: u64,
+    probe: Option<String>,
+    refused: Option<String>,
+}
+
+enum Msg {
+    Work { req: u64, job: String, work: Work, tx: Sender<Reply>, conn_cpu: f64 },
+    Cancel { job: String },
+    Pause { job: String },
+    Resume { job: String },
+    /// The connection of a request went away: drop what is left of it.
+    Gone { req: u64 },
+}
+
+// -------------------------------------------------------------------------------------- the device
+
+enum Loaded {
+    Whisper(Box<whisper::Whisper>),
+    Parakeet(Box<parakeet::Parakeet>, Option<parakeet::Vocab>),
+    W2v(Box<w2v::Wav2Vec2>, align::Dict),
+    Resnet(Box<resnet293::Resnet293>),
+    Nemotron(Box<nemotron::Nemotron>),
+    Granite(Box<granite::Granite>),
+}
+
+impl Loaded {
+    fn free(self, dev: &mut Device) {
+        match self {
+            Loaded::Whisper(m) => m.free(dev),
+            Loaded::Parakeet(m, _) => m.free(dev),
+            Loaded::W2v(m, _) => m.free(dev),
+            Loaded::Resnet(m) => m.free(dev),
+            Loaded::Nemotron(m) => m.free(dev),
+            Loaded::Granite(m) => m.free(dev),
+        }
+    }
+    fn gpu_s(&self) -> f64 {
+        match self {
+            Loaded::Whisper(m) => m.gpu_s,
+            Loaded::Parakeet(m, _) => m.acc.gpu_s,
+            Loaded::W2v(m, _) => m.gpu_s,
+            Loaded::Resnet(m) => m.gpu_s,
+            Loaded::Nemotron(m) => m.gpu_s,
+            Loaded::Granite(m) => m.gpu_s,
+        }
+    }
+}
+
+/// One request's progress on the device thread.
+struct Req {
+    job: String,
+    tx: Sender<Reply>,
+    cost: Cost,
+    /// Parts still to come before `done`.
+    left: usize,
+    of: usize,
+    model: String,
+    bin: Vec<Vec<u8>>,
+    extra: Value,
+}
+
+/// A unit of queued work: one window, segment batch, span batch, file or text batch.
+enum Item {
+    Window { req: u64, index: usize, window: (usize, usize), audio: Arc<Vec<f32>>, lang: Option<String>, decode: whisper::Decode },
+    AlignAll { req: u64, audio: Arc<Vec<f32>>, segs: Vec<align::SegIn>, spans: Vec<Vec<(usize, usize)>> },
+    Spans { req: u64, first: usize, audio: Arc<Vec<f32>>, spans: Vec<(usize, usize)> },
+    File { req: u64, audio: Arc<Vec<f32>> },
+    Texts { req: u64, texts: Vec<String> },
+}
+
+impl Item {
+    fn req(&self) -> u64 {
+        match self { Item::Window { req, .. } | Item::AlignAll { req, .. } | Item::Spans { req, .. } | Item::File { req, .. } | Item::Texts { req, .. } => *req }
+    }
+}
+
+/// Whisper's continuous decoder and what each of its windows belongs to.
+struct WhisperRun {
+    stream: whisper::Stream,
+    /// tag -> (request, part index, window)
+    tags: HashMap<u64, (u64, usize, (usize, usize), Arc<Vec<f32>>, Option<String>)>,
+    next_tag: u64,
+    /// per request: its language token once known
+    lang: HashMap<u64, u32>,
+}
+
+/// A diarization in progress on the device.
+struct DiarRun { req: u64, run: nemotron::FileRun, cost: Cost }
+
+struct DeviceState {
+    cfg: ServeConfig,
+    dev: Device,
+    shared: Arc<Mutex<Shared>>,
+    loaded: BTreeMap<String, Loaded>,
+    last_use: HashMap<String, Instant>,
+    queues: BTreeMap<String, VecDeque<Item>>,
+    reqs: HashMap<u64, Req>,
+    paused: HashSet<String>,
+    wrun: Option<WhisperRun>,
+    diar: Vec<Option<DiarRun>>,
+    rr: usize,
+    lost: bool,
+}
+
+const MODELS: [&str; 6] = [WHISPER, W2V, NEMOTRON, RESNET, PARAKEET, GRANITE];
+
+/// ESTIMATED resident MiB of a model (weights blob + its programs' arenas at the default buckets),
+/// used to decide whether a load fits before it is attempted; the real figure comes from the memory
+/// budget after the load.
+fn load_estimate_mb(cfg: &ServeConfig, model: &str) -> u64 {
+    let m = &cfg.models;
+    let size = |p: &Option<PathBuf>| p.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|x| x.len() >> 20).unwrap_or(0);
+    match model {
+        // blob (written on first load into the cache) about 1.6 GB, caches 0.62 GB, encoder arenas
+        WHISPER => 1600 + 620 + 4 * 40 + 200,
+        W2V => size(&m.w2v_blob) + 600,
+        RESNET => size(&m.resnet_blob) + 400,
+        NEMOTRON => size(&m.nemotron_blob) + 500,
+        PARAKEET => size(&m.parakeet_blob) + 800,
+        GRANITE => size(&m.granite_blob) + 200,
+        _ => 0,
+    }
+}
+
+fn need(p: &Option<PathBuf>, what: &str) -> Result<PathBuf, Error> {
+    p.clone().ok_or_else(|| Error::Input(format!("this worker has no {what} configured")))
+}
+
+impl DeviceState {
+    fn fail_req(&mut self, req: u64, f: Fail) {
+        if let Some(r) = self.reqs.remove(&req) { let _ = r.tx.send(Reply::Fail(f)); }
+        for q in self.queues.values_mut() { q.retain(|i| i.req() != req); }
+        if let Some(w) = self.wrun.as_mut() {
+            let tags: Vec<u64> = w.tags.iter().filter(|(_, v)| v.0 == req).map(|(k, _)| *k).collect();
+            let set: HashSet<u64> = tags.iter().copied().collect();
+            if let Some(Loaded::Whisper(_)) = self.loaded.get(WHISPER) {
+                let wm = match self.loaded.get_mut(WHISPER) { Some(Loaded::Whisper(m)) => m, _ => unreachable!() };
+                wm.stream_drop(&mut w.stream, |t| set.contains(&t));
+            }
+            for t in tags { w.tags.remove(&t); }
+            w.lang.remove(&req);
+        }
+        for d in self.diar.iter_mut() { if d.as_ref().is_some_and(|x| x.req == req) { *d = None; } }
+    }
+
+    fn publish(&mut self) {
+        let budget = self.dev.heap_budget();
+        let used: u64 = budget.iter().map(|b| b.1).sum::<u64>() >> 20;
+        let queued: usize = self.queues.values().map(VecDeque::len).sum::<usize>() + self.wrun.as_ref().map(|w| w.tags.len()).unwrap_or(0);
+        let mut s = self.shared.lock().unwrap();
+        s.loaded = self.loaded.keys().cloned().collect();
+        s.resident_mb = used;
+        s.queued = queued;
+    }
+
+    /// Make room for `model` and load it; Fail::Busy when it cannot fit now.
+    fn ensure(&mut self, model: &str) -> Result<(), Fail> {
+        self.last_use.insert(model.to_string(), Instant::now());
+        if self.loaded.contains_key(model) { return Ok(()); }
+        let need_mb = load_estimate_mb(&self.cfg, model);
+        loop {
+            let avail = mem_available_mb(&self.cfg.meminfo).unwrap_or(u64::MAX);
+            let psi = psi_some_avg10(&self.cfg.psi).unwrap_or(0.0);
+            if avail.saturating_sub(self.cfg.reserve_mb) >= need_mb && psi <= self.cfg.psi_limit { break; }
+            // evict the least recently used model with no queued or live work
+            let idle: Vec<String> = self.loaded.keys().filter(|m| !self.busy(m)).cloned().collect();
+            let Some(victim) = idle.into_iter().min_by_key(|m| self.last_use.get(m).copied().unwrap_or_else(Instant::now)) else {
+                return Err(Fail::Busy { retry_after_s: 30, why: format!("{model} needs about {need_mb} MiB; {avail} MiB available (reserve {} MiB), memory PSI {psi:.1}", self.cfg.reserve_mb) });
+            };
+            self.unload(&victim);
+        }
+        let r = self.load(model);
+        match r {
+            Ok(l) => { self.loaded.insert(model.to_string(), l); self.publish(); Ok(()) }
+            Err(Error::DeviceLost) => { self.lost = true; Err(Fail::DeviceLost) }
+            Err(Error::Memory { needed_mb, free_mb }) => Err(Fail::Busy { retry_after_s: 30, why: format!("{model}: needed {needed_mb} MiB, free {free_mb} MiB") }),
+            Err(e) => Err(Fail::Input(format!("{model}: {e}"))),
+        }
+    }
+
+    fn busy(&self, model: &str) -> bool {
+        self.queues.get(model).is_some_and(|q| !q.is_empty())
+            || (model == WHISPER && self.wrun.as_ref().is_some_and(|w| !w.stream.is_idle()))
+            || (model == NEMOTRON && self.diar.iter().any(Option::is_some))
+    }
+
+    fn unload(&mut self, model: &str) {
+        if let Some(l) = self.loaded.remove(model) {
+            if model == WHISPER { self.wrun = None; }
+            if model == NEMOTRON { self.diar.clear(); }
+            l.free(&mut self.dev);
+            eprintln!("spirivia-gpud: evicted {model}");
+        }
+        self.publish();
+    }
+
+    fn load(&mut self, model: &str) -> Result<Loaded, Error> {
+        let m = self.cfg.models.clone();
+        let dev = &mut self.dev;
+        let t0 = Instant::now();
+        let l = match model {
+            WHISPER => Loaded::Whisper(Box::new(whisper::Whisper::load(dev, &need(&m.whisper_dir, "whisper_dir")?, &need(&m.whisper_cache, "whisper_cache")?, whisper::DecKernel::Gemv)?)),
+            PARAKEET => {
+                let b = blob::Blob::open(&need(&m.parakeet_blob, "parakeet_blob")?)?;
+                let v = m.parakeet_tokenizer.as_ref().map(|t| parakeet::Vocab::load(t)).transpose()?;
+                Loaded::Parakeet(Box::new(parakeet::Parakeet::new(dev, &b, parakeet::Precision::F32FmaTree)?), v)
+            }
+            W2V => {
+                let b = blob::Blob::open(&need(&m.w2v_blob, "w2v_blob")?)?;
+                let vocab = std::fs::read_to_string(need(&m.w2v_vocab, "w2v_vocab")?)?;
+                let d = align::dict_from_vocab(&vocab).map_err(Error::Input)?;
+                Loaded::W2v(Box::new(w2v::Wav2Vec2::new(w2v::Weights::load(dev, &b, w2v::Precision::F32Split)?, w2v::SLICE_MS)), d)
+            }
+            RESNET => { let b = blob::Blob::open(&need(&m.resnet_blob, "resnet_blob")?)?; Loaded::Resnet(Box::new(resnet293::Resnet293::new(resnet293::Weights::load(dev, &b)?, resnet293::SLICE_MS))) }
+            NEMOTRON => {
+                let b = blob::Blob::open(&need(&m.nemotron_blob, "nemotron_blob")?)?;
+                let mut n = nemotron::Nemotron::new(dev, &b, nemotron::Precision::F32Fma, nemotron::SLICE_MS)?;
+                n.warm(dev, &[self.cfg.diarize_slots])?;
+                Loaded::Nemotron(Box::new(n))
+            }
+            GRANITE => {
+                let b = blob::Blob::open(&need(&m.granite_blob, "granite_blob")?)?;
+                let w = granite::Weights::load(dev, &b, granite::Precision::F32)?;
+                Loaded::Granite(Box::new(granite::Granite::new(w, granite::tokenizer(&need(&m.granite_dir, "granite_dir")?)?, granite::SLICE_MS)))
+            }
+            other => return Err(Error::Input(format!("unknown model {other}"))),
+        };
+        eprintln!("spirivia-gpud: loaded {model} in {:.1} s", t0.elapsed().as_secs_f64());
+        Ok(l)
+    }
+
+    /// Batch size that fits what is free now (bits do not depend on it).
+    fn batch(&self, per_slot_mb: u64, max: u32) -> u32 {
+        let avail = mem_available_mb(&self.cfg.meminfo).unwrap_or(u64::MAX).saturating_sub(self.cfg.reserve_mb);
+        if psi_some_avg10(&self.cfg.psi).unwrap_or(0.0) > self.cfg.psi_limit { return 1; }
+        let mut b = max;
+        while b > 1 && b as u64 * per_slot_mb > avail { b /= 2; }
+        b.max(1)
+    }
+
+    fn accept(&mut self, req: u64, job: String, work: Work, tx: Sender<Reply>, conn_cpu: f64) {
+        if self.paused.contains(&job) { let _ = tx.send(Reply::Fail(Fail::Paused)); return; }
+        let model = work.model().to_string();
+        let queued = self.queues.get(&model).map(VecDeque::len).unwrap_or(0);
+        if queued >= self.cfg.max_queue { let _ = tx.send(Reply::Fail(Fail::Busy { retry_after_s: 5, why: format!("{queued} items queued for {model}") })); return; }
+        if let Err(f) = self.ensure(&model) { let _ = tx.send(Reply::Fail(f)); return; }
+        let mut items = Vec::new();
+        let (of, acc_n) = match work {
+            Work::Transcribe { audio, windows, lang, decode, .. } => {
+                let n = windows.len();
+                for (index, window) in windows.into_iter().enumerate() { items.push(Item::Window { req, index, window, audio: audio.clone(), lang: lang.clone(), decode: decode.clone() }); }
+                (n, 0)
+            }
+            Work::Align { audio, segs, spans } => { items.push(Item::AlignAll { req, audio, segs, spans }); (0, 0) }
+            Work::Diarize { audio } => { items.push(Item::File { req, audio }); (0, 0) }
+            Work::EmbedSpeakers { audio, spans } => {
+                let n = spans.len();
+                for (k, c) in spans.chunks(16).enumerate() { items.push(Item::Spans { req, first: k * 16, audio: audio.clone(), spans: c.to_vec() }); }
+                (0, n)
+            }
+            Work::EmbedText { texts } => { items.push(Item::Texts { req, texts }); (0, 0) }
+        };
+        let left = items.len();
+        let r = Req { job, tx, cost: Cost { cpu_s: conn_cpu, gpu_s: 0.0 }, left, of, model: model.clone(), bin: vec![Vec::new(); acc_n], extra: Value::Null };
+        self.reqs.insert(req, r);
+        if left == 0 { self.complete(req); return; }
+        self.queues.entry(model).or_default().extend(items);
+        self.publish();
+    }
+
+    fn complete(&mut self, req: u64) {
+        let Some(r) = self.reqs.remove(&req) else { return };
+        let backend = self.backend_of(&r.model);
+        let mut done = json!({"type": "done", "backend": backend, "cost": r.cost.json(), "model": r.model});
+        if let Value::Object(extra) = &r.extra { for (k, v) in extra { done[k] = v.clone(); } }
+        let mut bin = Vec::new();
+        if !r.bin.is_empty() { for b in &r.bin { bin.extend_from_slice(b); } }
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.attributed.add(r.cost);
+            s.served += 1;
+        }
+        if self.cfg.validation {
+            let m = self.dev.take_messages();
+            if !m.is_empty() { let _ = r.tx.send(Reply::Fail(Fail::Input(format!("{} validation messages: {}", m.len(), m.join(" | "))))); return; }
+        }
+        let _ = r.tx.send(Reply::Done(done, bin));
+    }
+
+    fn backend_of(&self, model: &str) -> String {
+        match self.loaded.get(model) {
+            Some(Loaded::Whisper(m)) => m.backend(&self.dev, &self.wrun.as_ref().map(|w| w.stream.opts.clone()).unwrap_or_else(whisper::Decode::whisperx_default)).stamp(),
+            Some(Loaded::Parakeet(m, _)) => m.backend(&self.dev).stamp(),
+            Some(Loaded::W2v(m, _)) => m.backend(&self.dev).stamp(),
+            Some(Loaded::Resnet(m)) => m.backend(&self.dev).stamp(),
+            Some(Loaded::Nemotron(m)) => m.backend(&self.dev).stamp(),
+            Some(Loaded::Granite(m)) => m.backend(&self.dev).stamp(),
+            None => String::new(),
+        }
+    }
+
+    /// One part finished for `req` (charged `cost`); completes the request after its last.
+    fn part(&mut self, req: u64, cost: Cost, part: Option<Value>) {
+        let Some(r) = self.reqs.get_mut(&req) else { return };
+        r.cost.add(cost);
+        if let Some(p) = part { let _ = r.tx.send(Reply::Part(p, Vec::new())); }
+        r.left = r.left.saturating_sub(1);
+        if r.left == 0 { self.complete(req); }
+    }
+
+    fn control(&mut self, m: Msg) {
+        match m {
+            Msg::Work { req, job, work, tx, conn_cpu } => self.accept(req, job, work, tx, conn_cpu),
+            Msg::Cancel { job } => {
+                let reqs: Vec<u64> = self.reqs.iter().filter(|(_, r)| r.job == job).map(|(k, _)| *k).collect();
+                for r in reqs { self.fail_req(r, Fail::Cancelled); }
+                self.paused.remove(&job);
+                self.shared.lock().unwrap().paused.remove(&job);
+            }
+            Msg::Pause { job } => {
+                self.paused.insert(job.clone());
+                self.shared.lock().unwrap().paused.insert(job.clone());
+                // the job's live windows leave the decoder (their slots go to other jobs) and wait, at the
+                // front of the queue, for resume: they decode again from their audio, to the same bits
+                let reqs: HashSet<u64> = self.reqs.iter().filter(|(_, r)| r.job == job).map(|(k, _)| *k).collect();
+                if let (Some(w), Some(Loaded::Whisper(m))) = (self.wrun.as_mut(), self.loaded.get_mut(WHISPER)) {
+                    let tags: HashSet<u64> = w.tags.iter().filter(|(_, v)| reqs.contains(&v.0)).map(|(k, _)| *k).collect();
+                    let gone = m.stream_drop(&mut w.stream, |t| tags.contains(&t));
+                    let q = self.queues.entry(WHISPER.to_string()).or_default();
+                    for (tag, _) in gone.into_iter().rev() {
+                        if let Some((req, index, window, audio, lang)) = w.tags.remove(&tag) {
+                            let decode = w.stream.opts.clone();
+                            q.push_front(Item::Window { req, index, window, audio, lang, decode });
+                        }
+                    }
+                }
+            }
+            Msg::Resume { job } => { self.paused.remove(&job); self.shared.lock().unwrap().paused.remove(&job); }
+            Msg::Gone { req } => self.fail_req(req, Fail::Cancelled),
+        }
+    }
+
+    fn runnable(&self, i: &Item) -> bool { self.reqs.get(&i.req()).is_some_and(|r| !self.paused.contains(&r.job)) }
+
+    /// Run one unit of the next model with work (round robin). False when nothing ran.
+    fn unit(&mut self) -> Result<bool, Error> {
+        for k in 0..MODELS.len() {
+            let model = MODELS[(self.rr + k) % MODELS.len()];
+            let has = self.queues.get(model).is_some_and(|q| q.iter().any(|i| self.runnable(i)))
+                || (model == WHISPER && self.wrun.as_ref().is_some_and(|w| !w.stream.is_idle()))
+                || (model == NEMOTRON && self.diar.iter().flatten().any(|d| self.reqs.get(&d.req).is_some_and(|r| !self.paused.contains(&r.job))));
+            if !has { continue; }
+            self.rr = (self.rr + k + 1) % MODELS.len();
+            if let Err(f) = self.ensure(model) {
+                // the model cannot come back now: its waiting requests get the reason
+                let reqs: Vec<u64> = self.queues.get(model).map(|q| q.iter().map(Item::req).collect::<HashSet<_>>().into_iter().collect()).unwrap_or_default();
+                for r in reqs { self.fail_req(r, f.clone()); }
+                return Ok(true);
+            }
+            self.last_use.insert(model.to_string(), Instant::now());
+            match model {
+                WHISPER => self.unit_whisper()?,
+                NEMOTRON => self.unit_nemotron()?,
+                _ => self.unit_simple(model)?,
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn take_next(&mut self, model: &str) -> Option<Item> {
+        let q = self.queues.get_mut(model)?;
+        let paused = &self.paused;
+        let reqs = &self.reqs;
+        let pos = q.iter().position(|i| reqs.get(&i.req()).is_some_and(|r| !paused.contains(&r.job)))?;
+        q.remove(pos)
+    }
+
+    fn unit_whisper(&mut self) -> Result<(), Error> {
+        let Some(Loaded::Whisper(m)) = self.loaded.get_mut(WHISPER) else { return Ok(()) };
+        let c0 = thread_cpu();
+        // the stream decodes one set of options; another set waits until it drains
+        let head_opts = self.queues.get(WHISPER).and_then(|q| q.iter().find_map(|i| match i { Item::Window { decode, .. } => Some(decode.clone()), _ => None }));
+        let rebuild = match (&self.wrun, &head_opts) { (None, Some(_)) => true, (Some(w), Some(o)) => w.stream.is_idle() && w.stream.opts != *o, _ => false };
+        if rebuild {
+            let o = head_opts.clone().unwrap();
+            match m.stream(&o) {
+                Ok(s) => self.wrun = Some(WhisperRun { stream: s, tags: HashMap::new(), next_tag: 0, lang: HashMap::new() }),
+                Err(e) => {
+                    let reqs: Vec<u64> = self.queues[WHISPER].iter().filter(|i| matches!(i, Item::Window { decode, .. } if *decode == o)).map(Item::req).collect();
+                    for r in reqs { self.fail_req(r, Fail::Input(e.to_string())); }
+                    return Ok(());
+                }
+            }
+        }
+        let Some(w) = self.wrun.as_mut() else { return Ok(()) };
+        // admission: free slots take the next runnable windows of the stream's options; a request
+        // without a language gets it detected first (its first 30 s, on a free slot)
+        let mut admit = Vec::new();
+        let mut detect_cost: Vec<(u64, whisper::Cost)> = Vec::new();
+        let q = self.queues.entry(WHISPER.to_string()).or_default();
+        let mut i = 0;
+        // one window encoded per unit: the encoder is the longest unit (a cancel or pause acts after it),
+        // and batching windows through it is not cheaper per window (calibrated 5.3 s for one, 37.5 s
+        // for four under validation)
+        while w.stream.free_slots() > admit.len() && admit.is_empty() && i < q.len() {
+            let ok = match &q[i] { Item::Window { req, decode, .. } => *decode == w.stream.opts && self.reqs.get(req).is_some_and(|r| !self.paused.contains(&r.job)), _ => false };
+            if !ok { i += 1; continue; }
+            let Some(Item::Window { req, index, window, audio, lang, decode: _ }) = q.remove(i) else { unreachable!() };
+            let tok = match w.lang.get(&req) {
+                Some(t) => *t,
+                None => {
+                    let t = match &lang {
+                        Some(code) => match m.tokens.lang.get(code) { Some(t) => *t, None => { q.push_front(Item::Window { req, index, window, audio, lang, decode: w.stream.opts.clone() }); let r = req; self.fail_req(r, Fail::Input(format!("language {}", lang_name(&self.reqs, r)))); return Ok(()); } },
+                        None => {
+                            if w.stream.free_slots() == admit.len() { q.insert(i, Item::Window { req, index, window, audio, lang, decode: w.stream.opts.clone() }); break; }
+                            let (t, c) = m.stream_detect(&mut self.dev, &w.stream, &audio)?;
+                            detect_cost.push((req, c));
+                            t
+                        }
+                    };
+                    w.lang.insert(req, t);
+                    t
+                }
+            };
+            let tag = w.next_tag;
+            w.next_tag += 1;
+            let pcm = audio[window.0.min(audio.len())..window.1.min(audio.len())].to_vec();
+            w.tags.insert(tag, (req, index, window, audio.clone(), lang.clone()));
+            admit.push(whisper::StreamWin { tag, window, pcm, lang: tok });
+        }
+        if !admit.is_empty() { m.stream_admit(&mut self.dev, &mut w.stream, admit)?; }
+        let outs = m.stream_step(&mut self.dev, &mut w.stream)?;
+        let mut done = Vec::new();
+        for (tag, o) in outs {
+            let Some((req, index, window, _, _)) = w.tags.remove(&tag) else { continue };
+            let lang_code = w.lang.get(&req).and_then(|t| m.tokens.lang_code(*t)).unwrap_or("").to_string();
+            done.push((req, index, window, o, lang_code));
+        }
+        let host = thread_cpu() - c0;
+        let _ = host;
+        for (req, c) in detect_cost { if let Some(r) = self.reqs.get_mut(&req) { r.cost.add(Cost { cpu_s: c.cpu_s, gpu_s: c.gpu_s }); } }
+        for (req, index, window, o, lang) in done {
+            let of = self.reqs.get(&req).map(|r| r.of).unwrap_or(0);
+            let p = json!({"type": "part", "index": index, "of": of, "window": [window.0, window.1], "tokens": o.tokens, "text": o.text, "score": o.score, "avg_logprob": o.avg_logprob,
+                "compression_ratio": o.compression_ratio, "temperature": o.temperature, "lang": lang, "cost": {"cpu_s": o.cost.cpu_s, "gpu_s": o.cost.gpu_s}});
+            if let Some(r) = self.reqs.get_mut(&req) { if r.extra.is_null() { r.extra = json!({"lang": lang}); } }
+            self.part(req, Cost { cpu_s: o.cost.cpu_s, gpu_s: o.cost.gpu_s }, Some(p));
+        }
+        Ok(())
+    }
+
+    fn unit_nemotron(&mut self) -> Result<(), Error> {
+        let slots = self.cfg.diarize_slots as usize;
+        if self.diar.len() != slots { self.diar.resize_with(slots, || None); }
+        let Some(Loaded::Nemotron(m)) = self.loaded.get_mut(NEMOTRON) else { return Ok(()) };
+        // files join free slots at chunk boundaries
+        for s in 0..slots {
+            if self.diar[s].is_some() { continue; }
+            let q = self.queues.entry(NEMOTRON.to_string()).or_default();
+            let paused = &self.paused;
+            let reqs = &self.reqs;
+            let Some(pos) = q.iter().position(|i| reqs.get(&i.req()).is_some_and(|r| !paused.contains(&r.job))) else { break };
+            let Some(Item::File { req, audio }) = q.remove(pos) else { continue };
+            let (c0, g0) = (thread_cpu(), m.gpu_s);
+            match m.start(&mut self.dev, &audio) {
+                Ok(run) => self.diar[s] = Some(DiarRun { req, run, cost: Cost { cpu_s: thread_cpu() - c0, gpu_s: m.gpu_s - g0 } }),
+                Err(Error::Input(e)) => { self.fail_req(req, Fail::Input(e)); return Ok(()); }
+                Err(e) => return Err(e),
+            }
+        }
+        let live: Vec<usize> = (0..slots).filter(|&s| self.diar[s].as_ref().is_some_and(|d| !d.run.done() && self.reqs.get(&d.req).is_some_and(|r| !self.paused.contains(&r.job)))).collect();
+        if !live.is_empty() {
+            let (c0, g0) = (thread_cpu(), m.gpu_s);
+            {
+                let mut by_slot: Vec<Option<&mut nemotron::FileRun>> = Vec::with_capacity(slots);
+                for (s, d) in self.diar.iter_mut().enumerate() { by_slot.push(if live.contains(&s) { d.as_mut().map(|d| &mut d.run) } else { None }); }
+                m.step(&mut self.dev, slots as u32, &mut by_slot)?;
+            }
+            let share = 1.0 / live.len() as f64;
+            let c = Cost { cpu_s: (thread_cpu() - c0) * share, gpu_s: (m.gpu_s - g0) * share };
+            for &s in &live { if let Some(d) = self.diar[s].as_mut() { d.cost.add(c); } }
+        }
+        for s in 0..slots {
+            if !self.diar[s].as_ref().is_some_and(|d| d.run.done()) { continue; }
+            let d = self.diar[s].take().unwrap();
+            let r = d.run.result();
+            let segs: Vec<Value> = nemotron::production_order(&r.segments).iter().map(|x| json!([x.start_s(), x.end_s(), format!("SPEAKER_{:02}", x.speaker)])).collect();
+            if let Some(q) = self.reqs.get_mut(&d.req) { q.extra = json!({"segments": segs, "frames": r.frames, "chunks": r.chunks}); }
+            self.part(d.req, d.cost, None);
+        }
+        Ok(())
+    }
+
+    fn unit_simple(&mut self, model: &str) -> Result<(), Error> {
+        let Some(item) = self.take_next(model) else { return Ok(()) };
+        let w2v_batch = self.batch(160, 4);
+        let r293_batch = self.batch(100, 4);
+        let gr_batch = self.batch(40, 4);
+        let Some(l) = self.loaded.get_mut(model) else { return Ok(()) };
+        let (c0, g0) = (thread_cpu(), l.gpu_s());
+        let mut extra = None;
+        let mut part = None;
+        let req = item.req();
+        match (l, item) {
+            (Loaded::W2v(m, dict), Item::AlignAll { audio, segs, spans, .. }) => {
+                let preps = align::prepare(&segs, dict, audio.len());
+                let waves: Vec<(usize, Vec<f32>)> = preps.iter().enumerate().filter_map(|(i, p)| match p { align::Prep::Run { f1, f2, .. } => Some((i, align::wave(&audio, *f1, *f2))), _ => None }).collect();
+                let refs: Vec<&[f32]> = waves.iter().map(|(_, w)| w.as_slice()).collect();
+                let em = if refs.is_empty() { Vec::new() } else { m.emissions(&mut self.dev, &refs, w2v_batch)? };
+                let mut ems: Vec<Option<align::Emission>> = vec![None; preps.len()];
+                for ((i, _), e) in waves.iter().zip(em) { ems[*i] = Some(align::Emission { frames: e.len() / w2v::VOCAB as usize, vocab: w2v::VOCAB as usize, data: e }); }
+                let word = |w: &align::Word| json!({"word": w.word, "start": w.start, "end": w.end, "score": w.score});
+                extra = Some(match align::align(&segs, &spans, dict, &preps, &ems) {
+                    Ok(a) => json!({"result": {
+                        "segments": a.segments.iter().map(|s| json!({"text": s.text, "start": s.start, "end": s.end, "words": s.words.iter().map(word).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+                        "word_segments": a.word_segments.iter().map(word).collect::<Vec<_>>()}}),
+                    // whisperx raised: the lab keeps the raw segments for the whole file
+                    Err(e) => json!({"result": {"error": e.to_string()}}),
+                });
+            }
+            (Loaded::Resnet(m), Item::Spans { first, audio, spans, .. }) => {
+                let sl: Vec<&[f32]> = spans.iter().map(|&(a, b)| &audio[a..b]).collect();
+                let r = m.embed(&mut self.dev, &sl, r293_batch)?;
+                let q = self.reqs.get_mut(&req);
+                if let Some(q) = q {
+                    for (k, e) in r.iter().enumerate() {
+                        let mut b = Vec::with_capacity(2048);
+                        match e { Some(e) => { for v in e.norm.iter().chain(&e.raw) { b.extend_from_slice(&v.to_le_bytes()); } } None => { for _ in 0..512 { b.extend_from_slice(&f32::NAN.to_le_bytes()); } } }
+                        q.bin[first + k] = b;
+                    }
+                    q.extra = json!({"spans": q.bin.len(), "dim": 256, "layout": "per span 256 L2-normalised then 256 raw f32 (NaN: no frame)"});
+                }
+            }
+            (Loaded::Parakeet(m, vocab), Item::Window { index, window, audio, .. }) => {
+                let x = &audio[window.0.min(audio.len())..window.1.min(audio.len())];
+                let t = m.transcribe_many(&mut self.dev, &[x], 1, &[0], vocab.as_ref())?;
+                let t = &t[0];
+                let off = window.0 as f64 / 16000.0;
+                let of = self.reqs.get(&req).map(|r| r.of).unwrap_or(0);
+                part = Some(json!({"type": "part", "index": index, "of": of, "window": [window.0, window.1],
+                    "tokens": t.tokens.iter().map(|k| k.id).collect::<Vec<_>>(),
+                    "token_frames": t.tokens.iter().map(|k| [k.frame, k.dur]).collect::<Vec<_>>(),
+                    "words": t.words.iter().map(|w| json!({"word": w.text, "start": w.start + off, "end": w.end + off})).collect::<Vec<_>>(),
+                    "text": t.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")}));
+            }
+            (Loaded::Granite(m), Item::Texts { texts, .. }) => {
+                let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+                let v = m.embed(&mut self.dev, &refs, gr_batch)?;
+                if let Some(q) = self.reqs.get_mut(&req) {
+                    q.bin = v.iter().map(|e| f32_bytes(e)).collect();
+                    q.extra = json!({"texts": v.len(), "dim": v.first().map(Vec::len).unwrap_or(0)});
+                }
+            }
+            _ => return Err(Error::Input(format!("{model}: item of another model"))),
+        }
+        let l = self.loaded.get(model).unwrap();
+        let cost = Cost { cpu_s: thread_cpu() - c0, gpu_s: l.gpu_s() - g0 };
+        if let Some(e) = extra { if let Some(q) = self.reqs.get_mut(&req) { q.extra = e; } }
+        if let Some(p) = part.as_mut() { p["cost"] = cost.json(); }
+        self.part(req, cost, part);
+        Ok(())
+    }
+
+    /// Idle eviction (time and pressure).
+    fn housekeeping(&mut self) {
+        let now = Instant::now();
+        let psi = psi_some_avg10(&self.cfg.psi).unwrap_or(0.0);
+        let avail = mem_available_mb(&self.cfg.meminfo).unwrap_or(u64::MAX);
+        let models: Vec<String> = self.loaded.keys().cloned().collect();
+        for m in models {
+            if self.busy(&m) { continue; }
+            let idle = self.last_use.get(&m).map(|t| now.duration_since(*t)).unwrap_or_default();
+            let pressure = psi > self.cfg.psi_limit || avail < self.cfg.reserve_mb;
+            if idle >= Duration::from_secs(self.cfg.idle_s) || pressure { self.unload(&m); }
+        }
+    }
+}
+
+fn lang_name(reqs: &HashMap<u64, Req>, r: u64) -> String { reqs.get(&r).map(|x| x.model.clone()).unwrap_or_default() }
+
+fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>, conns: Arc<AtomicUsize>, last_conn: Arc<AtomicU64>, t0: Instant) -> i32 {
+    let mut dev = match Device::open(DeviceOptions { validation: cfg.validation, cache_dir: cfg.cache_dir.clone() }) {
+        Ok(d) => d,
+        Err(e) => { eprintln!("spirivia-gpud: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx); }
+    };
+    // graft 3: the behaviour battery; a changed probe under an unchanged Backend refuses to serve
+    match probe::run(&mut dev) {
+        Ok(rep) => {
+            let gate = cfg.probe_dir.as_ref().map(|d| probe::gate(d, &rep));
+            match gate {
+                Some(Err(e)) => { eprintln!("spirivia-gpud: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx); }
+                Some(Ok(g)) => { eprintln!("spirivia-gpud: probe {:?} ({})", g, rep.backend.stamp()); shared.lock().unwrap().probe = Some(rep.backend.stamp()); }
+                None => { shared.lock().unwrap().probe = Some(rep.backend.stamp()); }
+            }
+        }
+        Err(e) => { eprintln!("spirivia-gpud: probe: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx); }
+    }
+    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false };
+    st.publish();
+    let mut last_house = Instant::now();
+    loop {
+        // control first: cancel and pause act between units
+        let mut got = false;
+        loop {
+            match rx.try_recv() {
+                Ok(m) => { got = true; st.control(m); }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return 0,
+            }
+        }
+        if st.lost { return lost(&mut st); }
+        let ran = match st.unit() {
+            Ok(r) => r,
+            Err(Error::DeviceLost) => return lost(&mut st),
+            Err(e) => {
+                // a unit failed: every request with work in that unit's model is told; the device stays
+                eprintln!("spirivia-gpud: {e}");
+                let reqs: Vec<u64> = st.reqs.keys().copied().collect();
+                for r in reqs { st.fail_req(r, Fail::Input(e.to_string())); }
+                true
+            }
+        };
+        st.publish();
+        if last_house.elapsed() >= Duration::from_secs(1) { st.housekeeping(); last_house = Instant::now(); }
+        if !ran && !got {
+            // idle: wait for a message, exit when nothing is loaded and nobody has connected for exit_s
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(m) => st.control(m),
+                Err(RecvTimeoutError::Timeout) => {
+                    let since = t0.elapsed().as_secs().saturating_sub(last_conn.load(Ordering::Relaxed));
+                    if st.loaded.is_empty() && st.reqs.is_empty() && conns.load(Ordering::Relaxed) == 0 && since >= st.cfg.exit_s { return 0; }
+                }
+                Err(RecvTimeoutError::Disconnected) => return 0,
+            }
+        }
+    }
+}
+
+/// The device was lost: every request gets DeviceLost, the process exits non-zero so systemd restarts it.
+fn lost(st: &mut DeviceState) -> i32 {
+    let reqs: Vec<u64> = st.reqs.keys().copied().collect();
+    for r in reqs { st.fail_req(r, Fail::DeviceLost); }
+    eprintln!("spirivia-gpud: device lost, exiting for a restart");
+    75
+}
+
+/// No device (or a refused probe): answer every request with the reason until the clients go away.
+fn serve_refusal(rx: &Receiver<Msg>) -> i32 {
+    while let Ok(m) = rx.recv_timeout(Duration::from_secs(5)) {
+        if let Msg::Work { tx, .. } = m { let _ = tx.send(Reply::Fail(Fail::Input("the worker refuses to serve (see its log)".into()))); }
+    }
+    3
+}
+
+// -------------------------------------------------------------------------------------- connections
+
+static REQ: AtomicU64 = AtomicU64::new(1);
+
+fn handle(mut s: UnixStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> std::io::Result<()> {
+    let (hello, _) = read_frame(&mut s)?;
+    if hello["op"] != "hello" || hello["version"].as_u64() != Some(PROTOCOL) {
+        write_frame(&mut s, &json!({"type": "error", "kind": "input", "message": format!("protocol version {PROTOCOL} required")}), &[])?;
+        return Ok(());
+    }
+    write_frame(&mut s, &json!({"type": "hello", "version": PROTOCOL, "pid": std::process::id()}), &[])?;
+    loop {
+        let (j, bin) = match read_frame(&mut s) { Ok(x) => x, Err(_) => return Ok(()) };
+        let c0 = thread_cpu();
+        let op = j["op"].as_str().unwrap_or("").to_string();
+        let job = j["job"].as_str().unwrap_or("").to_string();
+        match op.as_str() {
+            "status" => {
+                let sh = shared.lock().unwrap();
+                write_frame(&mut s, &json!({"type": "status", "resident_mb": sh.resident_mb, "loaded": sh.loaded, "queued": sh.queued,
+                    "paused": sh.paused.iter().collect::<Vec<_>>(), "attributed": sh.attributed.json(), "served": sh.served, "pid": std::process::id(),
+                    "probe": sh.probe, "refused": sh.refused}), &[])?;
+            }
+            "identity" => {
+                // what decides every model's bits before any program is built: the runtime (crate
+                // version, git rev, blake3 of the crate's sources, so of every kernel), the device
+                // and driver as the behaviour battery saw them (its Backend includes the pipeline
+                // binaries, the GPU ISA), and each model's one plan. The lab keys stages by this;
+                // the full per-request Backend is recorded beside the result.
+                let sh = shared.lock().unwrap();
+                write_frame(&mut s, &json!({"type": "identity", "runtime": format!("spirivia-vk/{}+{}", env!("CARGO_PKG_VERSION"), crate::backend::GIT_REV),
+                    "src_hash": crate::backend::SRC_HASH, "probe": sh.probe, "refused": sh.refused, "plans": plans()}), &[])?;
+            }
+            "cancel" | "pause" | "resume" => {
+                if job.is_empty() { write_frame(&mut s, &Fail::Input(format!("{op}: job")).json(), &[])?; continue; }
+                let m = match op.as_str() { "cancel" => Msg::Cancel { job }, "pause" => Msg::Pause { job }, _ => Msg::Resume { job } };
+                let _ = tx.send(m);
+                write_frame(&mut s, &json!({"type": "ok"}), &[])?;
+            }
+            _ => {
+                let work = match parse_work(&j, &bin) { Ok(w) => w, Err(e) => { write_frame(&mut s, &Fail::Input(e).json(), &[])?; continue; } };
+                drop(bin);
+                let req = REQ.fetch_add(1, Ordering::Relaxed);
+                let (rtx, rrx) = channel();
+                let conn_cpu = thread_cpu() - c0;
+                if tx.send(Msg::Work { req, job, work, tx: rtx, conn_cpu }).is_err() { write_frame(&mut s, &Fail::DeviceLost.json(), &[])?; return Ok(()); }
+                loop {
+                    let r = match rrx.recv() { Ok(r) => r, Err(_) => { let _ = write_frame(&mut s, &Fail::DeviceLost.json(), &[]); return Ok(()); } };
+                    let ok = match r {
+                        Reply::Part(p, b) => write_frame(&mut s, &p, &b).map(|_| false),
+                        Reply::Done(d, b) => write_frame(&mut s, &d, &b).map(|_| true),
+                        Reply::Fail(f) => write_frame(&mut s, &f.json(), &[]).map(|_| true),
+                    };
+                    match ok {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        // the client went away: what is left of its request is dropped
+                        Err(_) => { let _ = tx.send(Msg::Gone { req }); return Ok(()); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Each model's one plan (precision, decoder kernel): part of the identity.
+pub fn plans() -> Value {
+    json!({WHISPER: "f16 dec=k3", PARAKEET: parakeet::Precision::F32FmaTree.name(), W2V: w2v::Precision::F32Split.name(),
+        RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name()})
+}
+
+/// The socket systemd passed (LISTEN_PID/LISTEN_FDS, fd 3), if any.
+fn activated() -> Option<UnixListener> {
+    use std::os::fd::FromRawFd;
+    let pid: u32 = std::env::var("LISTEN_PID").ok()?.parse().ok()?;
+    let n: u32 = std::env::var("LISTEN_FDS").ok()?.parse().ok()?;
+    if pid != std::process::id() || n < 1 { return None; }
+    Some(unsafe { UnixListener::from_raw_fd(3) })
+}
+
+/// Serve until idle exit; the process exit code (0 idle, 75 device lost, 3 refused).
+pub fn serve(cfg: ServeConfig) -> Result<i32, Error> {
+    let listener = match activated() {
+        Some(l) => l,
+        None => {
+            if let Some(d) = cfg.socket.parent() {
+                std::fs::create_dir_all(d)?;
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+            }
+            let _ = std::fs::remove_file(&cfg.socket);
+            UnixListener::bind(&cfg.socket)?
+        }
+    };
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let (tx, rx) = channel();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let t0 = Instant::now();
+    let last_conn = Arc::new(AtomicU64::new(0));
+    {
+        let (shared, conns, last_conn) = (shared.clone(), conns.clone(), last_conn.clone());
+        std::thread::Builder::new().name("accept".into()).spawn(move || {
+            for s in listener.incoming() {
+                let Ok(s) = s else { continue };
+                let (tx, shared, conns2, last) = (tx.clone(), shared.clone(), conns.clone(), last_conn.clone());
+                conns2.fetch_add(1, Ordering::Relaxed);
+                last.store(t0.elapsed().as_secs(), Ordering::Relaxed);
+                let _ = std::thread::Builder::new().name("conn".into()).spawn(move || {
+                    let _ = handle(s, tx, shared);
+                    conns2.fetch_sub(1, Ordering::Relaxed);
+                    last.store(t0.elapsed().as_secs(), Ordering::Relaxed);
+                });
+            }
+        })?;
+    }
+    let code = device_thread(cfg, shared, rx, conns, last_conn, t0);
+    Ok(code)
+}
