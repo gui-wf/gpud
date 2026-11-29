@@ -204,30 +204,23 @@ fn pack_rule(name: &str, shape: &[u64]) -> Option<Format> {
     if shape.len() == 2 || name.ends_with(".pos") { Some(Format::F16Rows) } else { Some(Format::F32) }
 }
 
-/// The checkpoint's identity: HF stores each file under its sha256 (the blob the snapshot links to).
-fn checkpoint_id(file: &Path) -> Result<[u8; 32], Error> {
-    let real = std::fs::canonicalize(file)?;
-    let name = real.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string();
-    if name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Ok(*blake3::hash(format!("sha256:{name}").as_bytes()).as_bytes());
-    }
-    blob::checkpoint_hash(&[real])
-}
+/// Pack options: they enter the blob's content address.
+pub const PACK_OPTIONS: &str = "whisper-large-v3-turbo f16rows+f32 v1";
 
-/// Pack the checkpoint into a content-addressed blob in `cache` (once), return its path.
+/// Pack the checkpoint into a content-addressed, verified blob in `cache` (once), return its path.
 pub fn pack(model_dir: &Path, cache: &Path) -> Result<PathBuf, Error> {
     let st = model_dir.join("model.safetensors");
-    let id = checkpoint_id(&st)?;
-    let addr = blob::address(&id, "whisper-large-v3-turbo f16rows+f32 v1");
-    let path = cache.join(format!("whisper-{}.blob", &blake3::Hash::from(addr).to_hex()[..32]));
-    if path.exists() { return Ok(path); }
-    std::fs::create_dir_all(cache)?;
-    let file = std::fs::File::open(&st)?;
+    blob::cached(cache, "whisper", std::slice::from_ref(&st), PACK_OPTIONS, |out| pack_to(&st, out))
+}
+
+/// Pack the checkpoint's safetensors into the blob at `out`.
+pub fn pack_to(st: &Path, out: &Path) -> Result<(), Error> {
+    let file = std::fs::File::open(st)?;
     let map = unsafe { memmap2::Mmap::map(&file)? };
     let tensors = safetensors::SafeTensors::deserialize(&map).map_err(|e| Error::Blob(format!("safetensors: {e}")))?;
     let specs = pack_specs();
     let names: Vec<(String, Vec<u64>)> = specs.iter().map(|(n, s, _)| (n.clone(), s.clone())).collect();
-    blob::write_with(&path, &names, |i| {
+    blob::write_with(out, &names, |i| {
         let mut out = Vec::new();
         for (src, len) in &specs[i].2 {
             if src.is_empty() { out.extend(std::iter::repeat_n(0.0f32, *len as usize)); continue; }
@@ -238,7 +231,7 @@ pub fn pack(model_dir: &Path, cache: &Path) -> Result<PathBuf, Error> {
         }
         Ok(out)
     }, pack_rule)?;
-    Ok(path)
+    Ok(())
 }
 
 pub struct Weights {
@@ -862,8 +855,12 @@ impl WinState {
 
 impl Whisper {
     pub fn load(dev: &mut Device, model_dir: &Path, cache: &Path, kern: DecKernel) -> Result<Whisper, Error> {
-        let bp = pack(model_dir, cache)?;
-        let weights = Weights::load(dev, &bp)?;
+        Self::load_blob(dev, model_dir, &pack(model_dir, cache)?, kern)
+    }
+
+    /// Load from an already packed (and verified) blob of `model_dir`'s checkpoint.
+    pub fn load_blob(dev: &mut Device, model_dir: &Path, bp: &Path, kern: DecKernel) -> Result<Whisper, Error> {
+        let weights = Weights::load(dev, bp)?;
         let tokens = Tokens::load(model_dir)?;
         let g: serde_json::Value = serde_json::from_slice(&std::fs::read(model_dir.join("generation_config.json"))?).map_err(|e| Error::Input(e.to_string()))?;
         let sup: Vec<u32> = g["suppress_tokens"].as_array().ok_or_else(|| Error::Input("suppress_tokens".into()))?.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect();

@@ -31,7 +31,7 @@
 //!   spirivia-infer transcribe --blob FILE --tokenizer tokenizer.json [--precision fma|split|f16w]
 //!                  [--attention full|local] [--slots N] [--validate] [--json FILE] <wav>...
 //!                                                Parakeet-TDT-0.6b-v3: tokens (frame, duration) and words
-//!   spirivia-infer pack-granite <export.safetensors> <out.blob>
+//!   spirivia-infer pack-granite <model.onnx|export.safetensors> <out.blob>
 //!                                                granite weight blob from tools/granite_ref.py export
 //!   spirivia-infer granite-embed --blob B --model-dir M --in texts.json --out vecs.f32 [--batch N]
 //!                     [--one] [--precision f16|f32] [--cache DIR] [--validate]
@@ -565,8 +565,9 @@ fn transcribe(args: &[String]) -> Result<(), Error> {
 }
 
 fn pack_granite(args: &[String]) -> Result<(), Error> {
-    let (Some(i), Some(o)) = (args.get(2), args.get(3)) else { return Err(Error::Input("pack-granite <export.safetensors> <out.blob>".into())) };
-    let e = spirivia_infer::models::granite::pack(std::path::Path::new(i), std::path::Path::new(o))?;
+    let (Some(i), Some(o)) = (args.get(2), args.get(3)) else { return Err(Error::Input("pack-granite <model.onnx|export.safetensors> <out.blob>".into())) };
+    let (i, o) = (std::path::Path::new(i), std::path::Path::new(o));
+    let e = if i.extension().is_some_and(|x| x == "onnx") { spirivia_infer::models::granite::pack_onnx(i, o)? } else { spirivia_infer::models::granite::pack(i, o)? };
     println!("{} entries, {} MiB", e.len(), e.iter().map(|x| x.len).sum::<u64>() >> 20);
     Ok(())
 }

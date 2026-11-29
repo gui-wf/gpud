@@ -6,7 +6,7 @@
 //! layer: any message fails the request that produced it.
 //!
 //! #[ignore]: needs the weights (as tests/whisper.rs and tests/r293_device.rs):
-//!   SPIRIVIA_WHISPER_MODEL, SPIRIVIA_WHISPER_CACHE, SPIRIVIA_INFER_FIXTURES (r068/), SPIRIVIA_R293_BLOB
+//!   SPIRIVIA_WHISPER_MODEL, SPIRIVIA_WHISPER_CACHE, SPIRIVIA_INFER_FIXTURES (r068/), SPIRIVIA_R293_ONNX (the worker packs it), SPIRIVIA_R293_BLOB
 mod common;
 use common::*;
 use serde_json::{json, Value};
@@ -27,7 +27,8 @@ impl Worker {
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("gpu.sock");
         let mut cfg = json!({"socket": sock, "cache_dir": dir.join("pipelines"), "probe_dir": dir.join("probe"), "validation": true, "exit_s": 30,
-            "models": {"whisper_dir": env("SPIRIVIA_WHISPER_MODEL"), "whisper_cache": env("SPIRIVIA_WHISPER_CACHE"), "resnet_blob": env("SPIRIVIA_R293_BLOB")}});
+            "blob_dir": env("SPIRIVIA_WHISPER_CACHE"),
+            "models": {"whisper_dir": env("SPIRIVIA_WHISPER_MODEL"), "resnet_onnx": env("SPIRIVIA_R293_ONNX")}});
         if let Value::Object(e) = extra { for (k, v) in e { cfg[k] = v; } }
         std::fs::write(dir.join("cfg.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_spirivia-gpud")).arg("--config").arg(dir.join("cfg.json")).spawn().unwrap();
