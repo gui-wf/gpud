@@ -48,3 +48,4 @@ pub fn as_u32(b: &[u8]) -> Vec<u32> { b.chunks(4).map(|c| u32::from_le_bytes([c[
 /// Round through f16 (what the device sees after upload).
 pub fn rf16(v: &[f32]) -> Vec<f32> { v.iter().map(|x| spirivia_infer::f16_val(spirivia_infer::f16_bits(*x))).collect() }
 pub mod w2v;
+pub mod r293;

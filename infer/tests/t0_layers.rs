@@ -323,9 +323,9 @@ fn k7_conv2d_direct_residual_and_im2col() {
         let n = bsz * cout * ho * wo;
         let to = run.output("o", (n * 4) as u64);
         let p = Conv2dPush { B: bsz as u32, Cin: cin as u32, H: hh as u32, W: ww as u32, Cout: cout as u32, Ho: ho as u32, Wo: wo as u32, KH: k as u32, KW: k as u32,
-            SY: s as u32, SX: s as u32, PY: pd, PX: pd, G: g as u32, alpha: 1.0 };
+            SY: s as u32, SX: s as u32, PY: pd, PX: pd, G: g as u32, alpha: 1.0, lsh: 0 };
         let act = o::ACT_RELU;
-        ops::conv2d(&mut run.b, "conv2d", Conv2dSpec { MODE: 0, ACT: act, HAS_BIAS: true, HAS_RES: res, RES_FIRST: true, IN_F32: false, OUT_F32: true }, p, tx, Some(tw), to, Some(tb), tr).unwrap();
+        ops::conv2d(&mut run.b, "conv2d", Conv2dSpec { MODE: 0, ACT: act, HAS_BIAS: true, HAS_RES: res, RES_FIRST: true, IN_F32: false, OUT_F32: true, VEC8: false }, p, tx, Some(tw), to, Some(tb), tr).unwrap();
         let gout = as_f32(&run.go(&mut dev)[0]);
         let xa = |b: usize, c: usize, y: i64, xx: i64| if y < 0 || xx < 0 || y >= hh as i64 || xx >= ww as i64 { 0.0 } else { x[((b * cin + c) * hh + y as usize) * ww + xx as usize] as f64 };
         let epi = o::Epi { alpha: 1.0, act, res_first: true };
@@ -673,7 +673,7 @@ fn k12_pool_modes() {
     let mut run = Run::new();
     let tx = run.input("x", f16s(&x));
     let to = run.output("o", (b * 2 * c * 4) as u64);
-    ops::pool(&mut run.b, "stats", PoolSpec { MODE: 0, IN_F32: false, OUT_F32: true, UNBIASED: 1 }, PoolPush { B: b as u32, C: c as u32, T: t as u32, sc: t as u32, st: 1, sb: (c * t) as u32, n: 0, eps: 1e-5 }, tx, to, None).unwrap();
+    ops::pool(&mut run.b, "stats", PoolSpec { MODE: 0, IN_F32: false, OUT_F32: true, UNBIASED: 1 }, PoolPush { B: b as u32, C: c as u32, T: t as u32, sc: t as u32, st: 1, sb: (c * t) as u32, n: 0, eps: 1e-5, ..Default::default() }, tx, to, None).unwrap();
     let g = as_f32(&run.go(&mut dev)[0]);
     let mut rv = vec![0.0; b * 2 * c];
     let mut bd = vec![0.0; b * 2 * c];
@@ -694,7 +694,7 @@ fn k12_pool_modes() {
     let tx = run.input("x", f16s(&x));
     let tl = run.input("len", u32s(&len));
     let to = run.output("o", (b * c * 4) as u64);
-    ops::pool(&mut run.b, "meanmask", PoolSpec { MODE: 1, IN_F32: false, OUT_F32: true, UNBIASED: 0 }, PoolPush { B: b as u32, C: c as u32, T: t as u32, sc: 1, st: c as u32, sb: (c * t) as u32, n: 0, eps: 0.0 }, tx, to, Some(tl)).unwrap();
+    ops::pool(&mut run.b, "meanmask", PoolSpec { MODE: 1, IN_F32: false, OUT_F32: true, UNBIASED: 0 }, PoolPush { B: b as u32, C: c as u32, T: t as u32, sc: 1, st: c as u32, sb: (c * t) as u32, n: 0, eps: 0.0, ..Default::default() }, tx, to, Some(tl)).unwrap();
     let g = as_f32(&run.go(&mut dev)[0]);
     let mut rv = vec![0.0; b * c];
     let mut bd = vec![0.0; b * c];

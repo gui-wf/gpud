@@ -195,7 +195,7 @@ impl Precision {
 fn k1(pr: Precision, act: u32, bias: bool, res: bool, out32: bool, m: u32, n: u32) -> GemmKernel {
     let sp = pr == Precision::F32Split;
     let direct = sp && m % 64 == 0 && n % 64 == 0;
-    GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: out32 || sp, RES_F32: true, KSTEPS: if sp { 1 } else { 2 }, A_SPLIT: sp, B_SPLIT: sp, DIRECT_C: direct })
+    GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: out32 || sp, RES_F32: true, KSTEPS: if sp { 1 } else { 2 }, A_SPLIT: sp, B_SPLIT: sp, DIRECT_C: direct, EPI8: false, A_CONV: false })
 }
 const ACT_NONE: u32 = 0;
 const ACT_GELU: u32 = 1;

@@ -70,6 +70,37 @@ pub fn gemm_at(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batc
 /// variant: required exactly when the spec has B_SPLIT.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_split(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: u32, a: T, w: T, wlo: Option<T>, c: T, bias: Option<T>, res: Option<T>, off: Offs) -> Result<(), Error> {
+    gemm_impl(b, label, k, p, batch, a, w, wlo, c, bias, res, off, None)
+}
+
+/// Implicit-GEMM conv geometry for K1 `A_CONV` (channels-last input map, square kernel, valid heights
+/// from `len` at shift `lsh`).
+#[derive(Clone, Copy, Debug)]
+pub struct ConvA { pub bsz: u32, pub h: u32, pub w: u32, pub cin: u32, pub ho: u32, pub wo: u32, pub k: u32, pub s: u32, pub pad: u32, pub lsh: u32, pub len: T }
+
+/// C = epilogue(conv(x) as rows of output pixels, against W [N, K = k * k * Cin]) with K1 A_CONV: no
+/// im2col buffer. M must be bsz * ho * wo.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_conv(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, conv: ConvA, x: T, w: T, c: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
+    match k {
+        GemmKernel::WmmaBlk(s) if s.A_CONV => {}
+        _ => return Err(Error::Plan(format!("{label}: gemm_conv needs K1 blocked with A_CONV"))),
+    }
+    if conv.cin % 8 != 0 || p.K != conv.k * conv.k * conv.cin || p.M != conv.bsz * conv.ho * conv.wo || conv.lsh >= 31 {
+        return Err(Error::Plan(format!("{label}: A_CONV geometry {conv:?} vs M {} K {}", p.M, p.K)));
+    }
+    need(b, label, x, (conv.bsz * conv.h * conv.w * conv.cin) as u64 * 2)?;
+    need(b, label, conv.len, conv.bsz as u64 * 4)?;
+    gemm_impl(b, label, k, p, 1, x, w, None, c, bias, res, Offs::default(), Some(conv))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_impl(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: u32, a: T, w: T, wlo: Option<T>, c: T, bias: Option<T>, res: Option<T>, off: Offs, conv: Option<ConvA>) -> Result<(), Error> {
+    if let GemmKernel::WmmaBlk(s) = k {
+        if s.A_CONV != conv.is_some() { return Err(Error::Plan(format!("{label}: A_CONV goes through gemm_conv"))); }
+        if s.A_CONV && s.A_SPLIT { return Err(Error::Plan(format!("{label}: A_CONV stages f16 A; A_SPLIT does not apply"))); }
+        if s.EPI8 && s.DIRECT_C { return Err(Error::Plan(format!("{label}: EPI8 is the f16-C epilogue; DIRECT_C is f32"))); }
+    }
     let bsplit = matches!(k, GemmKernel::WmmaBlk(s) if s.B_SPLIT);
     if let GemmKernel::WmmaBlk(s) = k {
         if s.DIRECT_C {
@@ -85,6 +116,9 @@ pub fn gemm_split(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, b
     };
     if let GemmKernel::WmmaBlk(s) = k {
         if s.WG_X != s.SG * s.SGM * s.SGN { return Err(Error::Plan(format!("{label}: WG_X must be SG * SGM * SGN"))); }
+        if s.EPI8 && (s.OUT_F32 || s.RES_F32 || p.N % 8 != 0 || p.ldc % 8 != 0 || (s.HAS_RES && p.ldr % 8 != 0) || p.sc % 8 != 0 || p.sr % 8 != 0) {
+            return Err(Error::Plan(format!("{label}: EPI8 needs f16 C/residual and N, ldc, ldr, strides multiples of 8")));
+        }
         let shared = blk_shared_bytes(&s);
         if shared > SHARED_MAX { return Err(Error::Plan(format!("{label}: blocked K1 needs {shared} bytes of shared memory (> {SHARED_MAX})"))); }
     }
@@ -96,7 +130,7 @@ pub fn gemm_split(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, b
     if has_bias != bias.is_some() || has_res != res.is_some() { return Err(Error::Plan(format!("{label}: bias/res bindings disagree with spec"))); }
     if p.M == 0 || p.N == 0 || p.K == 0 { return Err(Error::Plan(format!("{label}: empty GEMM"))); }
     let (m, n, kk, z) = (p.M as u64, p.N as u64, p.K as u64, batch as u64);
-    need(b, label, a, off.a + (extent(&[(z, p.sa as u64), (m, p.lda as u64)], kk)) * e(a32))?;
+    if conv.is_none() { need(b, label, a, off.a + (extent(&[(z, p.sa as u64), (m, p.lda as u64)], kk)) * e(a32))?; }
     if tiled {
         let (nt, kt) = (n.div_ceil(16), kk.div_ceil(16));
         need(b, label, w, off.w + ((z - 1) * p.sb as u64 + nt * kt * 256) * 2)?;
@@ -135,7 +169,7 @@ pub fn gemm_split(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, b
             let mut pp = p;
             pp.M = mr as u32;
             pp.N = nc as u32;
-            let aoff = r0 * p.lda as u64 * e(a32);
+            let aoff = if conv.is_some() { 0 } else { r0 * p.lda as u64 * e(a32) };
             let woff = if tiled { (c0 / 16) * kk.div_ceil(16) * 256 * 2 } else { c0 * p.ldb as u64 * e(b32) };
             let coff = (r0 * p.ldc as u64 + c0) * e(out32);
             let roff = (r0 * p.ldr as u64 + c0) * e(res32);
@@ -143,6 +177,7 @@ pub fn gemm_split(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, b
             if let Some(bi) = bias { binds.push(Bind::r(3, bi).at(off.bias + c0 * 4, 0)); }
             if let Some(wl) = wlo { binds.push(Bind::r(5, wl).at(off.w + woff, 0)); }
             if let Some(r) = res { binds.push(Bind::r(4, r).at(off.res + roff, 0)); }
+            if let Some(cv) = conv { binds.push(Bind::r(6, cv.len)); }
             let groups = [mr.div_ceil(bm) as u32, nc.div_ceil(bn) as u32, batch];
             let lab = if split { format!("{label}#{part}") } else { label.to_string() };
             let t = est_gemm(flops(mr, nc), bytes(mr, nc));
@@ -152,7 +187,11 @@ pub fn gemm_split(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, b
                     b.op(&lab, &s, &wp, groups, &binds, t)?;
                 }
                 GemmKernel::WmmaBlk(s) => {
-                    let wp = GemmWmmaBlkPush { M: pp.M, N: pp.N, K: pp.K, lda: pp.lda, ldb: pp.ldb, ldc: pp.ldc, ldr: pp.ldr, sa: pp.sa, sb: pp.sb, sc: pp.sc, sr: pp.sr, alpha: pp.alpha };
+                    let mut wp = GemmWmmaBlkPush { M: pp.M, N: pp.N, K: pp.K, lda: pp.lda, ldb: pp.ldb, ldc: pp.ldc, ldr: pp.ldr, sa: pp.sa, sb: pp.sb, sc: pp.sc, sr: pp.sr, alpha: pp.alpha, ..Default::default() };
+                    if let Some(cv) = conv {
+                        wp.arow0 = r0 as u32;
+                        (wp.cH, wp.cW, wp.cCin, wp.cHo, wp.cWo, wp.cK, wp.cS, wp.cP, wp.lsh) = (cv.h, cv.w, cv.cin, cv.ho, cv.wo, cv.k, cv.s, cv.pad, cv.lsh);
+                    }
                     b.op(&lab, &s, &wp, groups, &binds, t)?;
                 }
                 GemmKernel::Fma(s) => b.op(&lab, &s, &pp, groups, &binds, t)?,
@@ -462,6 +501,7 @@ pub fn conv1d_at(b: &mut Builder, label: &str, s: Conv1dSpec, mut p: Conv1dPush,
 
 #[allow(clippy::too_many_arguments)]
 pub fn conv2d(b: &mut Builder, label: &str, s: Conv2dSpec, p: Conv2dPush, x: T, w: Option<T>, o: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
+    if s.MODE == 2 { return Err(Error::Plan(format!("{label}: channels-last im2col goes through conv2d_im2col_nhwc"))); }
     let (bb, cin, h, wd) = (p.B as u64, p.Cin as u64, p.H as u64, p.W as u64);
     need(b, label, x, bb * cin * h * wd * e(s.IN_F32))?;
     let (ho, wo) = (p.Ho as u64, p.Wo as u64);
@@ -484,6 +524,24 @@ pub fn conv2d(b: &mut Builder, label: &str, s: Conv2dSpec, p: Conv2dPush, x: T, 
     if let Some(bi) = bias { binds.push(Bind::r(3, bi)); }
     if let Some(r) = res { binds.push(Bind::r(4, r)); }
     b.op(label, &s, &p, grid1d(n), &binds, est((n * taps * 2) as f64, (n * taps) as f64 * 0.2))
+}
+
+/// K7 MODE 2: channels-last im2col with per-batch valid heights (`len[b]` input rows at full resolution,
+/// valid height ceil(len / 2^lsh)). Output rows of K = KH * KW * Cin f16 for K1 against [Cout, KH, KW, Cin]
+/// weights. Large maps are split by output rows (whole rows per dispatch, bits unchanged).
+pub fn conv2d_im2col_nhwc(b: &mut Builder, label: &str, p: Conv2dPush, x: T, o: T, len: T) -> Result<(), Error> {
+    let (bb, cin, h, wd, ho, wo) = (p.B as u64, p.Cin as u64, p.H as u64, p.W as u64, p.Ho as u64, p.Wo as u64);
+    if p.lsh >= 31 { return Err(Error::Plan(format!("{label}: lsh {} too large", p.lsh))); }
+    if ho == 0 || wo == 0 || cin == 0 { return Err(Error::Plan(format!("{label}: empty im2col"))); }
+    need(b, label, x, bb * h * wd * cin * 2)?;
+    need(b, label, len, bb * 4)?;
+    let kk = p.KH as u64 * p.KW as u64 * cin;
+    need(b, label, o, bb * ho * wo * kk * 2)?;
+    let vec8 = cin % 8 == 0;
+    let s = Conv2dSpec { MODE: 2, VEC8: vec8, ..Default::default() };
+    let threads = bb * ho * wo * kk / if vec8 { 8 } else { 1 };
+    let bytes = (bb * ho * wo * kk * 4) as f64;
+    b.op(label, &s, &p, grid1d(threads), &[Bind::r(0, x), Bind::w(2, o), Bind::r(5, len)], est(threads as f64, bytes))
 }
 
 // ------------------------------------------------------------------------------------------------ K8
@@ -601,6 +659,12 @@ pub fn pool(b: &mut Builder, label: &str, s: PoolSpec, p: PoolPush, x: T, o: T, 
     let (groups, nin, nout) = match s.MODE {
         0 => { if p.T <= s.UNBIASED { return Err(Error::Plan(format!("{label}: T must exceed UNBIASED"))); } ([p.C, p.B, 1], extent(&[(bb, p.sb as u64), (c, p.sc as u64), (t, p.st as u64)], 1), bb * 2 * c) }
         1 => ([p.C, p.B, 1], extent(&[(bb, p.sb as u64), (c, p.sc as u64), (t, p.st as u64)], 1), bb * c),
+        4 => {
+            if p.nb2 == 0 || p.B % p.nb2 != 0 { return Err(Error::Plan(format!("{label}: B must be slots * nb2"))); }
+            if p.lsh >= 31 { return Err(Error::Plan(format!("{label}: lsh {} too large", p.lsh))); }
+            let slots = bb / p.nb2 as u64;
+            ([p.C, p.B, 1], extent(&[(slots, p.sb2 as u64), (p.nb2 as u64, p.sb as u64), (c, p.sc as u64), (t, p.st as u64)], 1), bb * 2 * c)
+        }
         2 => { let g = bb.min(65535); ([g as u32, bb.div_ceil(g) as u32, 1], bb * c, bb * c) }
         3 => (grid1d(p.n as u64), p.n as u64, p.n as u64),
         m => return Err(Error::Plan(format!("{label}: pool mode {m}"))),
@@ -608,7 +672,11 @@ pub fn pool(b: &mut Builder, label: &str, s: PoolSpec, p: PoolPush, x: T, o: T, 
     need(b, label, x, nin * e(s.IN_F32))?;
     need(b, label, o, nout * e(s.OUT_F32))?;
     let mut binds = vec![Bind::r(0, x), Bind::w(1, o)];
-    if s.MODE == 1 { let l = len.ok_or_else(|| Error::Plan(format!("{label}: needs len")))?; need(b, label, l, bb * 4)?; binds.push(Bind::r(2, l)); }
+    if s.MODE == 1 || s.MODE == 4 {
+        let l = len.ok_or_else(|| Error::Plan(format!("{label}: needs len")))?;
+        need(b, label, l, if s.MODE == 4 { bb / p.nb2 as u64 } else { bb } * 4)?;
+        binds.push(Bind::r(2, l));
+    }
     b.op(label, &s, &p, groups, &binds, est((nin * 6) as f64, (nin * 2 * e(s.IN_F32)) as f64))
 }
 

@@ -336,7 +336,7 @@ fn as_u32(b: &[u8]) -> Vec<u32> { b.chunks_exact(4).map(|c| u32::from_le_bytes(c
 /// The encoder GEMM: K1 blocked, 2x2 tiles per subgroup, 4x2 subgroups (MEASURED best at encoder
 /// shapes on the 860M, core bench5: 2.28 TFLOP/s at 1500x1280x1280).
 fn enc_gemm(act: u32, bias: bool, res: bool, out32: bool, res32: bool) -> GemmKernel {
-    GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * 4 * 2, SG: 32, WM: 2, WN: 2, SGM: 4, SGN: 2, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: out32, RES_F32: res32, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false })
+    GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * 4 * 2, SG: 32, WM: 2, WN: 2, SGM: 4, SGN: 2, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: out32, RES_F32: res32, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: false, A_CONV: false })
 }
 
 fn f32_gemm() -> GemmKernel {
@@ -550,7 +550,7 @@ pub fn build_decoder(dev: &mut Device, w: &Weights, cross: &CrossCache, selfc: &
         match kern {
             DecKernel::Gemv => ops::gemv(&mut c.b, label, GemvRowsSpec { WG_X: 256, SG: 64, RMAX, ACT: act, HAS_BIAS: bias, HAS_RES: res.is_some(), RES_FIRST: false, OUT_F32: out32, RES_F32: true, X_F32: false, W_I8: false },
                 GemvRowsPush { R: rows, N: n as u32, K: k as u32, ldx: k as u32, ldy: n as u32, ldr: n as u32, alpha: 1.0 }, x, wt, y, bt, res, None)?,
-            DecKernel::Blk => ops::gemm(&mut c.b, label, GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * 4, SG: 32, WM: 1, WN: 2, SGM: 1, SGN: 4, ACT: act, HAS_BIAS: bias, HAS_RES: res.is_some(), RES_FIRST: false, OUT_F32: out32, RES_F32: true, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false }),
+            DecKernel::Blk => ops::gemm(&mut c.b, label, GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * 4, SG: 32, WM: 1, WN: 2, SGM: 1, SGN: 4, ACT: act, HAS_BIAS: bias, HAS_RES: res.is_some(), RES_FIRST: false, OUT_F32: out32, RES_F32: true, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: false, A_CONV: false }),
                 push(r, n, k), 1, x, wt, y, bt, res)?,
         }
         Ok(y)
@@ -592,7 +592,7 @@ pub fn build_decoder(dev: &mut Device, w: &Weights, cross: &CrossCache, selfc: &
     match kern {
         DecKernel::Gemv => ops::gemv(&mut c.b, "logits", GemvRowsSpec { WG_X: 256, SG: 64, RMAX, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: false },
             GemvRowsPush { R: rows, N: VOCAB as u32, K: D as u32, ldx: D as u32, ldy: VOCAB as u32, ldr: 0, alpha: 1.0 }, hf, tok, logits, None, None, None)?,
-        DecKernel::Blk => ops::gemm(&mut c.b, "logits", GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * 4, SG: 32, WM: 1, WN: 2, SGM: 1, SGN: 4, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false }),
+        DecKernel::Blk => ops::gemm(&mut c.b, "logits", GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * 4, SG: 32, WM: 1, WN: 2, SGM: 1, SGN: 4, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: false, A_CONV: false }),
             push(r, VOCAB, D), 1, hf, tok, logits, None, None)?,
     }
     let out_ids = c.b.tensor("top.ids", Kind::Output, (r * TOPK as usize * 4) as u64);

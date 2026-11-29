@@ -41,6 +41,17 @@ layout(constant_id = 14) const bool B_SPLIT = false;
 // and more workgroups fit in shared memory. The epilogue's arithmetic is unchanged.
 layout(constant_id = 15) const bool DIRECT_C = false;
 const bool SPLIT = A_SPLIT || B_SPLIT;
+// EPI8: the epilogue moves 8 adjacent columns per thread with 16-byte residual loads and C stores (f16 C
+// and residual only; N, ldc, ldr and the bound offsets multiples of 8 elements). Each element's epilogue
+// is the same function of the same operands, so the bits equal the scalar epilogue's (T0 checks).
+layout(constant_id = 16) const bool EPI8 = false;
+// A_CONV: implicit-GEMM convolution. A is not a row-major matrix but a channels-last map x[B, cH, cW, cCin]
+// (f16, cCin % 8 == 0); row gm + arow0 is the output pixel (b, y, x) of a cK x cK conv with stride cS and
+// padding cP, column k is (ky * cK + kx) * cCin + ci, and input rows at or past the batch's valid height
+// ceil(len[b] / 2^lsh) read as +0.0: the same A values the K7 MODE 2 im2col writes, staged straight from
+// x, so the sums (and bits) equal im2col + K1 (T0 checks).
+layout(constant_id = 17) const bool A_CONV = false;
+
 
 layout(std430, binding = 0) readonly buffer BufA { float16_t a[]; };
 layout(std430, binding = 0) readonly buffer BufA4 { uvec4 a4[]; };
@@ -53,6 +64,9 @@ layout(std430, binding = 5) readonly buffer BufBl4 { uvec4 bl4[]; };
 layout(std430, binding = 2) writeonly buffer BufC16 { float16_t c16[]; };
 layout(std430, binding = 2) writeonly buffer BufC32 { float c32[]; };
 layout(std430, binding = 2) coherent buffer BufC32rw { float c32rw[]; };
+layout(std430, binding = 2) writeonly buffer BufC4 { uvec4 c4[]; };
+layout(std430, binding = 4) readonly buffer BufR4 { uvec4 r4[]; };
+layout(std430, binding = 6) readonly buffer BufLen { uint clen[]; };
 layout(std430, binding = 3) readonly buffer BufBias { float bias[]; };
 layout(std430, binding = 4) readonly buffer BufR16 { float16_t r16[]; };
 layout(std430, binding = 4) readonly buffer BufR32 { float r32[]; };
@@ -62,6 +76,7 @@ layout(push_constant) uniform Push {
     uint lda; uint ldb; uint ldc; uint ldr;
     uint sa; uint sb; uint sc; uint sr;
     float alpha;
+    uint arow0; uint cH; uint cW; uint cCin; uint cHo; uint cWo; uint cK; uint cS; uint cP; uint lsh;
 } p;
 
 const uint BM = SGM * WM * 16u;
@@ -94,6 +109,29 @@ void stage_a32(uint base, uint r0, uint k0) {
             put_split(so, v.x); put_split(so + 1u, v.y); put_split(so + 2u, v.z); put_split(so + 3u, v.w);
         } else {
             [[unroll]] for (uint q = 0u; q < 4u; ++q) put_split(so + q, (g < p.M && gk + q < p.K) ? a32[idx + q] : 0.0);
+        }
+    }
+}
+
+void stage_conv(uint r0, uint k0) {
+    const uint WG = gl_WorkGroupSize.x;
+    for (uint e = gl_LocalInvocationID.x; e < BM * (KS / 8u); e += WG) {
+        const uint r = e / (KS / 8u), c = (e % (KS / 8u)) * 8u;
+        const uint g = r0 + r, gk = k0 + c;
+        const uint so = r * KP + c;
+        uvec4 v = uvec4(0u);
+        if (g < p.M && gk < p.K) {
+            const uint gr = g + p.arow0;
+            const uint x = gr % p.cWo, y = (gr / p.cWo) % p.cHo, b = gr / (p.cWo * p.cHo);
+            const uint tap = gk / p.cCin, ci = gk % p.cCin;
+            const int iy = int(y * p.cS + tap / p.cK) - int(p.cP), ix = int(x * p.cS + tap % p.cK) - int(p.cP);
+            const uint vh = min(p.cH, (clen[b] + (1u << p.lsh) - 1u) >> p.lsh);
+            if (iy >= 0 && ix >= 0 && uint(iy) < vh && uint(ix) < p.cW) v = a4[(((b * p.cH + uint(iy)) * p.cW + uint(ix)) * p.cCin + ci) / 8u];
+        }
+        uint w[4] = uint[4](v.x, v.y, v.z, v.w);
+        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+            f16vec2 h = unpackFloat2x16(w[q]);
+            sA[so + 2u * q] = h.x; sA[so + 2u * q + 1u] = h.y;
         }
     }
 }
@@ -147,7 +185,7 @@ void main() {
     const uint KT = (p.K + 15u) / 16u;
     for (uint k0 = 0u; k0 < p.K; k0 += KS) {
         barrier();
-        if (A_SPLIT) stage_a32(z * p.sa, m0, k0); else stage(z * p.sa, 0u, BM, m0, k0, p.lda, p.M);
+        if (A_CONV) stage_conv(m0, k0); else if (A_SPLIT) stage_a32(z * p.sa, m0, k0); else stage(z * p.sa, 0u, BM, m0, k0, p.lda, p.M);
         stage(z * p.sb, 1u, BN, n0, k0, p.ldb, p.N);
         if (B_SPLIT) stage(z * p.sb, 2u, BN, n0, k0, p.ldb, p.N);
         barrier();
@@ -177,6 +215,25 @@ void main() {
     if (DIRECT_C) memoryBarrierBuffer();
     barrier();
     const uint WG = gl_WorkGroupSize.x;
+    if (EPI8) {
+        for (uint e = gl_LocalInvocationID.x; e < BM * BN / 8u; e += WG) {
+            uint r = e / (BN / 8u), c = (e % (BN / 8u)) * 8u;
+            uint gm = m0 + r, gn = n0 + c;
+            if (gm >= p.M || gn >= p.N) continue;
+            uvec4 rv4 = uvec4(0u);
+            if (HAS_RES) rv4 = r4[(z * p.sr + gm * p.ldr + gn) / 8u];
+            uint rw[4] = uint[4](rv4.x, rv4.y, rv4.z, rv4.w);
+            uint ow[4];
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                vec2 rr = vec2(unpackFloat2x16(rw[q]));
+                float y0 = epilogue(sC[r * BN + c + 2u * q], p.alpha, HAS_BIAS, HAS_BIAS ? bias[gn + 2u * q] : 0.0, HAS_RES, rr.x, ACT, RES_FIRST);
+                float y1 = epilogue(sC[r * BN + c + 2u * q + 1u], p.alpha, HAS_BIAS, HAS_BIAS ? bias[gn + 2u * q + 1u] : 0.0, HAS_RES, rr.y, ACT, RES_FIRST);
+                ow[q] = packFloat2x16(f16vec2(float16_t(y0), float16_t(y1)));
+            }
+            c4[(z * p.sc + gm * p.ldc + gn) / 8u] = uvec4(ow[0], ow[1], ow[2], ow[3]);
+        }
+        return;
+    }
     for (uint e = gl_LocalInvocationID.x; e < BM * BN; e += WG) {
         uint r = e / BN, c = e % BN;
         uint gm = m0 + r, gn = n0 + c;

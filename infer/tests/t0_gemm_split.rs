@@ -8,7 +8,7 @@ use spirivia_infer::plan::{Builder, Kind};
 use spirivia_infer::vk::*;
 
 fn spec(split: bool, bsplit: bool) -> GemmWmmaBlkSpec {
-    GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: true, KSTEPS: 2, A_SPLIT: split, B_SPLIT: bsplit, DIRECT_C: false }
+    GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: true, KSTEPS: 2, A_SPLIT: split, B_SPLIT: bsplit, DIRECT_C: false, EPI8: false, A_CONV: false }
 }
 
 fn run(dev: &mut Device, split: bool, m: usize, n: usize, k: usize, a: &[f32], w: &[f32]) -> Vec<f32> { run2(dev, split, false, m, n, k, a, w) }
@@ -139,7 +139,7 @@ fn split_variants_cost() {
     let cfgs = [(false, false, 2u32, 2u32, 2u32, 2u32, 2u32, false), (true, true, 2, 2, 2, 2, 2, false), (true, true, 2, 2, 1, 2, 2, false), (true, true, 2, 2, 1, 2, 2, true), (true, true, 2, 2, 2, 2, 2, true), (true, true, 1, 2, 1, 4, 2, true), (true, true, 2, 1, 1, 2, 4, true), (false, false, 2, 2, 2, 2, 2, true)];
     let mut progs = Vec::new();
     for &(asp, bsp, wm, wn, ks, sgm, sgn, dc) in &cfgs {
-        let sp = GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: true, KSTEPS: ks, A_SPLIT: asp, B_SPLIT: bsp, DIRECT_C: dc };
+        let sp = GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: true, KSTEPS: ks, A_SPLIT: asp, B_SPLIT: bsp, DIRECT_C: dc, EPI8: false, A_CONV: false };
         let mut b = Builder::new();
         let ta = b.tensor("a", Kind::Input, (m * k * if asp { 4 } else { 2 }) as u64);
         let tw = b.tensor("w", Kind::Weight, (n * k * 2) as u64);
@@ -172,7 +172,7 @@ fn k1_direct_c_equals_staged_epilogue() {
     let res: Vec<f32> = (0..m * n).map(|_| r.normal() as f32).collect();
     let mut outs = Vec::new();
     for dc in [false, true] {
-        let sp = GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: 1, HAS_BIAS: true, HAS_RES: true, RES_FIRST: false, OUT_F32: true, RES_F32: true, KSTEPS: 1, A_SPLIT: true, B_SPLIT: true, DIRECT_C: dc };
+        let sp = GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: 1, HAS_BIAS: true, HAS_RES: true, RES_FIRST: false, OUT_F32: true, RES_F32: true, KSTEPS: 1, A_SPLIT: true, B_SPLIT: true, DIRECT_C: dc, EPI8: false, A_CONV: false };
         let mut b = Builder::new();
         let ta = b.tensor("a", Kind::Input, (m * k * 4) as u64);
         let tw = b.tensor("w", Kind::Weight, (n * k * 2) as u64);
@@ -194,7 +194,7 @@ fn k1_direct_c_equals_staged_epilogue() {
     // and the manifest refuses partial tiles
     let mut b = Builder::new();
     let t = b.tensor("x", Kind::Input, 1 << 20);
-    let sp = GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: true, KSTEPS: 1, A_SPLIT: false, B_SPLIT: false, DIRECT_C: true };
+    let sp = GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: true, KSTEPS: 1, A_SPLIT: false, B_SPLIT: false, DIRECT_C: true, EPI8: false, A_CONV: false };
     let p = GemmFmaPush { M: 64, N: 46, K: 16, lda: 16, ldb: 16, ldc: 46, ldr: 46, alpha: 1.0, ..Default::default() };
     assert!(ops::gemm(&mut b, "partial", GemmKernel::WmmaBlk(sp), p, 1, t, t, t, None, None).is_err());
     assert_no_validation_messages(&dev);

@@ -2,3 +2,4 @@
 pub mod align;
 pub mod wav2vec2;
 pub mod whisper;
+pub mod resnet293;
