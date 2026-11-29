@@ -35,7 +35,8 @@ pub const SHARED_MAX: u64 = 65536;
 
 pub fn blk_shared_bytes(s: &GemmWmmaBlkSpec) -> u64 {
     let (bm, bn) = (s.SGM as u64 * s.WM as u64 * 16, s.SGN as u64 * s.WN as u64 * 16);
-    (bm + bn) * (s.KSTEPS as u64 * 16 + 8) * 2 + bm * bn * 4
+    let kp = s.KSTEPS as u64 * 16 + 8;
+    (bm + bn) * kp * 2 + if s.DIRECT_C { 4 } else { bm * bn * 4 } + if s.A_SPLIT { bm * kp * 2 } else { 2 } + if s.B_SPLIT { bn * kp * 2 } else { 2 }
 }
 
 pub fn wmma_shared_bytes(s: &GemmWmmaSpec) -> u64 {
@@ -51,9 +52,35 @@ pub enum GemmKernel { Wmma(GemmWmmaSpec), WmmaBlk(GemmWmmaBlkSpec), Fma(GemmFmaS
 /// Large problems are split along M into several dispatches (bits of a row unchanged).
 #[allow(clippy::too_many_arguments)]
 pub fn gemm(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: u32, a: T, w: T, c: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
+    gemm_at(b, label, k, p, batch, a, w, c, bias, res, Offs::default())
+}
+
+/// Byte offsets of each operand inside its tensor (a view: a group of a grouped conv, one of several
+/// heads' projections sharing a buffer). Every range check below includes the offset.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Offs { pub a: u64, pub w: u64, pub c: u64, pub bias: u64, pub res: u64 }
+
+/// `gemm` on views: operand X starts `off.X` bytes into its tensor.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_at(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: u32, a: T, w: T, c: T, bias: Option<T>, res: Option<T>, off: Offs) -> Result<(), Error> {
+    gemm_split(b, label, k, p, batch, a, w, None, c, bias, res, off)
+}
+
+/// `gemm_at` with the weights' low halves (`wlo`, same layout and offset as `w`) for the K1 B_SPLIT
+/// variant: required exactly when the spec has B_SPLIT.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_split(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: u32, a: T, w: T, wlo: Option<T>, c: T, bias: Option<T>, res: Option<T>, off: Offs) -> Result<(), Error> {
+    let bsplit = matches!(k, GemmKernel::WmmaBlk(s) if s.B_SPLIT);
+    if let GemmKernel::WmmaBlk(s) = k {
+        if s.DIRECT_C {
+            let (bm, bn) = (s.SGM * s.WM * 16, s.SGN * s.WN * 16);
+            if !s.OUT_F32 || p.M % bm != 0 || p.N % bn != 0 { return Err(Error::Plan(format!("{label}: DIRECT_C needs f32 output and full {bm}x{bn} tiles (M {}, N {})", p.M, p.N))); }
+        }
+    }
+    if bsplit != wlo.is_some() { return Err(Error::Plan(format!("{label}: weight low halves given iff B_SPLIT"))); }
     let (bm, bn, a32, b32, out32, res32, has_bias, has_res, tiled) = match k {
         GemmKernel::Wmma(s) => (s.WM * 16, s.WN * 16, false, false, s.OUT_F32, s.RES_F32, s.HAS_BIAS, s.HAS_RES, s.B_TILED),
-        GemmKernel::WmmaBlk(s) => (s.SGM * s.WM * 16, s.SGN * s.WN * 16, false, false, s.OUT_F32, s.RES_F32, s.HAS_BIAS, s.HAS_RES, false),
+        GemmKernel::WmmaBlk(s) => (s.SGM * s.WM * 16, s.SGN * s.WN * 16, s.A_SPLIT, false, s.OUT_F32, s.RES_F32, s.HAS_BIAS, s.HAS_RES, false),
         GemmKernel::Fma(s) => (s.TM * 16, s.TN * 16, s.A_F32, s.B_F32, s.OUT_F32, s.RES_F32, s.HAS_BIAS, s.HAS_RES, false),
     };
     if let GemmKernel::WmmaBlk(s) = k {
@@ -69,17 +96,21 @@ pub fn gemm(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: 
     if has_bias != bias.is_some() || has_res != res.is_some() { return Err(Error::Plan(format!("{label}: bias/res bindings disagree with spec"))); }
     if p.M == 0 || p.N == 0 || p.K == 0 { return Err(Error::Plan(format!("{label}: empty GEMM"))); }
     let (m, n, kk, z) = (p.M as u64, p.N as u64, p.K as u64, batch as u64);
-    need(b, label, a, (extent(&[(z, p.sa as u64), (m, p.lda as u64)], kk)) * e(a32))?;
+    need(b, label, a, off.a + (extent(&[(z, p.sa as u64), (m, p.lda as u64)], kk)) * e(a32))?;
     if tiled {
         let (nt, kt) = (n.div_ceil(16), kk.div_ceil(16));
-        need(b, label, w, ((z - 1) * p.sb as u64 + nt * kt * 256) * 2)?;
+        need(b, label, w, off.w + ((z - 1) * p.sb as u64 + nt * kt * 256) * 2)?;
     } else {
-        need(b, label, w, extent(&[(z, p.sb as u64), (n, p.ldb as u64)], kk) * e(b32))?;
+        need(b, label, w, off.w + extent(&[(z, p.sb as u64), (n, p.ldb as u64)], kk) * e(b32))?;
+        if let Some(wl) = wlo { need(b, label, wl, off.w + extent(&[(z, p.sb as u64), (n, p.ldb as u64)], kk) * 2)?; }
     }
-    need(b, label, c, extent(&[(z, p.sc as u64), (m, p.ldc as u64)], n) * e(out32))?;
-    if let Some(bi) = bias { need(b, label, bi, n * 4)?; }
-    if let Some(r) = res { need(b, label, r, extent(&[(z, p.sr as u64), (m, p.ldr as u64)], n) * e(res32))?; }
-    let flops = |rows: u64, cols: u64| 2.0 * (rows * cols * kk * z) as f64;
+    need(b, label, c, off.c + extent(&[(z, p.sc as u64), (m, p.ldc as u64)], n) * e(out32))?;
+    if let Some(bi) = bias { need(b, label, bi, off.bias + n * 4)?; }
+    if let Some(r) = res { need(b, label, r, off.res + extent(&[(z, p.sr as u64), (m, p.ldr as u64)], n) * e(res32))?; }
+    let mmas = match k { GemmKernel::WmmaBlk(s) => 1.0 + s.A_SPLIT as u8 as f64 + s.B_SPLIT as u8 as f64, _ => 1.0 };
+    // the matrix units run whole k stages: K pads up to the stage width (K = 10 costs a 32-wide stage)
+    let kpad = match k { GemmKernel::WmmaBlk(s) => kk.div_ceil(16 * s.KSTEPS as u64) * 16 * s.KSTEPS as u64, GemmKernel::Wmma(_) => kk.div_ceil(16) * 16, _ => kk };
+    let flops = |rows: u64, cols: u64| mmas * 2.0 * (rows * cols * kpad * z) as f64;
     let bytes = |rows: u64, cols: u64| ((rows * kk * e(a32) + cols * kk * e(b32) + rows * cols * e(out32)) * z) as f64;
     // rows, then columns, per dispatch: multiples of the tile, so the estimate stays under half the cap.
     // A row's (and a column's) bits do not depend on which dispatch computed it.
@@ -108,9 +139,10 @@ pub fn gemm(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: 
             let woff = if tiled { (c0 / 16) * kk.div_ceil(16) * 256 * 2 } else { c0 * p.ldb as u64 * e(b32) };
             let coff = (r0 * p.ldc as u64 + c0) * e(out32);
             let roff = (r0 * p.ldr as u64 + c0) * e(res32);
-            let mut binds = vec![Bind::r(0, a).at(aoff, 0), Bind::r(1, w).at(woff, 0), Bind::w(2, c).at(coff, 0)];
-            if let Some(bi) = bias { binds.push(Bind::r(3, bi).at(c0 * 4, 0)); }
-            if let Some(r) = res { binds.push(Bind::r(4, r).at(roff, 0)); }
+            let mut binds = vec![Bind::r(0, a).at(off.a + aoff, 0), Bind::r(1, w).at(off.w + woff, 0), Bind::w(2, c).at(off.c + coff, 0)];
+            if let Some(bi) = bias { binds.push(Bind::r(3, bi).at(off.bias + c0 * 4, 0)); }
+            if let Some(wl) = wlo { binds.push(Bind::r(5, wl).at(off.w + woff, 0)); }
+            if let Some(r) = res { binds.push(Bind::r(4, r).at(off.res + roff, 0)); }
             let groups = [mr.div_ceil(bm) as u32, nc.div_ceil(bn) as u32, batch];
             let lab = if split { format!("{label}#{part}") } else { label.to_string() };
             let t = est_gemm(flops(mr, nc), bytes(mr, nc));
@@ -190,13 +222,29 @@ pub fn norm(b: &mut Builder, label: &str, s: NormSpec, mut p: NormPush, x: T, y:
         need(b, label, g, aff * 4)?;
         need(b, label, bt, aff * 4)?;
     }
-    let gx = rows.min(65535);
-    p.gridx = gx as u32;
-    let mut binds = vec![Bind::r(0, x), Bind::w(1, y)];
-    if let Some(g) = gamma { binds.push(Bind::r(2, g)); }
-    if let Some(bt) = beta { binds.push(Bind::r(3, bt)); }
-    let t = est((rows * w * 8) as f64, (rows * w * (e(s.IN_F32) * 3 + e(s.OUT_F32))) as f64);
-    b.op(label, &s, &p, [gx as u32, rows.div_ceil(gx) as u32, 1], &binds, t)
+    // split along rows so each dispatch stays under half the pre-flight cap; a row's bits do not depend
+    // on which dispatch normalised it
+    let t_of = |r: u64| est((r * w * 8) as f64, (r * w * (e(s.IN_F32) * 3 + e(s.OUT_F32))) as f64);
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let mut chunk = rows;
+    while chunk > 1 && t_of(chunk) > cap { chunk = chunk.div_ceil(2); }
+    let mut r0 = 0u64;
+    let mut part = 0;
+    while r0 < rows {
+        let nr = chunk.min(rows - r0);
+        let gx = nr.min(65535);
+        p.gridx = gx as u32;
+        p.rows = nr as u32;
+        let mut binds = vec![Bind::r(0, x).at(r0 * p.ldi as u64 * e(s.IN_F32), 0), Bind::w(1, y).at(r0 * p.ldo as u64 * e(s.OUT_F32), 0)];
+        let goff = if s.MODE == 1 { r0 * 4 } else { 0 };
+        if let Some(g) = gamma { binds.push(Bind::r(2, g).at(goff, 0)); }
+        if let Some(bt) = beta { binds.push(Bind::r(3, bt).at(goff, 0)); }
+        let lab = if chunk < rows { format!("{label}#{part}") } else { label.to_string() };
+        b.op(&lab, &s, &p, [gx as u32, nr.div_ceil(gx) as u32, 1], &binds, t_of(nr))?;
+        r0 += nr;
+        part += 1;
+    }
+    Ok(())
 }
 
 // ----------------------------------------------------------------------------------------------- K5a
@@ -207,9 +255,9 @@ pub fn attn_bidir(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidirPu
     if s.HAS_KLEN != klen.is_some() { return Err(Error::Plan(format!("{label}: klen binding disagrees with spec"))); }
     let (bb, h, d) = (batch as u64, heads as u64, s.D as u64);
     let (tq, tk) = (p.Tq as u64, p.Tk as u64);
-    need(b, label, q, extent(&[(bb, p.q_sb as u64), (h, p.q_sh as u64), (tq, p.q_st as u64)], d) * 2)?;
-    need(b, label, k, extent(&[(bb, p.k_sb as u64), (h, p.k_sh as u64), (tk, p.k_st as u64)], d) * 2)?;
-    need(b, label, v, extent(&[(bb, p.v_sb as u64), (h, p.v_sh as u64), (tk, p.v_st as u64)], d) * 2)?;
+    need(b, label, q, extent(&[(bb, p.q_sb as u64), (h, p.q_sh as u64), (tq, p.q_st as u64)], d) * e(s.QKV_F32))?;
+    need(b, label, k, extent(&[(bb, p.k_sb as u64), (h, p.k_sh as u64), (tk, p.k_st as u64)], d) * e(s.QKV_F32))?;
+    need(b, label, v, extent(&[(bb, p.v_sb as u64), (h, p.v_sh as u64), (tk, p.v_st as u64)], d) * e(s.QKV_F32))?;
     need(b, label, o, extent(&[(bb, p.o_sb as u64), (h, p.o_sh as u64), (tq, p.o_st as u64)], d) * e(s.OUT_F32))?;
     if let Some(l) = klen { need(b, label, l, bb * 4)?; }
     // Split along batch, then heads, then query rows so each dispatch stays under half the pre-flight
@@ -236,9 +284,9 @@ pub fn attn_bidir(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidirPu
                 let cq = nq.min(tq - t0);
                 let mut pp = p;
                 pp.Tq = cq as u32;
-                let qo = (b0 * p.q_sb as u64 + h0 * p.q_sh as u64 + t0 * p.q_st as u64) * 2;
-                let ko = (b0 * p.k_sb as u64 + h0 * p.k_sh as u64) * 2;
-                let vo = (b0 * p.v_sb as u64 + h0 * p.v_sh as u64) * 2;
+                let qo = (b0 * p.q_sb as u64 + h0 * p.q_sh as u64 + t0 * p.q_st as u64) * e(s.QKV_F32);
+                let ko = (b0 * p.k_sb as u64 + h0 * p.k_sh as u64) * e(s.QKV_F32);
+                let vo = (b0 * p.v_sb as u64 + h0 * p.v_sh as u64) * e(s.QKV_F32);
                 let oo = (b0 * p.o_sb as u64 + h0 * p.o_sh as u64 + t0 * p.o_st as u64) * eo;
                 let mut binds = vec![Bind::r(0, q).at(qo, 0), Bind::r(1, k).at(ko, 0), Bind::r(2, v).at(vo, 0), Bind::w(3, o).at(oo, 0)];
                 if let Some(l) = klen { binds.push(Bind::r(4, l).at(b0 * 4, 0)); }
@@ -323,16 +371,55 @@ pub fn attn_cross(b: &mut Builder, label: &str, s: AttnCrossSpec, p: AttnCrossPu
 
 #[allow(clippy::too_many_arguments)]
 pub fn conv1d(b: &mut Builder, label: &str, s: Conv1dSpec, p: Conv1dPush, x: T, w: Option<T>, o: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
+    conv1d_at(b, label, s, p, x, 0, w, o, bias, res)
+}
+
+/// `conv1d` reading its input from `xoff` bytes into `x` (one channel group of a wider tensor).
+#[allow(clippy::too_many_arguments)]
+pub fn conv1d_at(b: &mut Builder, label: &str, s: Conv1dSpec, mut p: Conv1dPush, x: T, xoff: u64, w: Option<T>, o: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
     let (bb, cin, t) = (p.B as u64, p.Cin as u64, p.T as u64);
-    need(b, label, x, extent(&[(bb, p.i_sb as u64), (cin, p.i_sc as u64), (t, p.i_st as u64)], 1) * e(s.IN_F32))?;
+    if xoff % 4 != 0 { return Err(Error::Plan(format!("{label}: input offset {xoff} not 4-byte aligned"))); }
+    need(b, label, x, xoff + extent(&[(bb, p.i_sb as u64), (cin, p.i_sc as u64), (t, p.i_st as u64)], 1) * e(s.IN_F32))?;
     let span = (p.KS as i64 - 1) * p.DIL as i64;
     let expect_tout = (t as i64 + 2 * p.P as i64 - span - 1).div_euclid(p.S as i64) + 1;
     if p.Tout as i64 > expect_tout.max(0) { return Err(Error::Plan(format!("{label}: Tout {} > {}", p.Tout, expect_tout))); }
     if s.MODE == 1 {
         let n = bb * p.Tout as u64 * cin * p.KS as u64;
-        need(b, label, o, n * 2)?;
-        let tt = est(n as f64, (n * 2 * 2) as f64);
-        return b.op(label, &s, &p, grid1d(n), &[Bind::r(0, x), Bind::w(2, o)], tt);
+        let eo = e(s.OUT_F32);
+        need(b, label, o, n * eo)?;
+        // MEASURED on the 860M: 0.34 ns per element (gathered reads), so the estimate charges 0.6 ns
+        let t_of = |n: u64| n as f64 * 0.6e-9;
+        let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+        if t_of(n) <= cap { return b.op(label, &s, &p, grid1d(n), &[Bind::r(0, x).at(xoff, 0), Bind::w(2, o)], t_of(n)); }
+        // split per batch row and along output time (rows b * Tout + t are contiguous in the output):
+        // frames [t0, t0 + nt) read input from t0 * S - P on. The first chunk keeps the left padding;
+        // every later one starts at or after input 0 (chunk * S >= P), so it is a view with P = 0 and
+        // the right edge is still zero past the view's T.
+        let cols = cin * p.KS as u64;
+        let tout = p.Tout as u64;
+        let mut chunk = tout;
+        while chunk > 1 && t_of(chunk * cols) > cap { chunk = chunk.div_ceil(2); }
+        if p.P < 0 || (chunk < tout && chunk * (p.S as u64) < p.P as u64) { return Err(Error::Plan(format!("{label}: im2col chunk {chunk} too short for left padding {}", p.P))); }
+        let (ein, full_t) = (e(s.IN_F32), p.T);
+        let mut part = 0;
+        for bi in 0..bb {
+            let mut t0 = 0u64;
+            while t0 < tout {
+                let nt = chunk.min(tout - t0);
+                let mut q = p;
+                q.B = 1;
+                q.Tout = nt as u32;
+                let start = if t0 == 0 { 0 } else { t0 * p.S as u64 - p.P as u64 };
+                if t0 > 0 { q.P = 0; }
+                q.T = (full_t as u64).saturating_sub(start) as u32;
+                let xo = xoff + (bi * p.i_sb as u64 + start * p.i_st as u64) * ein;
+                let oo = (bi * tout + t0) * cols * eo;
+                b.op(&format!("{label}#{part}"), &s, &q, grid1d(nt * cols), &[Bind::r(0, x).at(xo, 0), Bind::w(2, o).at(oo, nt * cols * eo)], t_of(nt * cols))?;
+                t0 += nt;
+                part += 1;
+            }
+        }
+        return Ok(());
     }
     if p.G == 0 || p.Cin % p.G != 0 || p.Cout % p.G != 0 { return Err(Error::Plan(format!("{label}: groups must divide Cin and Cout"))); }
     if s.HAS_BIAS != bias.is_some() || s.HAS_RES != res.is_some() { return Err(Error::Plan(format!("{label}: bias/res bindings disagree with spec"))); }
@@ -343,12 +430,32 @@ pub fn conv1d(b: &mut Builder, label: &str, s: Conv1dSpec, p: Conv1dPush, x: T, 
     need(b, label, o, oext * e(s.OUT_F32))?;
     if let Some(bi) = bias { need(b, label, bi, cout * 4)?; }
     if let Some(r) = res { need(b, label, r, oext * 2)?; }
-    let mut binds = vec![Bind::r(0, x), Bind::r(1, w), Bind::w(2, o)];
+    let mut binds = vec![Bind::r(0, x).at(xoff, 0), Bind::r(1, w), Bind::w(2, o)];
     if let Some(bi) = bias { binds.push(Bind::r(3, bi)); }
     if let Some(r) = res { binds.push(Bind::r(4, r)); }
-    let n = bb * cout * tout;
-    let tt = est((n * (cin / p.G as u64) * p.KS as u64 * 2) as f64, (n * (cin / p.G as u64) * p.KS as u64 * 2) as f64 * 0.1);
-    b.op(label, &s, &p, grid1d(n), &binds, tt)
+    let taps = (cin / p.G as u64) * p.KS as u64;
+    // x4: MEASURED 2.7x slower than the generic estimate on the 860M (Cin 1, K 10, 4 M outputs: 6.1 ms)
+    let t_of = |nt: u64| { let n = bb * cout * nt; 4.0 * est((n * taps * 2) as f64, (n * taps * 2) as f64 * 0.1) };
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    if t_of(tout) <= cap { return b.op(label, &s, &p, grid1d(bb * cout * tout), &binds, t_of(tout)); }
+    // split along output time: frames [t0, t0 + nt) read input from t0 * S on. Exact only without
+    // left padding (the shifted window then never reaches before the view's start).
+    if p.P != 0 || res.is_some() { return Err(Error::Plan(format!("{label}: direct conv over the pre-flight cap needs P == 0 and no residual to split"))); }
+    let mut chunk = tout;
+    while chunk > 1 && t_of(chunk) > cap { chunk = chunk.div_ceil(2); }
+    let (ein, eout) = (e(s.IN_F32), e(s.OUT_F32));
+    let (full_t, mut t0, mut part) = (p.T, 0u64, 0);
+    while t0 < tout {
+        let nt = chunk.min(tout - t0);
+        p.Tout = nt as u32;
+        p.T = full_t - (t0 * p.S as u64) as u32;
+        let mut bs = vec![Bind::r(0, x).at(xoff + t0 * p.S as u64 * p.i_st as u64 * ein, 0), Bind::r(1, w), Bind::w(2, o).at(t0 * p.o_st as u64 * eout, 0)];
+        if let Some(bi) = bias { bs.push(Bind::r(3, bi)); }
+        b.op(&format!("{label}#{part}"), &s, &p, grid1d(bb * cout * nt), &bs, t_of(nt))?;
+        t0 += nt;
+        part += 1;
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------------ K7
@@ -511,13 +618,55 @@ pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: 
     let (n_in, n_out, n) = match s.OP {
         22 => (p.rows as u64 * 2 * p.cols as u64, p.rows as u64 * p.cols as u64, p.rows as u64 * p.cols as u64),
         30 => (extent(&[(p.rows as u64, p.is0 as u64), (p.cols as u64, p.is1 as u64)], 1), extent(&[(p.rows as u64, p.os0 as u64), (p.cols as u64, p.os1 as u64)], 1), p.rows as u64 * p.cols as u64),
+        31 => {
+            if p.is0 == 0 || p.rows % p.is0 != 0 { return Err(Error::Plan(format!("{label}: row mask needs rows a multiple of the per-batch length is0"))); }
+            let n = p.rows as u64 * p.cols as u64;
+            (n, n, n)
+        }
         _ => (p.n as u64, p.n as u64, p.n as u64),
     };
     need(b, label, a, n_in * e(s.IN_F32))?;
     need(b, label, o, n_out * e(s.OUT_F32))?;
     let mut binds = vec![Bind::r(0, a), Bind::w(2, o)];
     if s.OP == 20 || s.OP == 21 { let t = bb.ok_or_else(|| Error::Plan(format!("{label}: binary op needs b")))?; need(b, label, t, n * e(s.IN_F32))?; binds.push(Bind::r(1, t)); }
-    b.op(label, &s, &p, grid1d(n), &binds, est((n * 60) as f64, (n * 12) as f64))
+    if s.OP == 31 { let t = bb.ok_or_else(|| Error::Plan(format!("{label}: row mask needs lengths")))?; need(b, label, t, (p.rows / p.is0) as u64 * 4)?; binds.push(Bind::r(1, t)); }
+    let t_of = |n: u64| est((n * 60) as f64, (n * 12) as f64);
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let elementwise = s.OP < 22;
+    if s.OP == 30 && t_of(n) > cap {
+        // 2-D copy split along i: rows [i0, i0 + nr) read from i0 * is0 and write from i0 * os0
+        let cols = p.cols as u64;
+        let mut chunk = p.rows as u64;
+        while chunk > 1 && t_of(chunk * cols) > cap { chunk = chunk.div_ceil(2); }
+        let (mut i0, mut part) = (0u64, 0);
+        while i0 < p.rows as u64 {
+            let nr = chunk.min(p.rows as u64 - i0);
+            let mut pp = p;
+            pp.rows = nr as u32;
+            let bs = [Bind::r(0, a).at(i0 * p.is0 as u64 * e(s.IN_F32), 0), Bind::w(2, o).at(i0 * p.os0 as u64 * e(s.OUT_F32), 0)];
+            b.op(&format!("{label}#{part}"), &s, &pp, grid1d(nr * cols), &bs, t_of(nr * cols))?;
+            i0 += nr;
+            part += 1;
+        }
+        return Ok(());
+    }
+    if !elementwise || t_of(n) <= cap { return b.op(label, &s, &p, grid1d(n), &binds, t_of(n)); }
+    // element-wise ops split along the flat index (each element is its own computation)
+    let mut chunk = n;
+    while chunk > 256 && t_of(chunk) > cap { chunk = (chunk / 2).div_ceil(256) * 256; }
+    let mut i0 = 0u64;
+    let mut part = 0;
+    while i0 < n {
+        let nn = chunk.min(n - i0);
+        let mut pp = p;
+        pp.n = nn as u32;
+        let mut bs = vec![Bind::r(0, a).at(i0 * e(s.IN_F32), 0), Bind::w(2, o).at(i0 * e(s.OUT_F32), 0)];
+        if s.OP == 20 || s.OP == 21 { bs.push(Bind::r(1, bb.unwrap()).at(i0 * e(s.IN_F32), 0)); }
+        b.op(&format!("{label}#{part}"), &s, &pp, grid1d(nn), &bs, t_of(nn))?;
+        i0 += nn;
+        part += 1;
+    }
+    Ok(())
 }
 
 pub fn probe(b: &mut Builder, label: &str, s: ProbeSpec, n4: u32, groups: u32, src: Option<T>, dst: T, value: u32) -> Result<(), Error> {

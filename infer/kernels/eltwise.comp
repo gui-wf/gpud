@@ -6,6 +6,8 @@
 //   OP 20     add, 21 mul (a, b same shape)
 //   OP 22     GLU over rows of 2 * cols: out[r, c] = a[r, c] * sigmoid(a[r, cols + c])
 //   OP 30     2-D strided copy: out[i * os0 + j * os1] = a[i * is0 + j * is1], i < rows, j < cols
+//   OP 31     row mask: rows x cols, batches of is0 rows; out = a where (row % is0) < len[row / is0]
+//             (u32 lengths at binding 1), else +0.0 exactly (padded frames before a conv over time)
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
@@ -18,6 +20,7 @@ layout(std430, binding = 0) readonly buffer BufA16 { float16_t a16[]; };
 layout(std430, binding = 0) readonly buffer BufA32 { float a32[]; };
 layout(std430, binding = 1) readonly buffer BufB16 { float16_t b16[]; };
 layout(std430, binding = 1) readonly buffer BufB32 { float b32[]; };
+layout(std430, binding = 1) readonly buffer BufBU { uint bu[]; };
 layout(std430, binding = 2) writeonly buffer BufO16 { float16_t o16[]; };
 layout(std430, binding = 2) writeonly buffer BufO32 { float o32[]; };
 
@@ -40,6 +43,12 @@ void main() {
         if (gid >= p.rows * p.cols) return;
         uint i = gid / p.cols, j = gid % p.cols;
         st(i * p.os0 + j * p.os1, lda(i * p.is0 + j * p.is1));
+        return;
+    }
+    if (OP == 31u) {
+        if (gid >= p.rows * p.cols) return;
+        uint r = gid / p.cols;
+        st(gid, (r % p.is0) < bu[r / p.is0] ? lda(gid) : 0.0);
         return;
     }
     if (gid >= p.n) return;

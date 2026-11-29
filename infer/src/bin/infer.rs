@@ -3,6 +3,11 @@
 //!   spirivia-infer facts                         device facts, heap budgets
 //!   spirivia-infer verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate]
 //!                                                warm-up battery + gate, pipeline binaries, blob hashes
+//!   spirivia-infer pack-w2v SAFETENSORS BLOB      pack the wav2vec2 checkpoint into a weight blob
+//!   spirivia-infer align --blob BLOB --req REQ.json [--precision f16|split] [--batch N] [--out OUT.json] [--validate]
+//!                                                whisperx align (pt) with wav2vec2 emissions on the GPU;
+//!                                                REQ is the generator's align fixture shape (audio .f32
+//!                                                beside it, segments and spans as IEEE bits)
 //!   spirivia-infer bench [--rounds N] [--json FILE]
 //!                                                the core's measured decisions: K1 vs K2 at encoder
 //!                                                shapes, K1/K2 vs K3 at decoder row counts, K3 f16 vs
@@ -33,7 +38,9 @@ fn main() {
         Some("verify") => verify(&args),
         Some("bench") => bench(&args),
         Some("whisper") => whisper(&args),
-        _ => { eprintln!("usage: spirivia-infer facts | verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate] | bench [--rounds N] [--json FILE]"); std::process::exit(2) }
+        Some("align") => align_cmd(&args),
+        Some("pack-w2v") => pack_w2v(&args),
+        _ => { eprintln!("usage: spirivia-infer facts | verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate] | bench [--rounds N] [--json FILE] | pack-w2v SAFETENSORS BLOB | align --blob BLOB --req REQ.json [--precision f16|split] [--batch N] [--out OUT.json] [--validate]"); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e}"); std::process::exit(1); }
 }
@@ -144,7 +151,7 @@ fn gemv_prog(dev: &mut Device, rows: u32, n: u32, k: u32, i8w: bool) -> Result<P
 
 fn wmma_cfg(wm: u32, wn: u32, parts: u32, tiled: bool) -> GemmKernel { GemmKernel::Wmma(GemmWmmaSpec { WG_X: 32 * parts, SG: 32, WM: wm, WN: wn, PARTS: parts, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, B_TILED: tiled }) }
 fn blk(wm: u32, wn: u32, sgm: u32, sgn: u32) -> GemmKernel { blk_k(wm, wn, sgm, sgn, 2) }
-fn blk_k(wm: u32, wn: u32, sgm: u32, sgn: u32, ks: u32) -> GemmKernel { GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, KSTEPS: ks }) }
+fn blk_k(wm: u32, wn: u32, sgm: u32, sgn: u32, ks: u32) -> GemmKernel { GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, KSTEPS: ks, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false }) }
 fn wmma(parts: u32) -> GemmKernel { GemmKernel::Wmma(GemmWmmaSpec { WG_X: 32 * parts, SG: 32, WM: 2, WN: 2, PARTS: parts, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, B_TILED: false }) }
 fn wmma_t(parts: u32) -> GemmKernel { match wmma(parts) { GemmKernel::Wmma(s) => GemmKernel::Wmma(GemmWmmaSpec { B_TILED: true, ..s }), k => k } }
 fn fma(tm: u32, tn: u32) -> GemmKernel { GemmKernel::Fma(GemmFmaSpec { TM: tm, TN: tn, PARTS: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, A_F32: false, B_F32: false }) }
@@ -264,5 +271,83 @@ fn whisper(args: &[String]) -> Result<(), Error> {
     eprintln!("lang {lang_id} backend {} cpu load {:.2} s decode {:.2} s gpu {:.2} s max slice {:.2} ms wall {:.1} s validation msgs {}", &backend.hex()[..16], t_loaded - t_proc, cpu_s() - t_loaded, w.gpu_s, w.max_slice_ms, wall.elapsed().as_secs_f64(), msgs.len());
     for m in msgs.iter().take(5) { eprintln!("{m}"); }
     w.free(&mut dev);
+    Ok(())
+}
+
+fn pack_w2v(args: &[String]) -> Result<(), Error> {
+    let (src, dst) = (args.get(2).ok_or_else(|| Error::Input("SAFETENSORS".into()))?, args.get(3).ok_or_else(|| Error::Input("BLOB".into()))?);
+    let e = spirivia_infer::models::wav2vec2::pack(&PathBuf::from(src), &PathBuf::from(dst))?;
+    println!("packed {} entries into {dst}", e.len());
+    Ok(())
+}
+
+fn bits(v: &serde_json::Value) -> Option<f64> { v.as_str().and_then(|s| u64::from_str_radix(s, 16).ok()).map(f64::from_bits) }
+fn bits_s(x: Option<f64>) -> serde_json::Value { x.map(|v| serde_json::Value::String(format!("{:016x}", v.to_bits()))).unwrap_or(serde_json::Value::Null) }
+
+/// One whole align request: load weights, emissions on the GPU for every runnable segment, the
+/// whisperx host half, write the result (floats as IEEE bits). Prints audio seconds, GPU seconds
+/// (timestamps) and this process's CPU seconds (getrusage), split into load and work.
+fn align_cmd(args: &[String]) -> Result<(), Error> {
+    use spirivia_infer::models::{align, wav2vec2 as w2v};
+    let c_start = cpu_s();
+    let w_start = std::time::Instant::now();
+    let req_p = PathBuf::from(arg(args, "--req").ok_or_else(|| Error::Input("--req".into()))?);
+    let blob_p = PathBuf::from(arg(args, "--blob").ok_or_else(|| Error::Input("--blob".into()))?);
+    let batch: u32 = arg(args, "--batch").and_then(|s| s.parse().ok()).unwrap_or(4);
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&req_p)?).map_err(|e| Error::Input(e.to_string()))?;
+    let audio_p = req_p.with_extension("f32");
+    let raw = std::fs::read(&audio_p)?;
+    let audio: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let dict: align::Dict = doc["dictionary"].as_object().ok_or_else(|| Error::Input("dictionary".into()))?.iter().map(|(k, v)| (k.clone(), v.as_i64().unwrap_or(-1))).collect();
+    let segs: Vec<align::SegIn> = doc["segments_in"].as_array().ok_or_else(|| Error::Input("segments_in".into()))?.iter()
+        .map(|s| align::SegIn { start: bits(&s["start"]).unwrap_or(0.0), end: bits(&s["end"]).unwrap_or(0.0), text: s["text"].as_str().unwrap_or("").into() }).collect();
+    let spans: Vec<Vec<(usize, usize)>> = doc["sentence_spans"].as_array().ok_or_else(|| Error::Input("sentence_spans".into()))?.iter()
+        .map(|ss| ss.as_array().map(|a| a.iter().map(|p| (p[0].as_u64().unwrap_or(0) as usize, p[1].as_u64().unwrap_or(0) as usize)).collect()).unwrap_or_default()).collect();
+    let mut dev = Device::open(DeviceOptions { validation: args.iter().any(|a| a == "--validate"), cache_dir: arg(args, "--cache").map(PathBuf::from) })?;
+    let blob = blob::Blob::open(&blob_p)?;
+    let precision = if arg(args, "--precision").as_deref() == Some("f16") { w2v::Precision::F16Store } else { w2v::Precision::F32Split };
+    let mut eng = w2v::Wav2Vec2::new(w2v::Weights::load(&mut dev, &blob, precision)?, w2v::SLICE_MS);
+    let c_load = cpu_s() - c_start;
+    let preps = align::prepare(&segs, &dict, audio.len());
+    let waves: Vec<(usize, Vec<f32>)> = preps.iter().enumerate().filter_map(|(i, p)| match p { align::Prep::Run { f1, f2, .. } => Some((i, align::wave(&audio, *f1, *f2))), _ => None }).collect();
+    let refs: Vec<&[f32]> = waves.iter().map(|(_, w)| w.as_slice()).collect();
+    // warm-up (a resident worker pays it once per bucket): build and calibrate the programs
+    let cw = cpu_s();
+    let gw = std::time::Instant::now();
+    let buckets: Vec<_> = { let mut v: Vec<_> = w2v::Wav2Vec2::schedule(&refs.iter().map(|r| r.len()).collect::<Vec<_>>(), batch)?.into_iter().map(|(b, _)| b).collect(); v.sort(); v.dedup(); v };
+    eng.warm(&mut dev, &buckets)?;
+    let c_warm = cpu_s() - cw;
+    let wall_warm = gw.elapsed().as_secs_f64();
+    let c0 = cpu_s();
+    let w0 = std::time::Instant::now();
+    let em = eng.emissions(&mut dev, &refs, batch)?;
+    let wall_em = w0.elapsed().as_secs_f64();
+    let c_em = cpu_s() - c0;
+    let mut ems: Vec<Option<align::Emission>> = vec![None; preps.len()];
+    for ((i, _), e) in waves.iter().zip(em) { ems[*i] = Some(align::Emission { frames: e.len() / w2v::VOCAB as usize, vocab: w2v::VOCAB as usize, data: e }); }
+    let c1 = cpu_s();
+    let res = align::align(&segs, &spans, &dict, &preps, &ems);
+    let c_host = cpu_s() - c1;
+    let backend = eng.backend(&dev).stamp();
+    let gpu = eng.gpu_s;
+    if args.iter().any(|a| a == "--validate") {
+        let m = dev.take_messages();
+        if !m.is_empty() { for x in &m { eprintln!("{x}"); } return Err(Error::Vulkan(format!("{} validation messages", m.len()))); }
+    }
+    eng.free(&mut dev);
+    let word = |w: &align::Word| serde_json::json!({ "word": w.word, "start": bits_s(w.start), "end": bits_s(w.end), "score": bits_s(w.score) });
+    let out = match res {
+        Ok(a) => serde_json::json!({
+            "segments_out": a.segments.iter().map(|s| serde_json::json!({ "text": s.text, "start": bits_s(Some(s.start)), "end": bits_s(Some(s.end)), "words": s.words.iter().map(word).collect::<Vec<_>>() })).collect::<Vec<_>>(),
+            "word_segments": a.word_segments.iter().map(word).collect::<Vec<_>>(),
+        }),
+        // whisperx raised: the lab keeps the raw segments for the whole file
+        Err(e) => serde_json::json!({ "error": e.to_string() }),
+    };
+    let audio_s = audio.len() as f64 / 16000.0;
+    let stats = serde_json::json!({ "audio_s": audio_s, "segments": refs.len(), "buckets": buckets.len(), "gpu_s": gpu, "cpu_load_s": c_load, "cpu_warm_s": c_warm, "wall_warm_s": wall_warm, "cpu_emissions_s": c_em, "wall_emissions_s": wall_em, "cpu_host_align_s": c_host, "precision": format!("{precision:?}"),
+        "cpu_total_s": cpu_s() - c_start, "wall_s": w_start.elapsed().as_secs_f64(), "backend": backend });
+    if let Some(o) = arg(args, "--out") { std::fs::write(o, serde_json::to_string(&serde_json::json!({ "result": out, "stats": stats })).map_err(|e| Error::Input(e.to_string()))?)?; }
+    println!("{stats}");
     Ok(())
 }
