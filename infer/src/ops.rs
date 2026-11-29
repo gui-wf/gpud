@@ -808,7 +808,8 @@ pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: 
 /// TDT control ops (see kernels/tdt.comp). JOINT_IN: a = encp [R * Tb, W], b = g [R, W], o = x [R, W].
 /// ADVANCE: a = logits [R, ld], emit ring [R, CAP, 3], ids [R]. COMMIT: a = src, o = dst (p.n elements).
 #[allow(clippy::too_many_arguments)]
-pub fn tdt(b: &mut Builder, label: &str, s: TdtSpec, p: TdtPush, state: T, a: T, bv: Option<T>, o: Option<T>, emit: Option<T>, ids: Option<T>) -> Result<(), Error> {
+pub fn tdt(b: &mut Builder, label: &str, s: TdtSpec, p: TdtPush, state: T, a: T, bv: Option<T>, o: Option<T>, emit: Option<T>, ids: Option<T>, forced: Option<T>) -> Result<(), Error> {
+    if (s.TEACH && s.MODE == 1) != forced.is_some() { return Err(Error::Plan(format!("{label}: forced trace given iff TEACH ADVANCE"))); }
     let (r, w) = (p.R as u64, p.W as u64);
     need(b, label, state, r * 64)?;
     let mut binds = vec![Bind::rw(0, state), Bind::r(1, a)];
@@ -824,6 +825,7 @@ pub fn tdt(b: &mut Builder, label: &str, s: TdtSpec, p: TdtPush, state: T, a: T,
             if p.ld < p.V + s.NDUR { return Err(Error::Plan(format!("{label}: ld < V + NDUR"))); }
             need(b, label, a, extent(&[(r, p.ld as u64)], (p.V + s.NDUR) as u64) * 4)?; need(b, label, et, r * p.CAP as u64 * 12)?; need(b, label, it, r * 4)?;
             binds.push(Bind::w(4, et)); binds.push(Bind::w(5, it));
+            if let Some(f) = forced { need(b, label, f, r * p.ldf as u64 * 4)?; binds.push(Bind::r(6, f)); }
             ([p.R, 1, 1], est((r * p.V as u64 * 4) as f64, (r * p.V as u64 * 4) as f64))
         }
         2 => {

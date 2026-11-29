@@ -11,7 +11,7 @@ float32 and in float64 (the exact-function reference for T1). Writes one safeten
     forced: the f64 run replays the f32 trace).
 Usage: parakeet_ref.py golden <wav> <out> [--layers 0,11,23] [--threads N]
 """
-import argparse, hashlib, json, os, sys, wave
+import argparse, hashlib, json, os, sys, wave, zlib
 import numpy as np
 import torch
 from safetensors.torch import save_file
@@ -27,10 +27,32 @@ def read_wav(p):
     return x
 
 
+def features64(proc, x):
+    """The NeMo / HF feature function in float64 (the exact reference for T1): preemphasis, centre
+    zero padding, hann(400, periodic=False) centred in 512, |rfft|^2, the extractor's own slaney filters,
+    log(x + 2^-24), per_feature normalisation (unbiased std + 1e-5) over the valid frames."""
+    x = x.astype(np.float64)
+    y = np.concatenate([x[:1], x[1:] - 0.97 * x[:-1]])
+    n = len(y); frames = 1 + n // 160; valid = n // 160
+    yp = np.concatenate([np.zeros(256), y, np.zeros(256)])
+    w = np.zeros(512); i = np.arange(400); w[56:456] = 0.5 - 0.5 * np.cos(2 * np.pi * i / 399)
+    fr = np.stack([yp[f * 160:f * 160 + 512] for f in range(frames)]) * w
+    sp = np.fft.rfft(fr, axis=1); pw = sp.real ** 2 + sp.imag ** 2
+    fb = proc.feature_extractor.mel_filters.double().numpy().T  # [257, 128]
+    lm = np.log(pw @ fb + 2.0 ** -24)
+    v = lm[:valid]; mu = v.mean(0); sd = np.sqrt(((v - mu) ** 2).sum(0) / (valid - 1)) + 1e-5
+    out = (lm - mu) / sd; out[valid:] = 0.0
+    am = (np.arange(frames) < valid)[None]
+    return torch.tensor(out[None]), torch.tensor(am)
+
+
 def run(model, proc, x, dtype, layers, trace=None):
-    feats = proc(x, sampling_rate=16000, return_tensors="pt", return_attention_mask=True)
-    f = feats["input_features"].to(dtype)
-    am = feats["attention_mask"]
+    if dtype == torch.float64:
+        f, am = features64(proc, x)
+    else:
+        feats = proc(x, sampling_rate=16000, return_tensors="pt", return_attention_mask=True)
+        f = feats["input_features"].to(dtype)
+        am = feats["attention_mask"]
     taps = {"features": f[0].clone()}
     enc = model.encoder
     hooks = []
@@ -101,7 +123,7 @@ def main():
     out["steplogits32"] = lg32.float().contiguous()
     out["steplogits64"] = lg64.double().contiguous()
     meta = {"revision": REV, "transformers": transformers.__version__, "torch": torch.__version__, "threads": str(a.threads),
-            "aten": os.environ.get("ATEN_CPU_CAPABILITY", "default"), "generator_sha": hashlib.sha256(open(__file__, "rb").read()).hexdigest(),
+            "aten": os.environ.get("ATEN_CPU_CAPABILITY", "default"), "generator_crc32": str(zlib.crc32(open(__file__, "rb").read())),
             "wav_sha": hashlib.sha256(open(a.wav, "rb").read()).hexdigest(), "samples": str(len(x)), "enc_len": str(L), "layers": a.layers}
     save_file(out, a.out, metadata=meta)
     print(f"{a.out}: {len(steps)} steps, {sum(s[3] for s in steps)} tokens, enc_len {L}")

@@ -145,7 +145,7 @@ fn gemm_ref(c: &GemmCase, a: &[f32], w: &[f32], bias: &[f32], res: &[f32], zi: u
 }
 
 fn fma_spec(c: &GemmCase, parts: u32, out_f32: bool) -> GemmFmaSpec {
-    GemmFmaSpec { TM: 2, TN: 2, PARTS: parts, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: out_f32, RES_F32: false, A_F32: false, B_F32: false }
+    GemmFmaSpec { GT: 0, TM: 2, TN: 2, PARTS: parts, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: out_f32, RES_F32: false, A_F32: false, B_F32: false }
 }
 fn wmma_spec(c: &GemmCase, parts: u32, out_f32: bool, tiled: bool) -> GemmWmmaSpec { wmma_spec_t(c, parts, out_f32, tiled, 2, 2) }
 fn wmma_spec_t(c: &GemmCase, parts: u32, out_f32: bool, tiled: bool, wm: u32, wn: u32) -> GemmWmmaSpec {

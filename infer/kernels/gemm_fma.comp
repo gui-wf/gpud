@@ -18,6 +18,9 @@ layout(constant_id = 7) const bool OUT_F32 = false;
 layout(constant_id = 8) const bool RES_F32 = false;
 layout(constant_id = 9) const bool A_F32 = false;
 layout(constant_id = 10) const bool B_F32 = false;
+// GT > 0 (with PARTS = K tiles): three levels, a tile summed from zero, GT consecutive tile sums added
+// in order into a group sum from zero, the group sums added in order (depth 16 + GT + K / 16 / GT).
+layout(constant_id = 11) const uint GT = 0;
 
 layout(std430, binding = 0) readonly buffer BufA16 { float16_t a16[]; };
 layout(std430, binding = 0) readonly buffer BufA32 { float a32[]; };
@@ -52,7 +55,9 @@ void main() {
 
     float acc[TM * TN];
     float tot[TM * TN];
+    float mid[GT > 0u ? TM * TN : 1u];
     [[unroll]] for (uint i = 0u; i < TM * TN; ++i) { acc[i] = 0.0; tot[i] = 0.0; }
+    [[unroll]] for (uint i = 0u; i < (GT > 0u ? TM * TN : 1u); ++i) mid[i] = 0.0;
 
     for (uint kt = 0u; kt < KT; ++kt) {
         const uint k0 = kt * 16u;
@@ -87,7 +92,17 @@ void main() {
             }
         }
         barrier();
-        if (PARTS > 1u && ((kt + 1u) % tpp == 0u || kt + 1u == KT)) {
+        if (GT > 0u) {
+            const bool gfirst = (kt % GT) == 0u;
+            const bool gend = ((kt + 1u) % GT == 0u) || kt + 1u == KT;
+            const bool tfirst = (kt / GT) == 0u;
+            [[unroll]] for (uint i = 0u; i < TM * TN; ++i) {
+                precise float g = gfirst ? acc[i] : mid[i] + acc[i];
+                mid[i] = g;
+                acc[i] = 0.0;
+                if (gend) { precise float t = tfirst ? mid[i] : tot[i] + mid[i]; tot[i] = t; }
+            }
+        } else if (PARTS > 1u && ((kt + 1u) % tpp == 0u || kt + 1u == KT)) {
             bool first = (kt / tpp) == 0u;
             [[unroll]] for (uint i = 0u; i < TM * TN; ++i) {
                 precise float t = first ? acc[i] : tot[i] + acc[i];
@@ -96,7 +111,7 @@ void main() {
             }
         }
     }
-    if (PARTS == 1u) {
+    if (PARTS == 1u && GT == 0u) {
         [[unroll]] for (uint i = 0u; i < TM * TN; ++i) tot[i] = acc[i];
     }
 

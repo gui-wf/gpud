@@ -59,7 +59,7 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     let tb = s.in32("bias", nn as usize, 0.2);
     let gp = GemmFmaPush { M: m, N: nn, K: k, lda: k, ldb: k, ldc: nn, ldr: nn, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 };
     let to = s.out("gemm_fma", (m * nn * 4) as u64);
-    ops::gemm(&mut s.b, "k2", GemmKernel::Fma(GemmFmaSpec { TM: 2, TN: 2, PARTS: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: false, B_F32: false }), gp, 1, ta, tw, to, Some(tb), None)?;
+    ops::gemm(&mut s.b, "k2", GemmKernel::Fma(GemmFmaSpec { GT: 0, TM: 2, TN: 2, PARTS: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: false, B_F32: false }), gp, 1, ta, tw, to, Some(tb), None)?;
     if coopmat {
         let to = s.out("gemm_wmma", (m * nn * 4) as u64);
         ops::gemm(&mut s.b, "k1", GemmKernel::Wmma(GemmWmmaSpec { WG_X: 64, SG: 32, WM: 2, WN: 2, PARTS: 2, ACT: 2, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, B_TILED: false }), gp, 1, ta, tw, to, Some(tb), None)?;

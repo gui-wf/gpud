@@ -21,6 +21,10 @@ layout(constant_id = 0) const uint MODE = 0;
 layout(constant_id = 1) const uint BLANK = 8192;
 layout(constant_id = 2) const uint NDUR = 5;
 layout(constant_id = 3) const uint MAXSYM = 10;
+// TEACH (T2): ADVANCE follows a forced trace (binding 6: per row [n, (t, token, dur) * n] at row * ld6)
+// and writes its own (token, dur, step) into the ring instead of emitting; t, the commit flag and the
+// predictor input follow the forced step.
+layout(constant_id = 4) const bool TEACH = false;
 
 layout(std430, binding = 0) buffer BufState { uint st[]; };
 layout(std430, binding = 1) readonly buffer BufA { float a[]; };
@@ -28,8 +32,9 @@ layout(std430, binding = 2) readonly buffer BufB { float bv[]; };
 layout(std430, binding = 3) writeonly buffer BufO { float o[]; };
 layout(std430, binding = 4) writeonly buffer BufEmit { uint emit[]; };
 layout(std430, binding = 5) writeonly buffer BufIds { uint ids[]; };
+layout(std430, binding = 6) readonly buffer BufForced { uint forced[]; };
 
-layout(push_constant) uniform Push { uint R; uint W; uint V; uint ld; uint Tb; uint CAP; uint n; } p;
+layout(push_constant) uniform Push { uint R; uint W; uint V; uint ld; uint Tb; uint CAP; uint n; uint ldf; } p;
 
 shared float sv[256];
 shared uint si[256];
@@ -86,6 +91,23 @@ void main() {
         st[sb + 2u] = 1u;
         st[sb + 6u] = 0u;
         ids[r] = BLANK;
+        return;
+    }
+    if (TEACH) {
+        const uint fb = r * p.ldf;
+        const uint idx = st[sb + 9u];
+        const uint nf = forced[fb];
+        const uint e = (r * p.CAP + idx % p.CAP) * 3u;
+        emit[e] = k; emit[e + 1u] = d; emit[e + 2u] = idx;
+        st[sb + 9u] = idx + 1u;
+        if (idx >= nf) { st[sb + 2u] = 1u; st[sb + 6u] = 0u; ids[r] = BLANK; return; }
+        const uint kf = forced[fb + 1u + 3u * idx + 1u];
+        const uint df = forced[fb + 1u + 3u * idx + 2u];
+        st[sb + 6u] = kf != BLANK ? 1u : 0u;
+        st[sb + 7u] = kf; st[sb + 8u] = df;
+        st[sb] = idx + 1u < nf ? forced[fb + 1u + 3u * (idx + 1u)] : st[sb] + df;
+        st[sb + 2u] = idx + 1u >= nf ? 1u : 0u;
+        ids[r] = kf;
         return;
     }
     const uint t = st[sb];

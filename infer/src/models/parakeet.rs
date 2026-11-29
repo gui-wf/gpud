@@ -97,29 +97,32 @@ pub fn window() -> Vec<f32> {
     w
 }
 
-/// Slaney mel filter bank [128 x 257] (librosa / transformers mel_filter_bank, norm slaney), in f64.
-pub fn mel_filters() -> Vec<f32> {
-    let hz_to_mel = |f: f64| { let (fmin, fsp, minlog) = (0.0, 200.0 / 3.0, 1000.0); let minlogmel = (minlog - fmin) / fsp; let logstep = (6.4f64).ln() / 27.0;
-        if f >= minlog { minlogmel + (f / minlog).ln() / logstep } else { (f - fmin) / fsp } };
-    let mel_to_hz = |m: f64| { let (fmin, fsp, minlog) = (0.0, 200.0 / 3.0, 1000.0); let minlogmel = (minlog - fmin) / fsp; let logstep = (6.4f64).ln() / 27.0;
-        if m >= minlogmel { minlog * (logstep * (m - minlogmel)).exp() } else { fmin + fsp * m } };
-    let nm = MELS as usize;
-    let (lo, hi) = (hz_to_mel(0.0), hz_to_mel(8000.0));
-    let pts: Vec<f64> = (0..nm + 2).map(|i| mel_to_hz(lo + (hi - lo) * i as f64 / (nm + 1) as f64)).collect();
-    let freqs: Vec<f64> = (0..NB as usize).map(|i| 8000.0 * i as f64 / (NB - 1) as f64).collect();
-    let mut fb = vec![0f32; nm * NB as usize];
-    for m in 0..nm {
-        let enorm = 2.0 / (pts[m + 2] - pts[m]);
-        for (k, &f) in freqs.iter().enumerate() {
-            let down = (f - pts[m]) / (pts[m + 1] - pts[m]);
-            let up = (pts[m + 2] - f) / (pts[m + 2] - pts[m + 1]);
-            fb[m * NB as usize + k] = (down.min(up).max(0.0) * enorm) as f32;
+static MEL_BYTES: &[u8] = include_bytes!("../../fixtures/parakeet/mel_128x257.f32");
+
+/// The feature extractor's slaney mel filter bank [128 x 257] as the HF ParakeetFeatureExtractor holds
+/// it in f32 (dumped from the pinned revision; the same bytes as the Nemotron fixture).
+pub fn mel_filters() -> Vec<f32> { f32s(MEL_BYTES) }
+
+/// The real DFT basis [2 * 257, 512]: rows cos(2 pi b n / N), then -sin, exact argument reduction,
+/// as (hi, lo): hi = f32(basis), lo = f32(basis - hi) (f64 differences), so hi + lo carries the basis to
+/// ~2^-48 and the DFT's error is its summation's, not the basis rounding's.
+pub fn dft_basis_split() -> (Vec<f32>, Vec<f32>) {
+    let n = NFFT as usize;
+    let mut hi = vec![0f32; 2 * NB as usize * n];
+    let mut lo = vec![0f32; 2 * NB as usize * n];
+    for b in 0..NB as usize {
+        for i in 0..n {
+            let a = 2.0 * std::f64::consts::PI * ((b * i) % n) as f64 / n as f64;
+            for (row, v) in [(b, a.cos()), (NB as usize + b, -a.sin())] {
+                let h = v as f32;
+                hi[row * n + i] = h;
+                lo[row * n + i] = (v - h as f64) as f32;
+            }
         }
     }
-    fb
+    (hi, lo)
 }
 
-/// The real DFT basis [2 * 257, 512]: rows cos(2 pi b n / N), then -sin, exact argument reduction.
 pub fn dft_basis() -> Vec<f32> {
     let n = NFFT as usize;
     let mut v = vec![0f32; 2 * NB as usize * n];
@@ -238,7 +241,9 @@ pub fn pack(safetensors: &Path, out: &Path) -> Result<Vec<blob::Entry>, Error> {
     let n_st = st.names().len();
     let used = used + counters;
     if used != n_st { return Err(Error::Blob(format!("packed {used} checkpoint tensors, the file has {n_st}"))); }
-    mat(&mut ts, "dft", vec![2 * NB as u64, NFFT as u64], dft_basis());
+    let (dh, dl) = dft_basis_split();
+    mat(&mut ts, "dft", vec![2 * NB as u64, NFFT as u64], dh);
+    mat(&mut ts, "dftlo", vec![2 * NB as u64, NFFT as u64], dl);
     mat(&mut ts, "mel", vec![MELS as u64, NB as u64], mel_filters());
     ts.push(("window".into(), vec![NFFT as u64], window()));
     if let Some(e) = ts.1.take() { return Err(e); }
@@ -261,14 +266,18 @@ impl Sink {
 pub enum Precision {
     /// f32 activations and weights on K2 (packed FMA), one sequential sum over K.
     F32Fma,
+    /// F32Fma with every 16-wide k tile summed from zero and the tiles added in order (K2 PARTS = K/16).
+    F32FmaTiled,
+    /// F32Fma summed in three levels: tiles of 16, groups of 16 tiles, groups in order (K2 GT = 16).
+    F32FmaTree,
     /// f32 activations; weights as hi/lo f16 pairs on the matrix units: hi*hi + (hi*lo + lo*hi) 2^-11.
     F32Split,
     /// f32 activations (hi/lo split), weights rounded to f16 once: exact products of f32 A with f16 B.
     F16W,
 }
 impl Precision {
-    pub fn name(self) -> &'static str { match self { Precision::F32Fma => "parakeet-f32fma-v1", Precision::F32Split => "parakeet-f32split-v1", Precision::F16W => "parakeet-f16w-v1" } }
-    pub fn parse(s: &str) -> Option<Precision> { match s { "fma" | "f32fma" => Some(Precision::F32Fma), "split" | "f32split" => Some(Precision::F32Split), "f16w" => Some(Precision::F16W), _ => None } }
+    pub fn name(self) -> &'static str { match self { Precision::F32Fma => "parakeet-f32fma-v1", Precision::F32FmaTiled => "parakeet-f32fma-tiled-v1", Precision::F32FmaTree => "parakeet-f32fma-tree-v1", Precision::F32Split => "parakeet-f32split-v1", Precision::F16W => "parakeet-f16w-v1" } }
+    pub fn parse(s: &str) -> Option<Precision> { match s { "fma" | "f32fma" => Some(Precision::F32Fma), "fmatiled" => Some(Precision::F32FmaTiled), "fmatree" => Some(Precision::F32FmaTree), "split" | "f32split" => Some(Precision::F32Split), "f16w" => Some(Precision::F16W), _ => None } }
 }
 
 /// The checkpoint's weights in device memory (GTT), shared by every program.
@@ -278,7 +287,9 @@ impl Weights {
     pub fn load(dev: &mut Device, b: &Blob, precision: Precision) -> Result<Weights, Error> {
         let mut bufs = BTreeMap::new();
         for name in b.entries.keys() {
-            let used = if name.ends_with(".wf") { precision == Precision::F32Fma } else if name.ends_with(".wl") { precision == Precision::F32Split } else if name.ends_with(".w") { precision != Precision::F32Fma } else { true };
+            let fma = matches!(precision, Precision::F32Fma | Precision::F32FmaTiled | Precision::F32FmaTree);
+            let used = if name.ends_with(".wf") { fma } else if name.ends_with(".wl") { precision == Precision::F32Split } else if name.ends_with(".w") { !fma } else { true };
+            let used = (used || name.starts_with("dft") || name.starts_with("mel.")) && !(name.ends_with(".wl") && precision != Precision::F32Split && (name.starts_with("dft") || name.starts_with("mel.")));
             if used { bufs.insert(name.clone(), b.upload(dev, name, Residence::Gtt)?); }
         }
         if !bufs.contains_key("L23.ln_out.g") || !bufs.contains_key("joint.m") { return Err(Error::Blob("blob is not a Parakeet pack".into())); }
@@ -302,12 +313,12 @@ fn gp(m: u32, n: u32, k: u32, lda: u32, ldb: u32, ldc: u32, ldr: u32) -> GemmFma
     GemmFmaPush { M: m, N: n, K: k, lda, ldb, ldc, ldr, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 }
 }
 
-fn kernel(pr: Precision, act: u32, bias: bool, res: bool, m: u32, n: u32) -> GemmKernel {
+fn kernel(pr: Precision, act: u32, bias: bool, res: bool, m: u32, n: u32, k: u32) -> GemmKernel {
     let direct = m % 64 == 0 && n % 64 == 0;
     match pr {
         Precision::F32Split | Precision::F16W => GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false,
             OUT_F32: true, RES_F32: true, KSTEPS: 1, A_SPLIT: true, B_SPLIT: pr == Precision::F32Split, DIRECT_C: direct }),
-        Precision::F32Fma => GemmKernel::Fma(GemmFmaSpec { TM: 4, TN: 4, PARTS: 1, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: true, RES_F32: true, A_F32: true, B_F32: true }),
+        Precision::F32Fma | Precision::F32FmaTiled | Precision::F32FmaTree => GemmKernel::Fma(GemmFmaSpec { GT: if pr == Precision::F32FmaTree && k > 256 { 16 } else { 0 }, TM: 4, TN: 4, PARTS: if pr != Precision::F32Fma { k.div_ceil(16) } else { 1 }, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: true, RES_F32: true, A_F32: true, B_F32: true }),
     }
 }
 
@@ -332,10 +343,10 @@ impl Ctx<'_> {
         let (w, wl) = match self.pr {
             Precision::F32Split => (self.wt(&format!("{wname}.w"))?, Some(self.wt(&format!("{wname}.wl"))?)),
             Precision::F16W => (self.wt(&format!("{wname}.w"))?, None),
-            Precision::F32Fma => (self.wt(&format!("{wname}.wf"))?, None),
+            Precision::F32Fma | Precision::F32FmaTiled | Precision::F32FmaTree => (self.wt(&format!("{wname}.wf"))?, None),
         };
         let bi = match bias { Some(n) => Some(self.wt(n)?), None => None };
-        let k = kernel(self.pr, act, bi.is_some(), res.is_some(), p.M, p.N);
+        let k = kernel(self.pr, act, bi.is_some(), res.is_some(), p.M, p.N, p.K);
         let mut p = p;
         p.alpha = alpha;
         ops::gemm_split(&mut self.b, label, k, p, 1, a, w, wl, c, bi, res, off)
@@ -358,7 +369,10 @@ impl Ctx<'_> {
 pub struct FeatProgram { pub prog: Program, samples: T, logmel: T }
 
 pub fn build_feat(dev: &mut Device, w: &Weights) -> Result<FeatProgram, Error> {
-    let mut cx = Ctx { b: Builder::new(), w, pr: w.precision, taps: Vec::new(), want_taps: false };
+    // features are f32 in every plan (f16 weights there cost 1000x torch's error, T1): FMA with the
+    // three-level sum, the DFT against the basis as hi + lo
+    let pr = Precision::F32FmaTree;
+    let mut cx = Ctx { b: Builder::new(), w, pr, taps: Vec::new(), want_taps: false };
     let f = FC;
     let samples = cx.b.tensor("samples", Kind::Input, FC_SAMPLES as u64 * 4);
     let win = cx.wt("window")?;
@@ -366,7 +380,9 @@ pub fn build_feat(dev: &mut Device, w: &Weights) -> Result<FeatProgram, Error> {
     ops::features(&mut cx.b, "frame", FeaturesSpec { MODE: 0, PAD: 0, REMOVE_DC: false, KIND: 0 },
         FeaturesPush { n: FC_SAMPLES, F: f, NFFT, L: NFFT, HOP, off: 0, scale: 1.0, ..Default::default() }, samples, Some(win), fr)?;
     let spec = cx.act("spec", 1, f, 2 * NB, false);
-    cx.gemm("dft", "dft", None, ACT_NONE, 1.0, gp(f, 2 * NB, NFFT, NFFT, NFFT, 2 * NB, 0), fr, spec, None, Offs::default())?;
+    let spec_hi = cx.act("spec.hi", 1, f, 2 * NB, false);
+    cx.gemm("dft", "dft", None, ACT_NONE, 1.0, gp(f, 2 * NB, NFFT, NFFT, NFFT, 2 * NB, 0), fr, spec_hi, None, Offs::default())?;
+    cx.gemm("dft.lo", "dftlo", None, ACT_NONE, 1.0, gp(f, 2 * NB, NFFT, NFFT, NFFT, 2 * NB, 2 * NB), fr, spec, Some(spec_hi), Offs::default())?;
     let pw = cx.act("power", 1, f, NB, false);
     ops::features(&mut cx.b, "power", FeaturesSpec { MODE: 1, PAD: 0, REMOVE_DC: false, KIND: 0 }, FeaturesPush { F: f, NB, ld: 2 * NB, ..Default::default() }, spec, None, pw)?;
     let ml = cx.act("mel", 1, f, MELS, false);
@@ -620,7 +636,7 @@ impl EncProgram {
 pub const CTL: usize = 16;
 
 /// `STEPS` greedy TDT steps for every slot per run: joint, control, speculative predictor, commit.
-pub struct DecProgram { pub prog: Program, pub slots: u32, pub tb: u32, ctl: T, state: T, emit: T, ids: T, pub cap: u32 }
+pub struct DecProgram { pub prog: Program, pub slots: u32, pub tb: u32, ctl: T, state: T, emit: T, ids: T, pub cap: u32, forced: Option<T>, steplog: Option<T>, pub ldf: u32 }
 
 /// Prime: the predictor on the blank (SOS) from a zero state into the state (the first `g`).
 fn predictor(cx: &mut Ctx, r: u32, ids: T, state: T, newst: T, label: &str) -> Result<(), Error> {
@@ -659,7 +675,15 @@ fn plane_copy_to(cx: &mut Ctx, label: &str, src: T, dst: T, off: u64, r: u32) ->
     ops::eltwise_at(&mut cx.b, label, EltwiseSpec { OP: 30, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: r, cols: PRED, is0: PRED, is1: 1, os0: PRED, os1: 1 }, src, 0, dst, off)
 }
 
-pub fn build_decoder(dev: &mut Device, w: &Weights, slots: u32, tb: u32, encp: &Buffer, prime: bool) -> Result<DecProgram, Error> {
+/// What a decode program does: greedy steps, the predictor prime, or teacher-forced steps (T2) along
+/// a trace of at most `maxf` steps per row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecMode { Step, Prime, Teach { maxf: u32 } }
+
+pub fn build_decoder(dev: &mut Device, w: &Weights, slots: u32, tb: u32, encp: &Buffer, mode: DecMode) -> Result<DecProgram, Error> {
+    let prime = mode == DecMode::Prime;
+    let teach = matches!(mode, DecMode::Teach { .. });
+    let ldf = match mode { DecMode::Teach { maxf } => 1 + 3 * maxf, _ => 1 };
     let mut cx = Ctx { b: Builder::new(), w, pr: w.precision, taps: Vec::new(), want_taps: false };
     let r = slots;
     let cap = STEPS;
@@ -668,13 +692,15 @@ pub fn build_decoder(dev: &mut Device, w: &Weights, slots: u32, tb: u32, encp: &
     let emit = cx.b.tensor("emit", Kind::Output, (r * cap * 3) as u64 * 4);
     let ids = cx.b.tensor("ids", Kind::Cache, r as u64 * 4);
     let n5 = 5 * r * PRED;
-    let ts = |mode: u32| TdtSpec { MODE: mode, BLANK, NDUR, MAXSYM };
-    let tp = TdtPush { R: r, W: PRED, V: VOCAB, ld: JOUT, Tb: tb, CAP: cap, n: n5 };
+    let ts = |mode: u32| TdtSpec { MODE: mode, BLANK, NDUR, MAXSYM, TEACH: teach };
+    let tp = TdtPush { R: r, W: PRED, V: VOCAB, ld: JOUT, Tb: tb, CAP: cap, n: n5, ldf };
+    let forced = if teach { Some(cx.b.tensor("forced", Kind::Input, (r * ldf) as u64 * 4)) } else { None };
+    let steplog = if teach { Some(cx.b.tensor("steplog", Kind::Output, (STEPS * r * JOUT) as u64 * 4)) } else { None };
     if prime {
         // ids = blank everywhere (host-written), flag = 1: the first predictor output and state
         let newst = cx.act("prime.new", 1, 5 * r, PRED, false);
         predictor(&mut cx, r, ids, state, newst, "prime")?;
-        ops::tdt(&mut cx.b, "prime.commit", ts(2), tp, ctl, newst, None, Some(state), None, None)?;
+        ops::tdt(&mut cx.b, "prime.commit", ts(2), tp, ctl, newst, None, Some(state), None, None, None)?;
     } else {
         let encp_t = cx.b.external("encp", Kind::Cache, Device::handle(encp));
         let joint = cx.wt("joint.m")?;
@@ -682,18 +708,21 @@ pub fn build_decoder(dev: &mut Device, w: &Weights, slots: u32, tb: u32, encp: &
         for s in 0..STEPS {
             let l = format!("s{s}");
             let xj = cx.act(&format!("{l}.xj"), 1, r, PRED, false);
-            ops::tdt(&mut cx.b, &format!("{l}.jin"), ts(0), tp, ctl, encp_t, Some(state), Some(xj), None, None)?;
+            ops::tdt(&mut cx.b, &format!("{l}.jin"), ts(0), tp, ctl, encp_t, Some(state), Some(xj), None, None, None)?;
             let lg = cx.act(&format!("{l}.logits"), 1, r, JOUT, false);
             let gs = GemvRowsSpec { WG_X: 256, SG: 64, RMAX: 8, ACT: 0, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: true, X_F32: true, W_I8: false, W_F32: true };
             ops::gemv(&mut cx.b, &format!("{l}.joint"), gs, GemvRowsPush { R: r, N: JOUT, K: PRED, ldx: PRED, ldy: JOUT, ldr: JOUT, alpha: 1.0 }, xj, joint, lg, Some(jb), None, None)?;
-            ops::tdt(&mut cx.b, &format!("{l}.adv"), ts(1), tp, ctl, lg, None, None, Some(emit), Some(ids))?;
+            if let Some(sl) = steplog {
+                ops::eltwise_at(&mut cx.b, &format!("{l}.log"), EltwiseSpec { OP: 30, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: r, cols: JOUT, is0: JOUT, is1: 1, os0: JOUT, os1: 1 }, lg, 0, sl, (s * r * JOUT) as u64 * 4)?;
+            }
+            ops::tdt(&mut cx.b, &format!("{l}.adv"), ts(1), tp, ctl, lg, None, None, Some(emit), Some(ids), forced)?;
             let newst = cx.act(&format!("{l}.new"), 1, 5 * r, PRED, false);
             predictor(&mut cx, r, ids, state, newst, &l)?;
-            ops::tdt(&mut cx.b, &format!("{l}.commit"), ts(2), tp, ctl, newst, None, Some(state), None, None)?;
+            ops::tdt(&mut cx.b, &format!("{l}.commit"), ts(2), tp, ctl, newst, None, Some(state), None, None, None)?;
         }
     }
     let prog = cx.b.finish(dev)?;
-    Ok(DecProgram { prog, slots, tb, ctl, state, emit, ids, cap })
+    Ok(DecProgram { prog, slots, tb, ctl, state, emit, ids, cap, forced, steplog, ldf })
 }
 
 /// One emitted token: id, encoder frame, duration (frames).
@@ -705,6 +734,8 @@ impl DecProgram {
     pub fn write_ctl(&self, dev: &mut Device, ctl: &[u32]) -> Result<(), Error> { self.prog.write(dev, self.ctl, 0, &bytesu(ctl)) }
     pub fn read_state(&self, dev: &mut Device) -> Result<Vec<f32>, Error> { Ok(f32s(&self.prog.read(dev, self.state, 0, (5 * self.slots * PRED) as u64 * 4)?)) }
     pub fn write_state(&self, dev: &mut Device, s: &[f32]) -> Result<(), Error> { self.prog.write(dev, self.state, 0, &bytes32(s)) }
+    pub fn write_forced(&self, dev: &mut Device, f: &[u32]) -> Result<(), Error> { self.prog.write(dev, self.forced.ok_or_else(|| Error::Plan("not a teach program".into()))?, 0, &bytesu(f)) }
+    pub fn read_steplog(&self, dev: &mut Device) -> Result<Vec<f32>, Error> { Ok(f32s(&self.prog.read(dev, self.steplog.ok_or_else(|| Error::Plan("not a teach program".into()))?, 0, (STEPS * self.slots * JOUT) as u64 * 4)?)) }
     pub fn read_emit(&self, dev: &mut Device) -> Result<Vec<u32>, Error> { Ok(u32s(&self.prog.read(dev, self.emit, 0, (self.slots * self.cap * 3) as u64 * 4)?)) }
     pub fn free(self, dev: &mut Device) { self.prog.free(dev); }
 }
@@ -718,6 +749,63 @@ pub fn preemphasis(x: &[f32]) -> Vec<f32> {
     y.push(x[0]);
     for t in 1..x.len() { let p = PREEMPH * x[t - 1]; y.push(x[t] - p); }
     y
+}
+
+/// The feature function on the host in f64 (T1: the device's f32 DFT GEMM carried 1.5x torch's FFT
+/// error at near-silent bins; an f64 radix-2 FFT costs ~0.1 ms of CPU per second of audio): preemphasis,
+/// centre zero padding, the 400-sample hann centred in 512, |rfft|^2, the extractor's f32 slaney filters,
+/// ln(x + 2^-24), per_feature normalisation in f64; rounded to f32 once. Returns ([frames, 128], frames, valid).
+pub fn features_host(x: &[f32]) -> (Vec<f32>, usize, usize) {
+    let n = NFFT as usize;
+    let nb = NB as usize;
+    let m = MELS as usize;
+    let (frames, valid) = mel_frames(x.len());
+    let mut y = Vec::with_capacity(x.len());
+    for t in 0..x.len() { y.push(if t == 0 { x[0] as f64 } else { x[t] as f64 - PREEMPH as f64 * x[t - 1] as f64 }); }
+    let off = (n - WINLEN) / 2;
+    let mut win = vec![0f64; n];
+    for i in 0..WINLEN { win[off + i] = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (WINLEN - 1) as f64).cos(); }
+    let fb = mel_filters();
+    let tw: Vec<(f64, f64)> = (0..n / 2).map(|k| { let a = -2.0 * std::f64::consts::PI * k as f64 / n as f64; (a.cos(), a.sin()) }).collect();
+    let bits = n.trailing_zeros();
+    let mut lm = vec![0f64; frames * m];
+    let (mut re, mut im, mut pw) = (vec![0f64; n], vec![0f64; n], vec![0f64; nb]);
+    for f in 0..frames {
+        for i in 0..n {
+            let s = (f * HOP as usize + i) as i64 - (n / 2) as i64;
+            let v = if s >= 0 && (s as usize) < y.len() { y[s as usize] * win[i] } else { 0.0 };
+            let j = (i as u32).reverse_bits() >> (32 - bits);
+            re[j as usize] = v; im[j as usize] = 0.0;
+        }
+        let mut len = 2;
+        while len <= n {
+            let step = n / len;
+            for st in (0..n).step_by(len) {
+                for k in 0..len / 2 {
+                    let (c, sn) = tw[k * step];
+                    let (a, b) = (st + k, st + k + len / 2);
+                    let (xr, xi) = (re[b] * c - im[b] * sn, re[b] * sn + im[b] * c);
+                    re[b] = re[a] - xr; im[b] = im[a] - xi;
+                    re[a] += xr; im[a] += xi;
+                }
+            }
+            len <<= 1;
+        }
+        for b in 0..nb { pw[b] = re[b] * re[b] + im[b] * im[b]; }
+        for c in 0..m {
+            let row = &fb[c * nb..(c + 1) * nb];
+            let mut acc = 0f64;
+            for b in 0..nb { acc += row[b] as f64 * pw[b]; }
+            lm[f * m + c] = (acc + LOG_GUARD as f64).ln();
+        }
+    }
+    let mut out = vec![0f32; frames * m];
+    for c in 0..m {
+        let mu = (0..valid).map(|t| lm[t * m + c]).sum::<f64>() / valid as f64;
+        let sd = if valid > 1 { ((0..valid).map(|t| { let d = lm[t * m + c] - mu; d * d }).sum::<f64>() / (valid as f64 - 1.0)).sqrt() } else { 0.0 } + NORM_EPS as f64;
+        for t in 0..valid { out[t * m + c] = ((lm[t * m + c] - mu) / sd) as f32; }
+    }
+    (out, frames, valid)
 }
 
 /// Mel frames (centre padding) and the valid ones.
@@ -830,14 +918,19 @@ pub struct Parakeet {
     pub force_att: Option<Attention>,
     /// T4 mutation control: swap these two slots' lengths on every encoder run
     pub swap: Option<(usize, usize)>,
-    /// stop the decode after this many decode runs (T5)
+    /// stop the decode after this many decode runs (T5); the decode state is then left in `snapshot`
     pub stop_after: Option<usize>,
+    pub snapshot: Option<(Vec<u32>, Vec<f32>)>,
+    /// continue a stopped decode from this state (control records, predictor planes) instead of priming
+    pub resume_from: Option<(Vec<u32>, Vec<f32>)>,
+    /// the shape of the last encoder run (slots, bucket, attention)
+    pub last: Option<(u32, u32, Attention)>,
 }
 
 impl Parakeet {
     pub fn new(dev: &mut Device, blob: &Blob, precision: Precision) -> Result<Parakeet, Error> {
         let weights = Weights::load(dev, blob, precision)?;
-        Ok(Parakeet { weights, feat: None, sub: BTreeMap::new(), enc: BTreeMap::new(), dec: BTreeMap::new(), slice_ms: SLICE_MS, acc: Acc::default(), force_att: None, swap: None, stop_after: None })
+        Ok(Parakeet { weights, feat: None, sub: BTreeMap::new(), enc: BTreeMap::new(), dec: BTreeMap::new(), slice_ms: SLICE_MS, acc: Acc::default(), force_att: None, swap: None, stop_after: None, snapshot: None, resume_from: None, last: None })
     }
 
 
@@ -863,25 +956,8 @@ impl Parakeet {
     }
 
     /// Normalised log-mel of a whole file [frames, 128] and (frames, valid).
-    pub fn features(&mut self, dev: &mut Device, samples: &[f32]) -> Result<(Vec<f32>, usize, usize), Error> {
-        let (frames, valid) = mel_frames(samples.len());
-        let y = preemphasis(samples);
-        if self.feat.is_none() { self.feat = Some((build_feat(dev, &self.weights)?, false)); }
-        let (p, cal) = self.feat.as_mut().unwrap();
-        let mut out = Vec::with_capacity(frames * MELS as usize);
-        let mut buf = vec![0f32; FC_SAMPLES as usize];
-        let mut f0 = 0usize;
-        while f0 < frames {
-            let s0 = (f0 * HOP as usize) as i64 - (NFFT / 2) as i64;
-            for (i, b) in buf.iter_mut().enumerate() { let s = s0 + i as i64; *b = if s >= 0 && (s as usize) < y.len() { y[s as usize] } else { 0.0 }; }
-            let (m, st) = p.run(dev, &buf, cal)?;
-            self.acc.add(&st);
-            let take = (frames - f0).min(FC as usize);
-            out.extend_from_slice(&m[..take * MELS as usize]);
-            f0 += take;
-        }
-        normalize(&mut out, frames, valid);
-        Ok((out, frames, valid))
+    pub fn features(&mut self, _dev: &mut Device, samples: &[f32]) -> Result<(Vec<f32>, usize, usize), Error> {
+        Ok(features_host(samples))
     }
 
     /// Subsampled encoder input of whole files side by side (file i in slot i of a `slots` program).
@@ -965,6 +1041,7 @@ impl Parakeet {
         let att = Attention::for_len(maxlen, self.force_att);
         let mut runs: Vec<Option<FileRun>> = sub_out.iter_mut().map(|s| s.take().map(|(x0, rows, len)| FileRun { enc_len: len, tokens: Vec::new(), consumed: 0, done: len == 0, x0, rows })).collect();
         self.encode(dev, slots, tb, att, &runs)?;
+        self.last = Some((slots, tb, att));
         self.decode(dev, slots, tb, att, &mut runs)?;
         let mut out = Vec::new();
         for &p in place {
@@ -1003,8 +1080,8 @@ impl Parakeet {
     fn dec_progs(&mut self, dev: &mut Device, slots: u32, tb: u32, att: Attention) -> Result<(), Error> {
         if !self.dec.contains_key(&(slots, tb, att)) {
             let encp = &self.enc.get(&(slots, tb, att)).ok_or_else(|| Error::Plan("decode without its encoder".into()))?.2;
-            let step = build_decoder(dev, &self.weights, slots, tb, encp, false)?;
-            let prime = build_decoder(dev, &self.weights, slots, tb, encp, true)?;
+            let step = build_decoder(dev, &self.weights, slots, tb, encp, DecMode::Step)?;
+            let prime = build_decoder(dev, &self.weights, slots, tb, encp, DecMode::Prime)?;
             self.dec.insert((slots, tb, att), (step, prime, false, false));
         }
         Ok(())
@@ -1016,6 +1093,37 @@ impl Parakeet {
         let slice = self.slice_ms;
         let stop = self.stop_after;
         let (step, prime, cal_s, cal_p) = self.dec.get_mut(&(slots, tb, att)).unwrap();
+        if let Some((ctl0, st0)) = self.resume_from.take() {
+            step.write_state(dev, &st0)?;
+            step.write_ctl(dev, &ctl0)?;
+            for (i, r) in runs.iter_mut().enumerate() {
+                if let Some(r) = r { r.consumed = ctl0[i * CTL + 3]; r.done = ctl0[i * CTL + 2] != 0; }
+            }
+        } else {
+            let mut ctl = Self::fresh_ctl(slots, runs);
+            prime.write_ctl(dev, &ctl)?;
+            prime.prog.write(dev, prime.ids, 0, &bytesu(&vec![BLANK; slots as usize]))?;
+            prime.write_state(dev, &vec![0f32; (5 * slots * PRED) as usize])?;
+            let st = Self::run_prog(&mut prime.prog, dev, cal_p, slice)?;
+            self.acc.add(&st);
+            let s0 = prime.read_state(dev)?;
+            step.write_state(dev, &s0)?;
+            for c in ctl.chunks_mut(CTL) { c[6] = 0; }
+            step.write_ctl(dev, &ctl)?;
+        }
+        let mut nrun = 0usize;
+        loop {
+            if runs.iter().all(|r| r.as_ref().map(|r| r.done).unwrap_or(true)) { break; }
+            if stop.is_some_and(|k| nrun >= k) { self.snapshot = Some((step.read_ctl(dev)?, step.read_state(dev)?)); break; }
+            let st = Self::run_prog(&mut step.prog, dev, cal_s, slice)?;
+            self.acc.add(&st);
+            nrun += 1;
+            Self::collect(step, dev, runs)?;
+        }
+        Ok(())
+    }
+
+    fn fresh_ctl(slots: u32, runs: &[Option<FileRun>]) -> Vec<u32> {
         let mut ctl = vec![0u32; slots as usize * CTL];
         for (i, r) in runs.iter().enumerate() {
             let c = &mut ctl[i * CTL..(i + 1) * CTL];
@@ -1023,25 +1131,83 @@ impl Parakeet {
             c[6] = 1;
             match r { Some(r) => { c[1] = r.enc_len; c[2] = r.done as u32; } None => { c[2] = 1; } }
         }
+        ctl
+    }
+
+    /// The last encoder run's joint projection of one slot, `rows` rows (T4 compares these bits).
+    pub fn last_encp(&self, dev: &mut Device, slot: u32, rows: u32) -> Result<Vec<f32>, Error> {
+        let (slots, tb, att) = self.last.ok_or_else(|| Error::Plan("no encoder run yet".into()))?;
+        if slot >= slots || rows > tb { return Err(Error::Input("slot / rows".into())); }
+        let b = &self.enc[&(slots, tb, att)].2;
+        Ok(f32s(&dev.download(b, (slot * tb * PRED) as u64 * 4, (rows * PRED) as u64 * 4)?))
+    }
+
+    /// T1 taps of one file through the features, the subsampling and a tapped encoder (one slot):
+    /// (normalised features [frames, 128], subsampling out [rows, 1024], named encoder taps [len, cols],
+    /// encp [len, 640], encoder length).
+    pub fn forward_taps(&mut self, dev: &mut Device, samples: &[f32], taps: &[&str]) -> Result<(Vec<f32>, Vec<f32>, BTreeMap<String, Vec<f32>>, Vec<f32>, u32), Error> {
+        let (feat, frames, valid) = self.features(dev, samples)?;
+        let sub = self.subsample(dev, &[(&feat, frames, valid)], 1)?.remove(0);
+        let tb = Self::bucket(sub.1);
+        let att = Attention::for_len(sub.2, self.force_att);
+        let encp = dev.alloc(Residence::Gtt, (tb * PRED) as u64 * 4)?;
+        let mut p = build_encoder(dev, &self.weights, 1, tb, att, &encp, taps)?;
+        p.write_inputs(dev, &[Some((&sub.0, sub.2))], None)?;
+        let st = p.prog.calibrate(dev, self.slice_ms)?;
+        self.acc.add(&st);
+        let mut out = BTreeMap::new();
+        for t in p.taps.clone() { out.insert(t.name.clone(), p.tap(dev, &t.name, 0, sub.1)?); }
+        let e = f32s(&dev.download(&encp, 0, (sub.1 * PRED) as u64 * 4)?);
+        p.free(dev);
+        dev.free(encp);
+        Ok((feat, sub.0, out, e, sub.2))
+    }
+
+    /// T2: the decoder forced along a reference trace [(frame, token, duration)] of one file; per step
+    /// the device's own (token argmax, duration argmax) and its joint logits [8198].
+    pub fn teacher(&mut self, dev: &mut Device, samples: &[f32], trace: &[(u32, u32, u32)]) -> Result<Vec<(u32, u32, Vec<f32>)>, Error> {
+        let (feat, frames, valid) = self.features(dev, samples)?;
+        let sub = self.subsample(dev, &[(&feat, frames, valid)], 1)?.remove(0);
+        let tb = Self::bucket(sub.1);
+        let att = Attention::for_len(sub.2, self.force_att);
+        let runs = vec![Some(FileRun { enc_len: sub.2, tokens: Vec::new(), consumed: 0, done: false, x0: sub.0, rows: sub.1 })];
+        self.encode(dev, 1, tb, att, &runs)?;
+        self.dec_progs(dev, 1, tb, att)?;
+        let encp = &self.enc[&(1, tb, att)].2;
+        let mut tp = build_decoder(dev, &self.weights, 1, tb, encp, DecMode::Teach { maxf: trace.len() as u32 })?;
+        let slice = self.slice_ms;
+        let (_, prime, _, cal_p) = self.dec.get_mut(&(1, tb, att)).unwrap();
+        let ctl = Self::fresh_ctl(1, &runs);
         prime.write_ctl(dev, &ctl)?;
-        prime.prog.write(dev, prime.ids, 0, &bytesu(&vec![BLANK; slots as usize]))?;
-        prime.write_state(dev, &vec![0f32; (5 * slots * PRED) as usize])?;
+        prime.prog.write(dev, prime.ids, 0, &bytesu(&[BLANK]))?;
+        prime.write_state(dev, &vec![0f32; (5 * PRED) as usize])?;
         let st = Self::run_prog(&mut prime.prog, dev, cal_p, slice)?;
         self.acc.add(&st);
         let s0 = prime.read_state(dev)?;
-        step.write_state(dev, &s0)?;
-        for c in ctl.chunks_mut(CTL) { c[6] = 0; }
-        step.write_ctl(dev, &ctl)?;
-        let mut nrun = 0usize;
-        loop {
-            if runs.iter().all(|r| r.as_ref().map(|r| r.done).unwrap_or(true)) { break; }
-            if stop.is_some_and(|k| nrun >= k) { break; }
-            let st = Self::run_prog(&mut step.prog, dev, cal_s, slice)?;
+        tp.write_state(dev, &s0)?;
+        let mut c = ctl.clone();
+        c[6] = 0;
+        c[0] = trace.first().map(|t| t.0).unwrap_or(0);
+        tp.write_ctl(dev, &c)?;
+        let mut f = vec![trace.len() as u32];
+        for &(t, k, d) in trace { f.extend_from_slice(&[t, k, d]); }
+        tp.write_forced(dev, &f)?;
+        let mut out = Vec::new();
+        let mut cal = false;
+        while out.len() < trace.len() {
+            let st = Self::run_prog(&mut tp.prog, dev, &mut cal, slice)?;
             self.acc.add(&st);
-            nrun += 1;
-            Self::collect(step, dev, runs)?;
+            let em = tp.read_emit(dev)?;
+            let lg = tp.read_steplog(dev)?;
+            for s in 0..STEPS as usize {
+                if out.len() >= trace.len() { break; }
+                let e = (s * 3) as usize;
+                if em[e + 2] as usize != out.len() { return Err(Error::Plan(format!("teacher step {} read as {}", out.len(), em[e + 2]))); }
+                out.push((em[e], em[e + 1], lg[s * JOUT as usize..(s + 1) * JOUT as usize].to_vec()));
+            }
         }
-        Ok(())
+        tp.free(dev);
+        Ok(out)
     }
 
     fn collect(step: &DecProgram, dev: &mut Device, runs: &mut [Option<FileRun>]) -> Result<(), Error> {
