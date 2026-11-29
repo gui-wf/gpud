@@ -282,7 +282,7 @@ fn whisper(args: &[String]) -> Result<(), Error> {
     let skip: usize = arg(args, "--skip").and_then(|s| s.parse().ok()).unwrap_or(0);
     wins = wins.into_iter().skip(skip).collect();
     if let Some(n) = arg(args, "--first").and_then(|s| s.parse::<usize>().ok()) { wins.truncate(n); }
-    let kern = match arg(args, "--dec").as_deref() { Some("k1blk") => DecKernel::Blk, _ => DecKernel::Gemv };
+    let kern = match arg(args, "--dec").as_deref() { Some("k1blk") => DecKernel::Blk, Some("k3") => DecKernel::Gemv, None => spirivia_infer::models::whisper::DEFAULT_DEC, Some(k) => return Err(Error::Input(format!("--dec {k} (k3 or k1blk)"))) };
     let validate = args.iter().any(|a| a == "--validate");
     let mut dev = Device::open(DeviceOptions { validation: validate, cache_dir: Some(cache.join("pipelines")) })?;
     let mut w = Whisper::load(&mut dev, &model, &cache, kern)?;

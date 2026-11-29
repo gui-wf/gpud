@@ -68,7 +68,7 @@ fn r068() -> (Vec<f32>, Vec<(usize, usize)>) {
 fn direct(pcm: &[f32], wins: &[(usize, usize)]) -> Vec<(Vec<u32>, u32)> {
     use spirivia_infer::models::whisper::*;
     let mut dev = open();
-    let mut w = Whisper::load(&mut dev, &env("SPIRIVIA_WHISPER_MODEL"), &env("SPIRIVIA_WHISPER_CACHE"), DecKernel::Gemv).unwrap();
+    let mut w = Whisper::load(&mut dev, &env("SPIRIVIA_WHISPER_MODEL"), &env("SPIRIVIA_WHISPER_CACHE"), spirivia_infer::models::whisper::DEFAULT_DEC).unwrap();
     let mut out = Vec::new();
     w.transcribe(&mut dev, pcm, wins, Lang::Token(50267), &Decode::whisperx_default(), |_, o| out.push((o.tokens, o.score.to_bits()))).unwrap();
     assert_no_validation_messages(&dev);

@@ -66,6 +66,10 @@ pub const ENC_TAPS: [usize; 9] = [0, 1, 2, 4, 8, 16, 24, 31, 32];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecKernel { Gemv, Blk }
 
+/// The default, by T8 (verdict run, MEASURED, 5 interleaved rounds on 068's 15 windows): k1blk
+/// 3.61 CPU-s / 55.8 GPU-s against k3 4.29 / 59.9, tokens identical on 75 of 75 windows.
+pub const DEFAULT_DEC: DecKernel = DecKernel::Blk;
+
 impl DecKernel {
     pub fn name(self) -> &'static str { match self { DecKernel::Gemv => "k3", DecKernel::Blk => "k1blk" } }
 }

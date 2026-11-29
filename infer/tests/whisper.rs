@@ -57,7 +57,7 @@ fn stats(a: &[f32], b: &[f32]) -> (f64, f64) {
 #[ignore]
 fn t1_encoder_golden() {
     let mut dev = open();
-    let w = load(&mut dev, DecKernel::Gemv);
+    let w = load(&mut dev, spirivia_infer::models::whisper::DEFAULT_DEC);
     let mut first_fail: Option<String> = None;
     let mut pooled: std::collections::BTreeMap<usize, (f64, f64, f64, f64, usize)> = Default::default();
     for gi in [0usize, 3, 14] {
@@ -114,7 +114,7 @@ fn e_pcm(e: &EncProg) -> spirivia_infer::plan::T { e.pcm_tensor() }
 #[ignore]
 fn t2_teacher_forced() {
     let mut dev = open();
-    let mut w = load(&mut dev, DecKernel::Gemv);
+    let mut w = load(&mut dev, spirivia_infer::models::whisper::DEFAULT_DEC);
     for gi in [0usize, 3, 14] {
         let g = Golden::open(gi);
         let pcm = g.f32("pcm");
@@ -170,7 +170,7 @@ fn run(w: &mut Whisper, dev: &mut Device, pcm: &[f32], wins: &[(usize, usize)]) 
 #[ignore]
 fn t4_alone_equals_beside() {
     let mut dev = open();
-    let mut w = load(&mut dev, DecKernel::Gemv);
+    let mut w = load(&mut dev, spirivia_infer::models::whisper::DEFAULT_DEC);
     let (pcm, wins) = r068();
     let pick = [wins[1], wins[5], wins[9]];
     let alone: Vec<_> = pick.iter().map(|&x| run(&mut w, &mut dev, &pcm, &[x])[0].clone()).collect();
@@ -219,7 +219,7 @@ fn t5_resume_rerun_cache() {
     let pdir = std::env::temp_dir().join(format!("spirivia-whisper-t5-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&pdir);
     let mut dev = open_cached(&pdir);
-    let mut w = load(&mut dev, DecKernel::Gemv);
+    let mut w = load(&mut dev, spirivia_infer::models::whisper::DEFAULT_DEC);
     let straight = run(&mut w, &mut dev, &pcm, wins);
     let rerun = run(&mut w, &mut dev, &pcm, wins);
     assert_eq!(straight, rerun, "rerun");
@@ -229,7 +229,7 @@ fn t5_resume_rerun_cache() {
     let mut resumed = Vec::new();
     for part in [&wins[..3], &wins[3..]] {
         let mut dev = open_cached(&pdir);
-        let mut w = load(&mut dev, DecKernel::Gemv);
+        let mut w = load(&mut dev, spirivia_infer::models::whisper::DEFAULT_DEC);
         resumed.extend(run(&mut w, &mut dev, &pcm, part));
         assert_no_validation_messages(&dev);
         w.free(&mut dev);
@@ -237,7 +237,7 @@ fn t5_resume_rerun_cache() {
     assert_eq!(straight, resumed, "resume after a restart");
     // pipeline binaries: a fresh compile (no cache) gives the same bits as the cache hit
     let mut dev = open();
-    let mut w = load(&mut dev, DecKernel::Gemv);
+    let mut w = load(&mut dev, spirivia_infer::models::whisper::DEFAULT_DEC);
     let fresh = run(&mut w, &mut dev, &pcm, wins);
     assert_eq!(straight, fresh, "fresh compile vs cache hit");
     assert_no_validation_messages(&dev);
@@ -253,7 +253,7 @@ fn t5_resume_rerun_cache() {
 #[ignore]
 fn t4_sampling_is_keyed_not_positional() {
     let mut dev = open();
-    let mut w = load(&mut dev, DecKernel::Gemv);
+    let mut w = load(&mut dev, spirivia_infer::models::whisper::DEFAULT_DEC);
     let (pcm, wins) = r068();
     let opts = Decode::with_fallback();
     let prompt = [SOT, 50267, TRANSCRIBE, NO_TIMESTAMPS];
@@ -286,7 +286,7 @@ fn t4_stream_equals_transcribe() {
     let (pcm, wins) = r068();
     let wins = &wins[..10];
     let mut dev = open();
-    let mut w = load(&mut dev, DecKernel::Gemv);
+    let mut w = load(&mut dev, spirivia_infer::models::whisper::DEFAULT_DEC);
     let want = run(&mut w, &mut dev, &pcm, wins);
     let opts = Decode::whisperx_default();
     let mut s = w.stream(&opts).unwrap();

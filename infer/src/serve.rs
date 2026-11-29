@@ -52,6 +52,8 @@ pub const NEMOTRON: &str = "nemotron-3-diarization";
 pub const GRANITE: &str = "granite-embedding-107m";
 /// Frames larger than this are refused (an hour of audio is 230 MB).
 const MAX_FRAME: usize = 1 << 30;
+/// Pause before a request whose run met the slice ceiling is retried.
+const SLICE_RETRY_S: u64 = 2;
 
 // ----------------------------------------------------------------------------------------- config
 
@@ -546,7 +548,7 @@ impl DeviceState {
         let dev = &mut self.dev;
         let t0 = Instant::now();
         let l = match model {
-            WHISPER => Loaded::Whisper(Box::new(whisper::Whisper::load(dev, &need(&m.whisper_dir, "whisper_dir")?, &need(&m.whisper_cache, "whisper_cache")?, whisper::DecKernel::Gemv)?)),
+            WHISPER => Loaded::Whisper(Box::new(whisper::Whisper::load(dev, &need(&m.whisper_dir, "whisper_dir")?, &need(&m.whisper_cache, "whisper_cache")?, whisper::DEFAULT_DEC)?)),
             PARAKEET => {
                 let b = blob::Blob::open(&need(&m.parakeet_blob, "parakeet_blob")?)?;
                 let v = m.parakeet_tokenizer.as_ref().map(|t| parakeet::Vocab::load(t)).transpose()?;
@@ -960,6 +962,17 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
         let ran = match st.unit() {
             Ok(r) => r,
             Err(Error::DeviceLost) => return lost(&mut st),
+            // A submission measured over the 50 ms ceiling: the run stopped at that slice (no larger
+            // slice is ever submitted). On this shared APU the timestamps include time the queue was
+            // preempted by other contexts and clock dips (verdict run: 3 of 26 lab jobs hit 56-60 ms on
+            // slices calibrated at <= 4 ms), so it is the GPU's contention, not the request's input: the
+            // requests are told busy and retry after a pause (the client retries by window).
+            Err(Error::SliceBudget(m)) => {
+                eprintln!("spirivia-gpud: slice over budget: {m}");
+                let reqs: Vec<u64> = st.reqs.keys().copied().collect();
+                for r in reqs { st.fail_req(r, Fail::Busy { retry_after_s: SLICE_RETRY_S, why: format!("slice over budget: {m}") }); }
+                true
+            }
             Err(e) => {
                 // a unit failed: every request with work in that unit's model is told; the device stays
                 eprintln!("spirivia-gpud: {e}");
@@ -1067,7 +1080,7 @@ fn handle(mut s: UnixStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> std
 
 /// Each model's one plan (precision, decoder kernel): part of the identity.
 pub fn plans() -> Value {
-    json!({WHISPER: "f16 dec=k3", PARAKEET: parakeet::Precision::F32FmaTree.name(), W2V: w2v::Precision::F32Split.name(),
+    json!({WHISPER: format!("f16 dec={}", whisper::DEFAULT_DEC.name()), PARAKEET: parakeet::Precision::F32FmaTree.name(), W2V: w2v::Precision::F32Split.name(),
         RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name()})
 }
 
