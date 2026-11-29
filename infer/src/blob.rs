@@ -40,6 +40,13 @@ pub struct Entry {
 }
 
 /// f16 bits of every value, round to nearest even.
+/// The K1 split pair of f32 values: hi = f16(x), lo = f16((x - hi) * 2^11) (the B_SPLIT layout).
+pub fn split_f16(v: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    let hi: Vec<f32> = v.iter().map(|x| half::f16::from_f32(*x).to_f32()).collect();
+    let lo = v.iter().zip(&hi).map(|(x, h)| half::f16::from_f32((x - h) * 2048.0).to_f32()).collect();
+    (hi, lo)
+}
+
 pub fn to_f16(v: &[f32]) -> Vec<u16> { v.iter().map(|x| half::f16::from_f32(*x).to_bits()).collect() }
 
 /// The K1 `B_TILED` layout of an n x k row-major f16 matrix: tile (nt, kt) at ((nt * KT) + kt) * 256,
@@ -169,6 +176,58 @@ pub fn write(path: &Path, tensors: &[(String, Vec<u64>, Vec<f32>)], rule: impl F
     }
     std::fs::rename(&tmp, path)?;
     Ok(entries)
+}
+
+/// `write` one tensor at a time: each tensor's bytes go to a side file as it is added (peak memory one
+/// tensor, not the checkpoint); `finish` writes the same layout `write` does (index, then the data).
+pub struct StreamWriter { path: std::path::PathBuf, data: std::io::BufWriter<std::fs::File>, data_path: std::path::PathBuf, entries: Vec<Entry>, off: u64 }
+
+impl StreamWriter {
+    pub fn new(path: &Path) -> Result<StreamWriter, Error> {
+        let data_path = path.with_extension("data.tmp");
+        Ok(StreamWriter { path: path.to_path_buf(), data: std::io::BufWriter::new(std::fs::File::create(&data_path)?), data_path, entries: Vec::new(), off: 0 })
+    }
+    pub fn add(&mut self, name: &str, shape: &[u64], v: &[f32], f: Format) -> Result<(), Error> {
+        use std::io::Write;
+        let n: u64 = shape.iter().product();
+        if n as usize != v.len() { return Err(Error::Blob(format!("{name}: shape {shape:?} but {} values", v.len()))); }
+        let (bytes, so) = pack_bytes(f, shape, v)?;
+        self.entries.push(Entry { name: name.to_string(), format: f, shape: shape.to_vec(), offset: self.off, len: bytes.len() as u64, scale_offset: so, hash: *blake3::hash(&bytes).as_bytes() });
+        self.data.write_all(&bytes)?;
+        let pad = (bytes.len() as u64).div_ceil(ALIGN) * ALIGN - bytes.len() as u64;
+        self.data.write_all(&vec![0u8; pad as usize])?;
+        self.off += bytes.len() as u64 + pad;
+        Ok(())
+    }
+    pub fn finish(mut self) -> Result<Vec<Entry>, Error> {
+        use std::io::Write;
+        self.data.flush()?;
+        drop(self.data);
+        let index = serde_json::Value::Array(self.entries.iter().map(|e| serde_json::json!({
+            "name": e.name, "format": e.format.tag(), "shape": e.shape, "offset": e.offset, "len": e.len,
+            "scale_offset": e.scale_offset, "hash": blake3::Hash::from(e.hash).to_hex().to_string(),
+        })).collect());
+        let ib = serde_json::to_vec(&index).map_err(|e| Error::Blob(e.to_string()))?;
+        let mut head = Vec::new();
+        head.extend_from_slice(MAGIC);
+        head.extend_from_slice(&PACK_REV.to_le_bytes());
+        head.extend_from_slice(&0u32.to_le_bytes());
+        head.extend_from_slice(&(ib.len() as u64).to_le_bytes());
+        head.extend_from_slice(blake3::hash(&ib).as_bytes());
+        head.extend_from_slice(&ib);
+        let data_start = (head.len() as u64).div_ceil(ALIGN) * ALIGN;
+        head.resize(data_start as usize, 0);
+        let tmp = self.path.with_extension("tmp");
+        {
+            let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+            f.write_all(&head)?;
+            std::io::copy(&mut std::fs::File::open(&self.data_path)?, &mut f)?;
+            f.flush()?;
+        }
+        std::fs::remove_file(&self.data_path)?;
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(self.entries)
+    }
 }
 
 /// An opened blob (mmap). Entries are verified against their hashes on demand.

@@ -205,7 +205,7 @@ fn k1_gemm_wmma_against_oracle_rowmajor_and_tiled() {
             // the workgroup-blocked variant: the same coopMatMulAdd sequence as PARTS = 1
             if parts == 1 {
                 for (wm, wn, sgm, sgn, ks) in [(2u32, 2u32, 2u32, 2u32, 2u32), (4, 2, 2, 2, 2), (2, 4, 2, 2, 2), (2, 2, 4, 1, 2), (2, 2, 2, 2, 4), (2, 2, 4, 2, 1), (2, 2, 4, 2, 4)] {
-                    let sp = GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: false, RES_F32: false, KSTEPS: ks };
+                    let sp = GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: false, RES_F32: false, KSTEPS: ks, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false };
                     let v = run_gemm(&mut dev, GemmKernel::WmmaBlk(sp), c, &a, &w, &bias, &res, false, false);
                     check(&format!("k1blk case{ci} {wm}x{wn} sg{sgm}x{sgn} ks{ks}"), &v, &r, &bd);
                     assert!(rm.iter().zip(&v).all(|(x, y)| x.to_bits() == y.to_bits()), "blocked {wm}x{wn} sg{sgm}x{sgn} != K1 p1 (case {ci})");
@@ -268,7 +268,7 @@ fn run_gemv(dev: &mut spirivia_infer::vk::Device, rows: usize, n: usize, k: usiz
     let tw = b.tensor("w", Kind::Weight, (n * k * if i8w { 1 } else { 2 }) as u64);
     let ty = b.tensor("y", Kind::Output, (rows * n * 4) as u64);
     let ts = i8w.then(|| b.tensor("scale", Kind::Weight, (n * 4) as u64));
-    let s = GemvRowsSpec { WG_X: 128, SG: 64, RMAX: rmax, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: i8w };
+    let s = GemvRowsSpec { W_F32: false, WG_X: 128, SG: 64, RMAX: rmax, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: i8w };
     let p = GemvRowsPush { R: rows as u32, N: n as u32, K: k as u32, ldx: k as u32, ldy: n as u32, ldr: 0, alpha: 1.0 };
     ops::gemv(&mut b, "gemv", s, p, tx, tw, ty, None, None, ts).unwrap();
     let (q, sc) = blob::quant_i8_rows(n, k, w);
@@ -335,7 +335,7 @@ fn gemm_split_dispatches_equal_unsplit_columns() {
     let mut dev = open();
     let big = GemmCase { m: 8, n: 51866, k: 1280, batch: 1, act: o::ACT_NONE, bias: true, res: false, res_first: false, alpha: 1.0 };
     let (a, w, bias, res) = gemm_inputs(&big, 123, false);
-    let blk = GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 1, SGN: 4, ACT: 0, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, KSTEPS: 2 });
+    let blk = GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 1, SGN: 4, ACT: 0, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false });
     for kern in [blk, GemmKernel::Fma(fma_spec(&big, 1, false))] {
         // the plan must have split it
         let mut b = Builder::new();

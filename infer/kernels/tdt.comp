@@ -1,0 +1,113 @@
+#version 460
+// K14 tdt: the control half of TDT greedy decoding (NeMo's label-looping greedy, tdt_label_looping.py
+// torch_impl), resident on the device so a program can run many decode steps per submission. Per row
+// (one file or window) a control record of 16 u32 at state[r * 16]:
+//   0 t (frame index), 1 len (valid encoder frames), 2 done, 3 emitted (total), 4 last_ts (last
+//   non-blank emission frame, 0xffffffff none), 5 run (consecutive emissions at last_ts), 6 flag (this
+//   step emitted: commit the predictor), 7 token, 8 dur, 9 steps (joint evaluations), 10 overflow.
+//   0 JOINT_IN  x[r, c] = relu(encp[(r * Tb + min(t, len - 1)) * W + c] + g[r, c]); 0 for done rows.
+//   1 ADVANCE   one workgroup per row: token = argmax of logits[r, 0..V) (ties: lowest id), duration =
+//               argmax of logits[r, V..V + NDUR) (ties: lowest), blank with duration 0 -> 1; a non-blank
+//               is emitted at (token, t, dur) into the ring emit[(r * CAP + n % CAP) * 3]; t += dur;
+//               max-symbols rule (NeMo force_blank_mask): after MAXSYM emissions at one frame, t += 1;
+//               done = t >= len. ids[r] = token (the predictor is evaluated speculatively on it).
+//   2 COMMIT    dst[i] = src[i] for rows whose flag is set (i over n elements, row = (i / W) % R).
+// Durations are the indices 0..NDUR-1 (the checkpoint's [0, 1, 2, 3, 4], checked at pack time).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const uint BLANK = 8192;
+layout(constant_id = 2) const uint NDUR = 5;
+layout(constant_id = 3) const uint MAXSYM = 10;
+
+layout(std430, binding = 0) buffer BufState { uint st[]; };
+layout(std430, binding = 1) readonly buffer BufA { float a[]; };
+layout(std430, binding = 2) readonly buffer BufB { float bv[]; };
+layout(std430, binding = 3) writeonly buffer BufO { float o[]; };
+layout(std430, binding = 4) writeonly buffer BufEmit { uint emit[]; };
+layout(std430, binding = 5) writeonly buffer BufIds { uint ids[]; };
+
+layout(push_constant) uniform Push { uint R; uint W; uint V; uint ld; uint Tb; uint CAP; uint n; } p;
+
+shared float sv[256];
+shared uint si[256];
+
+// argmax over a[base + j], j < cnt, first index on ties, fixed tree
+uint argmax_row(uint base, uint cnt, uint tid) {
+    float bvv = F_NINF;
+    uint bi = 0xffffffffu;
+    for (uint j = tid; j < cnt; j += 256u) {
+        float x = a[base + j];
+        if (x > bvv || bi == 0xffffffffu) { bvv = x; bi = j; }
+    }
+    sv[tid] = bvv; si[tid] = bi;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float x = sv[tid + s]; uint xi = si[tid + s];
+            if (xi != 0xffffffffu && (si[tid] == 0xffffffffu || x > sv[tid] || (x == sv[tid] && xi < si[tid]))) { sv[tid] = x; si[tid] = xi; }
+        }
+        barrier();
+    }
+    uint r = si[0];
+    barrier();
+    return r;
+}
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u;
+    if (MODE == 0u) {
+        if (gid >= p.R * p.W) return;
+        const uint r = gid / p.W, c = gid % p.W;
+        const uint sb = r * 16u;
+        if (st[sb + 2u] != 0u || st[sb + 1u] == 0u) { o[gid] = 0.0; return; }
+        const uint te = min(st[sb], st[sb + 1u] - 1u);
+        precise float x = a[(r * p.Tb + te) * p.W + c] + bv[gid];
+        o[gid] = max(x, 0.0);
+        return;
+    }
+    if (MODE == 2u) {
+        if (gid >= p.n) return;
+        const uint r = (gid / p.W) % p.R;
+        if (st[r * 16u + 6u] != 0u) o[gid] = a[gid];
+        return;
+    }
+    // ADVANCE
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (r >= p.R) return;
+    const uint sb = r * 16u;
+    const uint k = argmax_row(r * p.ld, p.V, tid);
+    uint d = argmax_row(r * p.ld + p.V, NDUR, tid);
+    if (tid != 0u) return;
+    if (st[sb + 2u] != 0u || st[sb] >= st[sb + 1u]) {
+        st[sb + 2u] = 1u;
+        st[sb + 6u] = 0u;
+        ids[r] = BLANK;
+        return;
+    }
+    const uint t = st[sb];
+    if (k == BLANK && d == 0u) d = 1u;
+    uint tn = t + d;
+    st[sb + 9u] += 1u;
+    if (k != BLANK) {
+        const uint n = st[sb + 3u];
+        const uint e = (r * p.CAP + n % p.CAP) * 3u;
+        emit[e] = k; emit[e + 1u] = t; emit[e + 2u] = d;
+        st[sb + 3u] = n + 1u;
+        const uint run = st[sb + 4u] == t ? st[sb + 5u] + 1u : 1u;
+        st[sb + 5u] = run;
+        st[sb + 4u] = t;
+        st[sb + 6u] = 1u;
+        if (run >= MAXSYM && t == tn) tn += 1u;
+    } else {
+        st[sb + 6u] = 0u;
+    }
+    st[sb] = tn;
+    st[sb + 7u] = k;
+    st[sb + 8u] = d;
+    st[sb + 2u] = tn >= st[sb + 1u] ? 1u : 0u;
+    ids[r] = k;
+}

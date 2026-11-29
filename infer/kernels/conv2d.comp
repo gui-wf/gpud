@@ -15,10 +15,13 @@ layout(constant_id = 3) const bool HAS_RES = false;
 layout(constant_id = 4) const bool RES_FIRST = false;
 layout(constant_id = 5) const bool IN_F32 = false;
 layout(constant_id = 6) const bool OUT_F32 = false;
+layout(constant_id = 7) const bool W_F32 = false;   // f32 weights (the f32-grade plans)
 
 layout(std430, binding = 0) readonly buffer BufI16 { float16_t x16[]; };
 layout(std430, binding = 0) readonly buffer BufI32 { float x32[]; };
 layout(std430, binding = 1) readonly buffer BufW { float16_t w[]; };
+layout(std430, binding = 1) readonly buffer BufW32 { float w32[]; };
+float ldw(uint i) { return W_F32 ? w32[i] : float(w[i]); }
 layout(std430, binding = 2) writeonly buffer BufO16 { float16_t o16[]; };
 layout(std430, binding = 2) writeonly buffer BufO32 { float o32[]; };
 layout(std430, binding = 3) readonly buffer BufBias { float bias[]; };
@@ -60,7 +63,7 @@ void main() {
     for (uint ci = 0u; ci < cig; ++ci) {
         for (uint ky = 0u; ky < p.KH; ++ky) {
             for (uint kx = 0u; kx < p.KW; ++kx) {
-                float wv = float(w[((co * cig + ci) * p.KH + ky) * p.KW + kx]);
+                float wv = ldw(((co * cig + ci) * p.KH + ky) * p.KW + kx);
                 s = fma(wv, xin(b, g * cig + ci, int(y * p.SY + ky) - p.PY, int(x * p.SX + kx) - p.PX), s);
             }
         }

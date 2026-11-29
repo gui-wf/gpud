@@ -19,11 +19,13 @@ layout(constant_id = 7) const bool OUT_F32 = false;
 layout(constant_id = 8) const bool RES_F32 = false;
 layout(constant_id = 9) const bool X_F32 = false;
 layout(constant_id = 10) const bool W_I8 = false;
+layout(constant_id = 11) const bool W_F32 = false;   // f32 weights, K % 4 == 0
 
 layout(std430, binding = 0) readonly buffer BufX16 { float16_t x16[]; };
 layout(std430, binding = 0) readonly buffer BufX32 { float x32[]; };
 layout(std430, binding = 1) readonly buffer BufW16 { float16_t w16[]; };
 layout(std430, binding = 1) readonly buffer BufW4 { uvec4 w4[]; };
+layout(std430, binding = 1) readonly buffer BufW4F { vec4 w4f[]; };
 layout(std430, binding = 2) writeonly buffer BufY16 { float16_t y16[]; };
 layout(std430, binding = 2) writeonly buffer BufY32 { float y32[]; };
 layout(std430, binding = 3) readonly buffer BufBias { float bias[]; };
@@ -53,7 +55,20 @@ void main() {
     float acc[RMAX];
     [[unroll]] for (uint r = 0u; r < RMAX; ++r) acc[r] = 0.0;
 
-    if (W_I8) {
+    if (W_F32) {
+        const uint K4 = p.K / 4u;
+        for (uint c = lane; c < K4; c += SG) {
+            vec4 wv = w4f[(n * p.K) / 4u + c];
+            float wl[4] = float[4](wv.x, wv.y, wv.z, wv.w);
+            [[unroll]] for (uint r = 0u; r < RMAX; ++r) {
+                if (r < p.R) {
+                    float s = acc[r];
+                    [[unroll]] for (uint t = 0u; t < 4u; ++t) s = fma(xval(r, c * 4u + t), wl[t], s);
+                    acc[r] = s;
+                }
+            }
+        }
+    } else if (W_I8) {
         // K % 16 == 0 (checked by the planner): 16 int8 weights per lane per step.
         const uint K16 = p.K / 16u;
         for (uint c = lane; c < K16; c += SG) {
