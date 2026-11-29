@@ -231,7 +231,7 @@ fn kernel(pr: Precision, act: u32, bias: bool, res: bool, m: u32, n: u32, k: u32
             let direct = m % 64 == 0 && n % 64 == 0;
             GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: true, RES_F32: true, KSTEPS: 1, A_SPLIT: true, B_SPLIT: true, DIRECT_C: direct, EPI8: false, A_CONV: false })
         }
-        Precision::F32Fma | Precision::F32FmaTiled => GemmKernel::Fma(GemmFmaSpec { TM: 4, TN: 4, PARTS: if pr == Precision::F32FmaTiled { k.div_ceil(16) } else { 1 }, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: true, RES_F32: true, A_F32: true, B_F32: true }),
+        Precision::F32Fma | Precision::F32FmaTiled => GemmKernel::Fma(GemmFmaSpec { TM: 4, TN: 4, PARTS: if pr == Precision::F32FmaTiled { k.div_ceil(16) } else { 1 }, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: true, RES_F32: true, A_F32: true, B_F32: true, GT: 0 }),
     }
 }
 
@@ -369,7 +369,7 @@ pub fn build_encoder(dev: &mut Device, w: &Weights, slots: u32, taps: bool) -> R
     let pm = cx.act("proj.masked", slots, LMAX, HEAD, false);
     ops::eltwise(&mut cx.b, "proj.mask", EltwiseSpec { OP: 31, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows, cols: HEAD, is0: LMAX, is1: 0, os0: 0, os1: 0 }, pj, Some(rlen), pm)?;
     let col = cx.act("up.col", slots, LMAX, HEAD * 3, false);
-    ops::conv1d(&mut cx.b, "up.im2col", Conv1dSpec { MODE: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: true },
+    ops::conv1d(&mut cx.b, "up.im2col", Conv1dSpec { MODE: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: true, CO_FAST: false, W_F32: false },
         Conv1dPush { B: slots, Cin: HEAD, T: LMAX, Cout: HEAD, Tout: LMAX, KS: 3, S: 1, P: 1, DIL: 1, G: 1, i_sc: 1, i_st: HEAD, i_sb: LMAX * HEAD, o_sc: 0, o_st: 0, o_sb: 0, alpha: 1.0 },
         pm, None, col, None, None)?;
     // upsampler + the classifier's first ReLU, [rows, 1536] = [rows * 8, 192]

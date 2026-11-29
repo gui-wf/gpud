@@ -381,7 +381,10 @@ impl Program {
         let s = dev.run_slices(rec)?;
         let st = RunStats { gpu_s: s.iter().sum(), slices_s: s };
         if st.max_slice_ms() > HARD_SLICE_MS {
-            return Err(Error::SliceBudget(format!("a submission took {:.2} ms of GPU time (ceiling {HARD_SLICE_MS})", st.max_slice_ms())));
+            let (si, _) = st.slices_s.iter().enumerate().fold((0, 0.0), |b, (i, &t)| if t > b.1 { (i, t) } else { b });
+            let sl = self.slices[si].clone();
+            let ops: Vec<String> = sl.clone().map(|i| match &self.measured { Some(m) => format!("{} (calibrated {:.2} ms)", self.ops[i].label, m[i] * 1e3), None => self.ops[i].label.clone() }).collect();
+            return Err(Error::SliceBudget(format!("a submission took {:.2} ms of GPU time (ceiling {HARD_SLICE_MS}): slice {si} of {}, ops {ops:?}", st.max_slice_ms(), self.slices.len())));
         }
         Ok(st)
     }

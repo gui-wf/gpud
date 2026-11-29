@@ -145,7 +145,7 @@ fn gemm_ref(c: &GemmCase, a: &[f32], w: &[f32], bias: &[f32], res: &[f32], zi: u
 }
 
 fn fma_spec(c: &GemmCase, parts: u32, out_f32: bool) -> GemmFmaSpec {
-    GemmFmaSpec { TM: 2, TN: 2, PARTS: parts, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: out_f32, RES_F32: false, A_F32: false, B_F32: false }
+    GemmFmaSpec { GT: 0, TM: 2, TN: 2, PARTS: parts, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: out_f32, RES_F32: false, A_F32: false, B_F32: false }
 }
 fn wmma_spec(c: &GemmCase, parts: u32, out_f32: bool, tiled: bool) -> GemmWmmaSpec { wmma_spec_t(c, parts, out_f32, tiled, 2, 2) }
 fn wmma_spec_t(c: &GemmCase, parts: u32, out_f32: bool, tiled: bool, wm: u32, wn: u32) -> GemmWmmaSpec {
@@ -268,7 +268,7 @@ fn run_gemv(dev: &mut spirivia_infer::vk::Device, rows: usize, n: usize, k: usiz
     let tw = b.tensor("w", Kind::Weight, (n * k * if i8w { 1 } else { 2 }) as u64);
     let ty = b.tensor("y", Kind::Output, (rows * n * 4) as u64);
     let ts = i8w.then(|| b.tensor("scale", Kind::Weight, (n * 4) as u64));
-    let s = GemvRowsSpec { WG_X: 128, SG: 64, RMAX: rmax, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: i8w };
+    let s = GemvRowsSpec { W_F32: false, WG_X: 128, SG: 64, RMAX: rmax, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: i8w };
     let p = GemvRowsPush { R: rows as u32, N: n as u32, K: k as u32, ldx: k as u32, ldy: n as u32, ldr: 0, alpha: 1.0 };
     ops::gemv(&mut b, "gemv", s, p, tx, tw, ty, None, None, ts).unwrap();
     let (q, sc) = blob::quant_i8_rows(n, k, w);

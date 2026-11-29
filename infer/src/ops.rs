@@ -4,7 +4,7 @@
 //! and adds it to the `Builder`. Programs (and the T0 tests, and the probe battery) go through these.
 
 use crate::Error;
-use crate::plan::{Bind, Builder, T, est, est_gemm, EST_BYTES_PER_S, EST_BLK_FLOPS};
+use crate::plan::{Bind, Builder, Kind, T, est, est_gemm, EST_BYTES_PER_S, EST_BLK_FLOPS};
 use crate::vk::*;
 
 fn e(f32: bool) -> u64 { if f32 { 4 } else { 2 } }
@@ -212,17 +212,18 @@ fn gemm_impl(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch:
 pub fn gemv(b: &mut Builder, label: &str, s: GemvRowsSpec, p: GemvRowsPush, x: T, w: T, y: T, bias: Option<T>, res: Option<T>, scale: Option<T>) -> Result<(), Error> {
     if s.WG_X % s.SG != 0 { return Err(Error::Plan(format!("{label}: WG_X must be a multiple of SG"))); }
     if p.R == 0 || p.R > s.RMAX { return Err(Error::Plan(format!("{label}: R {} outside 1..=RMAX {}", p.R, s.RMAX))); }
+    if s.W_F32 && (s.W_I8 || p.K % 4 != 0) { return Err(Error::Plan(format!("{label}: f32 weights need K % 4 == 0 (and not int8)"))); }
     if s.W_I8 && (p.K % 16 != 0 || scale.is_none()) { return Err(Error::Plan(format!("{label}: int8 weights need K % 16 == 0 and scales"))); }
     if s.HAS_BIAS != bias.is_some() || s.HAS_RES != res.is_some() { return Err(Error::Plan(format!("{label}: bias/res bindings disagree with spec"))); }
     let (r, n, k) = (p.R as u64, p.N as u64, p.K as u64);
     need(b, label, x, extent(&[(r, p.ldx as u64)], k) * e(s.X_F32))?;
-    need(b, label, w, n * k * if s.W_I8 { 1 } else { 2 })?;
+    need(b, label, w, n * k * if s.W_I8 { 1 } else if s.W_F32 { 4 } else { 2 })?;
     need(b, label, y, extent(&[(r, p.ldy as u64)], n) * e(s.OUT_F32))?;
     if let Some(t) = bias { need(b, label, t, n * 4)?; }
     if let Some(t) = res { need(b, label, t, extent(&[(r, p.ldr as u64)], n) * e(s.RES_F32))?; }
     if let Some(t) = scale { need(b, label, t, n * 4)?; }
     let npw = (s.WG_X / s.SG) as u64;
-    let wsz = if s.W_I8 { 1 } else { 2 };
+    let wsz = if s.W_I8 { 1 } else if s.W_F32 { 4 } else { 2 };
     let t_of = |cols: u64| est(2.0 * (r * cols * k) as f64, (cols * k * wsz) as f64);
     // split along N (output columns) so each dispatch stays under half the pre-flight cap; a column's
     // bits do not depend on which dispatch computed it
@@ -346,12 +347,17 @@ pub fn attn_bidir(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidirPu
 #[allow(clippy::too_many_arguments)]
 pub fn attn_relpos(b: &mut Builder, label: &str, s: AttnRelposSpec, p: AttnRelposPush, batch: u32, heads: u32, npos: u32, q: T, k: T, v: T, pe: T, o: T, u: T, vb: T, klen: Option<T>) -> Result<(), Error> {
     if s.HAS_KLEN != klen.is_some() { return Err(Error::Plan(format!("{label}: klen binding disagrees with spec"))); }
+    let lp = if s.LPQ == 0 { s.SG } else { s.LPQ };
+    if s.SGQ && (s.WG_X % s.SG != 0 || s.D % lp != 0 || s.SG % lp != 0 || !lp.is_power_of_two()) { return Err(Error::Plan(format!("{label}: SGQ needs WG_X a multiple of SG, LPQ a power of two dividing SG and D"))); }
+    if s.CHUNK_ACC && !s.SGQ { return Err(Error::Plan(format!("{label}: CHUNK_ACC is a SGQ variant"))); }
+    if p.Q0 != 0 || p.H0 != 0 || p.C0 != 0 || p.CN != 0 { return Err(Error::Plan(format!("{label}: Q0, H0, C0 and CN are set by the split, pass 0"))); }
     let (bb, h, d, t) = (batch as u64, heads as u64, s.D as u64, p.T as u64);
+    let ei = e(s.QKV_F32);
     for (name, tt, sb, sh, st) in [("q", q, p.q_sb, p.q_sh, p.q_st), ("k", k, p.k_sb, p.k_sh, p.k_st), ("v", v, p.v_sb, p.v_sh, p.v_st)] {
-        need(b, &format!("{label}.{name}"), tt, extent(&[(bb, sb as u64), (h, sh as u64), (t, st as u64)], d) * 2)?;
+        need(b, &format!("{label}.{name}"), tt, extent(&[(bb, sb as u64), (h, sh as u64), (t, st as u64)], d) * ei)?;
     }
     need(b, label, o, extent(&[(bb, p.o_sb as u64), (h, p.o_sh as u64), (t, p.o_st as u64)], d) * e(s.OUT_F32))?;
-    need(b, label, pe, extent(&[(npos as u64, p.p_st as u64), (h, p.p_sh as u64)], d) * 2)?;
+    need(b, label, pe, extent(&[(npos as u64, p.p_st as u64), (h, p.p_sh as u64)], d) * ei)?;
     // every position index the kernel can form must be inside the table (linear in j: check ends)
     let (mut lo, mut hi) = (i64::MAX, i64::MIN);
     for i in 0..t as i64 {
@@ -369,8 +375,53 @@ pub fn attn_relpos(b: &mut Builder, label: &str, s: AttnRelposSpec, p: AttnRelpo
     let mut binds = vec![Bind::r(0, q), Bind::r(1, k), Bind::r(2, v), Bind::r(3, pe), Bind::w(4, o), Bind::r(5, u), Bind::r(6, vb)];
     if let Some(l) = klen { binds.push(Bind::r(7, l)); }
     let keys = if p.WIN > 0 { (2 * p.WIN as u64 + 1).min(t) } else { t };
-    let tt = est((bb * h * t * keys * (6 * d + 30)) as f64, (bb * h * (t * 3 + keys * t) * d * 2) as f64);
-    b.op(label, &s, &p, [t.div_ceil(s.WG_X as u64) as u32, heads, batch], &binds, tt)
+    // split along query rows (Q0 moves; one query's bits depend only on its row, its head and its keys),
+    // then (SGQ with CHUNK_ACC) along key spans of whole KC chunks, the running state through a scratch
+    // buffer (bit-identical to one op), else along heads (H0 moves)
+    let t_of = |nq: u64, nh: u64, nk: u64| est((bb * nh * nq * nk * (6 * d + 30)) as f64, (bb * nh * (nq * 3 + nk * nq) * d * ei + if nk < keys { bb * nh * nq * (d + 2) * 8 } else { 0 }) as f64);
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let per_group = if s.SGQ { (s.WG_X / lp) as u64 } else { s.WG_X as u64 };
+    let spans = s.SGQ && s.CHUNK_ACC;
+    let kc = s.KC as u64;
+    let nchunks = keys.div_ceil(kc);
+    // the widest query chunk whose single-chunk op (spans) or whole-key op fits, then the most chunks per span
+    let mut chunk = t.div_ceil(per_group) * per_group;
+    let unit = if spans { kc.min(keys) } else { keys };
+    while chunk > per_group && t_of(chunk, h, unit) > cap { chunk = (chunk / 2).div_ceil(per_group) * per_group; }
+    let mut cn = if spans { nchunks } else { 0 };
+    if spans { while cn > 1 && t_of(chunk, h, (cn * kc).min(keys)) > cap { cn = cn.div_ceil(2); } }
+    let mut hc = h;
+    while hc > 1 && t_of(chunk, hc, if spans { (cn * kc).min(keys) } else { keys }) > cap { hc = hc.div_ceil(2); }
+    let split_keys = spans && cn < nchunks;
+    if split_keys {
+        let stt = b.tensor(&format!("{label}.state"), Kind::Intermediate, bb * h * t * (d + 2) * 4);
+        binds.push(Bind::rw(8, stt));
+    }
+    let nk_op = if split_keys { (cn * kc).min(keys) } else { keys };
+    let (mut q0, mut part) = (0u64, 0);
+    while q0 < t {
+        let nq = chunk.min(t - q0);
+        let mut c0 = 0u64;
+        loop {
+            let mut h0 = 0u64;
+            while h0 < h {
+                let nh = hc.min(h - h0);
+                let mut pp = p;
+                pp.Q0 = q0 as u32;
+                pp.H0 = h0 as u32;
+                pp.NH = heads;
+                if split_keys { pp.C0 = c0 as u32; pp.CN = cn as u32; }
+                let lab = if chunk < t || hc < h || split_keys { format!("{label}#{part}") } else { label.to_string() };
+                b.op(&lab, &s, &pp, [nq.div_ceil(per_group) as u32, nh as u32, batch], &binds, t_of(nq, nh, nk_op))?;
+                h0 += nh;
+                part += 1;
+            }
+            c0 += cn;
+            if !split_keys || c0 >= nchunks { break; }
+        }
+        q0 += nq;
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------- K5c/K5d
@@ -464,7 +515,7 @@ pub fn conv1d_at(b: &mut Builder, label: &str, s: Conv1dSpec, mut p: Conv1dPush,
     if s.HAS_BIAS != bias.is_some() || s.HAS_RES != res.is_some() { return Err(Error::Plan(format!("{label}: bias/res bindings disagree with spec"))); }
     let w = w.ok_or_else(|| Error::Plan(format!("{label}: direct conv needs weights")))?;
     let (cout, tout) = (p.Cout as u64, p.Tout as u64);
-    need(b, label, w, cout * (cin / p.G as u64) * p.KS as u64 * 2)?;
+    need(b, label, w, cout * (cin / p.G as u64) * p.KS as u64 * e(s.W_F32))?;
     let oext = extent(&[(bb, p.o_sb as u64), (cout, p.o_sc as u64), (tout, p.o_st as u64)], 1);
     need(b, label, o, oext * e(s.OUT_F32))?;
     if let Some(bi) = bias { need(b, label, bi, cout * 4)?; }
@@ -477,22 +528,31 @@ pub fn conv1d_at(b: &mut Builder, label: &str, s: Conv1dSpec, mut p: Conv1dPush,
     let t_of = |nt: u64| { let n = bb * cout * nt; 4.0 * est((n * taps * 2) as f64, (n * taps * 2) as f64 * 0.1) };
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     if t_of(tout) <= cap { return b.op(label, &s, &p, grid1d(bb * cout * tout), &binds, t_of(tout)); }
-    // split along output time: frames [t0, t0 + nt) read input from t0 * S on. Exact only without
-    // left padding (the shifted window then never reaches before the view's start).
-    if p.P != 0 || res.is_some() { return Err(Error::Plan(format!("{label}: direct conv over the pre-flight cap needs P == 0 and no residual to split"))); }
+    // split along output time: frames [t0, t0 + nt) read input from t0 * S - P on (the first chunk
+    // keeps the left padding; a later chunk starts at or after input 0, so it is a view with P = 0, and
+    // its right edge is still zero past the view's T). Per batch row when B > 1.
+    if res.is_some() || p.P < 0 { return Err(Error::Plan(format!("{label}: direct conv over the pre-flight cap needs no residual to split"))); }
     let mut chunk = tout;
     while chunk > 1 && t_of(chunk) > cap { chunk = chunk.div_ceil(2); }
+    if chunk < tout && chunk * (p.S as u64) < p.P as u64 { return Err(Error::Plan(format!("{label}: conv chunk {chunk} too short for left padding {}", p.P))); }
     let (ein, eout) = (e(s.IN_F32), e(s.OUT_F32));
-    let (full_t, mut t0, mut part) = (p.T, 0u64, 0);
+    let (full_t, pad, nb) = (p.T, p.P, p.B);
+    let mut part = 0;
+    for bi in 0..nb as u64 {
+    let mut t0 = 0u64;
     while t0 < tout {
         let nt = chunk.min(tout - t0);
+        p.B = 1;
         p.Tout = nt as u32;
-        p.T = full_t - (t0 * p.S as u64) as u32;
-        let mut bs = vec![Bind::r(0, x).at(xoff + t0 * p.S as u64 * p.i_st as u64 * ein, 0), Bind::r(1, w), Bind::w(2, o).at(t0 * p.o_st as u64 * eout, 0)];
+        let start = if t0 == 0 { 0 } else { t0 * p.S as u64 - pad as u64 };
+        p.P = if t0 == 0 { pad } else { 0 };
+        p.T = (full_t as u64).saturating_sub(start) as u32;
+        let mut bs = vec![Bind::r(0, x).at(xoff + (bi * p.i_sb as u64 + start * p.i_st as u64) * ein, 0), Bind::r(1, w), Bind::w(2, o).at((bi * p.o_sb as u64 + t0 * p.o_st as u64) * eout, 0)];
         if let Some(bi) = bias { bs.push(Bind::r(3, bi)); }
-        b.op(&format!("{label}#{part}"), &s, &p, grid1d(bb * cout * nt), &bs, t_of(nt))?;
+        b.op(&format!("{label}#{part}"), &s, &p, grid1d(cout * nt), &bs, t_of(nt) / bb as f64)?;
         t0 += nt;
         part += 1;
+    }
     }
     Ok(())
 }
@@ -515,7 +575,7 @@ pub fn conv2d(b: &mut Builder, label: &str, s: Conv2dSpec, p: Conv2dPush, x: T, 
     let w = w.ok_or_else(|| Error::Plan(format!("{label}: direct conv needs weights")))?;
     let cout = p.Cout as u64;
     let taps = (cin / p.G as u64) * p.KH as u64 * p.KW as u64;
-    need(b, label, w, cout * taps * 2)?;
+    need(b, label, w, cout * taps * e(s.W_F32))?;
     let n = bb * cout * ho * wo;
     need(b, label, o, n * e(s.OUT_F32))?;
     if let Some(bi) = bias { need(b, label, bi, cout * 4)?; }
@@ -542,6 +602,45 @@ pub fn conv2d_im2col_nhwc(b: &mut Builder, label: &str, p: Conv2dPush, x: T, o: 
     let threads = bb * ho * wo * kk / if vec8 { 8 } else { 1 };
     let bytes = (bb * ho * wo * kk * 4) as f64;
     b.op(label, &s, &p, grid1d(threads), &[Bind::r(0, x), Bind::w(2, o), Bind::r(5, len)], est(threads as f64, bytes))
+}
+
+/// Direct conv2d (MODE 0) split under the pre-flight cap: by batch, then by output channels (G == 1:
+/// a weight / bias / output view; depthwise G == Cin == Cout: the input channels move with them). A
+/// channel's outputs do not depend on which dispatch computed them.
+#[allow(clippy::too_many_arguments)]
+pub fn conv2d_split(b: &mut Builder, label: &str, s: Conv2dSpec, p: Conv2dPush, x: T, w: T, o: T, bias: T) -> Result<(), Error> {
+    if s.MODE != 0 || !s.HAS_BIAS || s.HAS_RES { return Err(Error::Plan(format!("{label}: conv2d_split is direct, with bias, no residual"))); }
+    let dw = p.G == p.Cin && p.G == p.Cout && p.G > 1;
+    if !(p.G == 1 || dw) { return Err(Error::Plan(format!("{label}: conv2d_split takes G == 1 or depthwise"))); }
+    let (cin, h, wd, cout, ho, wo) = (p.Cin as u64, p.H as u64, p.W as u64, p.Cout as u64, p.Ho as u64, p.Wo as u64);
+    let taps = (cin / p.G as u64) * p.KH as u64 * p.KW as u64;
+    let (ei, eo, ew) = (e(s.IN_F32), e(s.OUT_F32), e(s.W_F32));
+    need(b, label, x, p.B as u64 * cin * h * wd * ei)?;
+    need(b, label, w, cout * taps * ew)?;
+    need(b, label, o, p.B as u64 * cout * ho * wo * eo)?;
+    need(b, label, bias, cout * 4)?;
+    let t_of = |nc: u64| { let n = nc * ho * wo; est((n * taps * 2) as f64, (n * taps) as f64 * 0.2) };
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let mut chunk = cout;
+    while chunk > 1 && t_of(chunk) > cap { chunk = chunk.div_ceil(2); }
+    let mut part = 0;
+    for bi in 0..p.B as u64 {
+        let mut c0 = 0u64;
+        while c0 < cout {
+            let nc = chunk.min(cout - c0);
+            let mut q = p;
+            q.B = 1;
+            q.Cout = nc as u32;
+            let xoff = if dw { (bi * cin + c0) * h * wd * ei } else { bi * cin * h * wd * ei };
+            let xlen = if dw { nc * h * wd * ei } else { cin * h * wd * ei };
+            if dw { q.Cin = nc as u32; q.G = nc as u32; }
+            let binds = [Bind::r(0, x).at(xoff, xlen), Bind::r(1, w).at(c0 * taps * ew, nc * taps * ew), Bind::w(2, o).at((bi * cout + c0) * ho * wo * eo, nc * ho * wo * eo), Bind::r(3, bias).at(c0 * 4, nc * 4)];
+            b.op(&format!("{label}#{part}"), &s, &q, grid1d(nc * ho * wo), &binds, t_of(nc))?;
+            c0 += nc;
+            part += 1;
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------------ K8
@@ -682,6 +781,35 @@ pub fn pool(b: &mut Builder, label: &str, s: PoolSpec, p: PoolPush, x: T, o: T, 
 
 // ------------------------------------------------------------------------------------- eltwise, K13
 
+/// OP 30 (2-D strided copy) on views: `a` read from byte `aoff`, `o` written from byte `ooff`, split
+/// along i under the pre-flight cap.
+#[allow(clippy::too_many_arguments)]
+pub fn eltwise_at(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: T, aoff: u64, o: T, ooff: u64) -> Result<(), Error> {
+    if s.OP != 30 { return Err(Error::Plan(format!("{label}: eltwise_at is the 2-D copy"))); }
+    let (ea, eo) = (e(s.IN_F32), e(s.OUT_F32));
+    let n_in = extent(&[(p.rows as u64, p.is0 as u64), (p.cols as u64, p.is1 as u64)], 1);
+    let n_out = extent(&[(p.rows as u64, p.os0 as u64), (p.cols as u64, p.os1 as u64)], 1);
+    need(b, label, a, aoff + n_in * ea)?;
+    need(b, label, o, ooff + n_out * eo)?;
+    let t_of = |n: u64| est((n * 60) as f64, (n * 12) as f64);
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let cols = p.cols as u64;
+    let mut chunk = p.rows as u64;
+    while chunk > 1 && t_of(chunk * cols) > cap { chunk = chunk.div_ceil(2); }
+    let (mut i0, mut part) = (0u64, 0);
+    while i0 < p.rows as u64 {
+        let nr = chunk.min(p.rows as u64 - i0);
+        let mut pp = p;
+        pp.rows = nr as u32;
+        let bs = [Bind::r(0, a).at(aoff + i0 * p.is0 as u64 * ea, 0), Bind::w(2, o).at(ooff + i0 * p.os0 as u64 * eo, 0)];
+        let lab = if chunk < p.rows as u64 { format!("{label}#{part}") } else { label.to_string() };
+        b.op(&lab, &s, &pp, grid1d(nr * cols), &bs, t_of(nr * cols))?;
+        i0 += nr;
+        part += 1;
+    }
+    Ok(())
+}
+
 pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: T, bb: Option<T>, o: T) -> Result<(), Error> {
     let (n_in, n_out, n) = match s.OP {
         22 => (p.rows as u64 * 2 * p.cols as u64, p.rows as u64 * p.cols as u64, p.rows as u64 * p.cols as u64),
@@ -691,8 +819,18 @@ pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: 
             let n = p.rows as u64 * p.cols as u64;
             (n, n, n)
         }
+        34 => {
+            if p.is0 == 0 || p.is1 == 0 || p.cols % p.is0 != 0 || p.rows % p.is1 != 0 { return Err(Error::Plan(format!("{label}: transpose needs W | cols and T | rows"))); }
+            let n = p.rows as u64 * p.cols as u64;
+            (n, n, n)
+        }
+        35 => {
+            if p.is0 == 0 || p.rows % p.is0 != 0 || p.os1 != 0 { return Err(Error::Plan(format!("{label}: range mask needs rows a multiple of is0 (and os1 = 0)"))); }
+            let n = p.rows as u64 * p.cols as u64;
+            (n, n, n)
+        }
         31 => {
-            if p.is0 == 0 || p.rows % p.is0 != 0 { return Err(Error::Plan(format!("{label}: row mask needs rows a multiple of the per-batch length is0"))); }
+            if p.is0 == 0 || p.rows % p.is0 != 0 || p.os1 != 0 { return Err(Error::Plan(format!("{label}: row mask needs rows a multiple of the per-batch length is0 (and os1 = 0)"))); }
             let n = p.rows as u64 * p.cols as u64;
             (n, n, n)
         }
@@ -703,6 +841,7 @@ pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: 
     let mut binds = vec![Bind::r(0, a), Bind::w(2, o)];
     if s.OP == 20 || s.OP == 21 { let t = bb.ok_or_else(|| Error::Plan(format!("{label}: binary op needs b")))?; need(b, label, t, n * e(s.IN_F32))?; binds.push(Bind::r(1, t)); }
     if s.OP == 32 { let t = bb.ok_or_else(|| Error::Plan(format!("{label}: rotary needs its table")))?; need(b, label, t, (p.rows.min(p.is1) as u64) * p.is0 as u64 * 4)?; binds.push(Bind::r(1, t)); }
+    if s.OP == 35 { let t = bb.ok_or_else(|| Error::Plan(format!("{label}: range mask needs bounds")))?; need(b, label, t, (p.rows / p.is0) as u64 * 8)?; binds.push(Bind::r(1, t)); }
     if s.OP == 31 { let t = bb.ok_or_else(|| Error::Plan(format!("{label}: row mask needs lengths")))?; need(b, label, t, (p.rows / p.is0) as u64 * 4)?; binds.push(Bind::r(1, t)); }
     let t_of = |n: u64| est((n * 60) as f64, (n * 12) as f64);
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
@@ -718,6 +857,46 @@ pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: 
             let mut pp = p;
             pp.rows = nr as u32;
             let bs = [Bind::r(0, a).at(i0 * p.is0 as u64 * e(s.IN_F32), 0), Bind::w(2, o).at(i0 * p.os0 as u64 * e(s.OUT_F32), 0)];
+            b.op(&format!("{label}#{part}"), &s, &pp, grid1d(nr * cols), &bs, t_of(nr * cols))?;
+            i0 += nr;
+            part += 1;
+        }
+        return Ok(());
+    }
+    if (s.OP == 35 || s.OP == 31) && t_of(n) > cap {
+        // split along whole batches of is0 rows (the bounds are per batch), or along rows inside one batch
+        let (cols, per) = (p.cols as u64, p.is0 as u64);
+        let bnd = bb.unwrap();
+        let (mut i0, mut part) = (0u64, 0);
+        let mut chunk = per;
+        while chunk > 1 && t_of(chunk * cols) > cap { chunk = chunk.div_ceil(2); }
+        while i0 < p.rows as u64 {
+            let bi = i0 / per;
+            let rr = i0 % per;
+            let nr = chunk.min(per - rr);
+            // a chunk stays inside batch bi: its bounds pair bound alone, its row base rr in os1
+            let mut pp = p;
+            pp.rows = nr as u32;
+            pp.os1 = rr as u32;
+            let bw = if s.OP == 35 { 8 } else { 4 };
+            let bs = [Bind::r(0, a).at(i0 * cols * e(s.IN_F32), nr * cols * e(s.IN_F32)), Bind::r(1, bnd).at(bi * bw, bw), Bind::w(2, o).at(i0 * cols * e(s.OUT_F32), nr * cols * e(s.OUT_F32))];
+            b.op(&format!("{label}#{part}"), &s, &pp, grid1d(nr * cols), &bs, t_of(nr * cols))?;
+            i0 += nr;
+            part += 1;
+        }
+        return Ok(());
+    }
+    if s.OP == 22 && t_of(n) > cap {
+        // GLU rows are independent: views of a (2 * cols per row) and o (cols per row)
+        let cols = p.cols as u64;
+        let mut chunk = p.rows as u64;
+        while chunk > 1 && t_of(chunk * cols) > cap { chunk = chunk.div_ceil(2); }
+        let (mut i0, mut part) = (0u64, 0);
+        while i0 < p.rows as u64 {
+            let nr = chunk.min(p.rows as u64 - i0);
+            let mut pp = p;
+            pp.rows = nr as u32;
+            let bs = [Bind::r(0, a).at(i0 * 2 * cols * e(s.IN_F32), nr * 2 * cols * e(s.IN_F32)), Bind::w(2, o).at(i0 * cols * e(s.OUT_F32), nr * cols * e(s.OUT_F32))];
             b.op(&format!("{label}#{part}"), &s, &pp, grid1d(nr * cols), &bs, t_of(nr * cols))?;
             i0 += nr;
             part += 1;
@@ -741,6 +920,44 @@ pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: 
         part += 1;
     }
     Ok(())
+}
+
+// ----------------------------------------------------------------------------------------------- K14
+
+/// TDT control ops (see kernels/tdt.comp). JOINT_IN: a = encp [R * Tb, W], b = g [R, W], o = x [R, W].
+/// ADVANCE: a = logits [R, ld], emit ring [R, CAP, 3], ids [R]. COMMIT: a = src, o = dst (p.n elements).
+#[allow(clippy::too_many_arguments)]
+pub fn tdt(b: &mut Builder, label: &str, s: TdtSpec, p: TdtPush, state: T, a: T, bv: Option<T>, o: Option<T>, emit: Option<T>, ids: Option<T>, forced: Option<T>) -> Result<(), Error> {
+    if (s.TEACH && s.MODE == 1) != forced.is_some() { return Err(Error::Plan(format!("{label}: forced trace given iff TEACH ADVANCE"))); }
+    let (r, w) = (p.R as u64, p.W as u64);
+    need(b, label, state, r * 64)?;
+    let mut binds = vec![Bind::rw(0, state), Bind::r(1, a)];
+    let (groups, t) = match s.MODE {
+        0 => {
+            let (bt, ot) = (bv.ok_or_else(|| Error::Plan(format!("{label}: needs g")))?, o.ok_or_else(|| Error::Plan(format!("{label}: needs out")))?);
+            need(b, label, a, r * p.Tb as u64 * w * 4)?; need(b, label, bt, r * w * 4)?; need(b, label, ot, r * w * 4)?;
+            binds.push(Bind::r(2, bt)); binds.push(Bind::w(3, ot));
+            (grid1d(r * w), est((r * w * 4) as f64, (r * w * 12) as f64))
+        }
+        1 => {
+            let (et, it) = (emit.ok_or_else(|| Error::Plan(format!("{label}: needs emit")))?, ids.ok_or_else(|| Error::Plan(format!("{label}: needs ids")))?);
+            if p.ld < p.V + s.NDUR { return Err(Error::Plan(format!("{label}: ld < V + NDUR"))); }
+            need(b, label, a, extent(&[(r, p.ld as u64)], (p.V + s.NDUR) as u64) * 4)?; need(b, label, et, r * p.CAP as u64 * 12)?; need(b, label, it, r * 4)?;
+            binds.push(Bind::w(4, et)); binds.push(Bind::w(5, it));
+            if let Some(f) = forced { need(b, label, f, r * p.ldf as u64 * 4)?; binds.push(Bind::r(6, f)); }
+            ([p.R, 1, 1], est((r * p.V as u64 * 4) as f64, (r * p.V as u64 * 4) as f64))
+        }
+        2 => {
+            let ot = o.ok_or_else(|| Error::Plan(format!("{label}: needs dst")))?;
+            if p.n as u64 % (r * w) != 0 { return Err(Error::Plan(format!("{label}: commit n must be a multiple of R * W"))); }
+            need(b, label, a, p.n as u64 * 4)?; need(b, label, ot, p.n as u64 * 4)?;
+            binds[1] = Bind::r(1, a);
+            binds.push(Bind::rw(3, ot));
+            (grid1d(p.n as u64), est(p.n as f64, (p.n * 8) as f64))
+        }
+        m => return Err(Error::Plan(format!("{label}: tdt mode {m}"))),
+    };
+    b.op(label, &s, &p, groups, &binds, t)
 }
 
 pub fn probe(b: &mut Builder, label: &str, s: ProbeSpec, n4: u32, groups: u32, src: Option<T>, dst: T, value: u32) -> Result<(), Error> {

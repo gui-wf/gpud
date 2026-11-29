@@ -148,8 +148,8 @@ fn k5b_attn_relpos_full_and_windowed() {
         let to = run.output("o", (t * h * d * 4) as u64);
         let hd = (h * d) as u32;
         let p = AttnRelposPush { T: t as u32, q_st: hd, q_sh: d as u32, q_sb: 0, k_st: hd, k_sh: d as u32, k_sb: 0, v_st: hd, v_sh: d as u32, v_sb: 0,
-            o_st: hd, o_sh: d as u32, o_sb: 0, p_st: hd, p_sh: d as u32, P0: t as i32 - 1, PI: -1, PJ: 1, WIN: win, scale: 0.125 };
-        ops::attn_relpos(&mut run.b, "relpos", AttnRelposSpec { WG_X: 64, D: d as u32, KC: 32, OUT_F32: true, HAS_KLEN: true }, p, 1, h as u32, npos as u32,
+            o_st: hd, o_sh: d as u32, o_sb: 0, p_st: hd, p_sh: d as u32, P0: t as i32 - 1, PI: -1, PJ: 1, WIN: win, scale: 0.125, Q0: 0, H0: 0, C0: 0, CN: 0, NH: 0 };
+        ops::attn_relpos(&mut run.b, "relpos", AttnRelposSpec { WG_X: 64, D: d as u32, KC: 32, OUT_F32: true, HAS_KLEN: true, ..Default::default() }, p, 1, h as u32, npos as u32,
             tq_, tk_, tv_, tp_, to, tu, tvb, Some(tl)).unwrap();
         let g = as_f32(&run.go(&mut dev)[0]);
         let mut rv = vec![0.0; g.len()];
@@ -277,7 +277,7 @@ fn k6_conv1d_direct_grouped_depthwise_and_im2col() {
         let to = run.output("o", (bsz * cout * tout * 4) as u64);
         let p = Conv1dPush { B: bsz as u32, Cin: cin as u32, T: t as u32, Cout: cout as u32, Tout: tout as u32, KS: ks as u32, S: s as u32, P: pd, DIL: dil as u32, G: g as u32,
             i_sc: t as u32, i_st: 1, i_sb: (cin * t) as u32, o_sc: tout as u32, o_st: 1, o_sb: (cout * tout) as u32, alpha: 1.0 };
-        ops::conv1d(&mut run.b, "conv1d", Conv1dSpec { MODE: 0, ACT: act, HAS_BIAS: bias, HAS_RES: false, RES_FIRST: false, IN_F32: false, OUT_F32: true }, p, tx, Some(tw), to, tb, None).unwrap();
+        ops::conv1d(&mut run.b, "conv1d", Conv1dSpec { W_F32: false, CO_FAST: false, MODE: 0, ACT: act, HAS_BIAS: bias, HAS_RES: false, RES_FIRST: false, IN_F32: false, OUT_F32: true }, p, tx, Some(tw), to, tb, None).unwrap();
         let gout = as_f32(&run.go(&mut dev)[0]);
         let xa = |b: usize, c: usize, ts: i64| if ts < 0 || ts >= t as i64 { 0.0 } else { x[(b * cin + c) * t + ts as usize] as f64 };
         let epi = o::Epi { alpha: 1.0, act, res_first: false };
@@ -295,7 +295,7 @@ fn k6_conv1d_direct_grouped_depthwise_and_im2col() {
         let tx = run.input("x", f16s(&x));
         let cols = cin * ks;
         let to = run.output("col", (bsz * tout * cols * 2) as u64);
-        ops::conv1d(&mut run.b, "im2col", Conv1dSpec { MODE: 1, ..Default::default() }, p, tx, None, to, None, None).unwrap();
+        ops::conv1d(&mut run.b, "im2col", Conv1dSpec { W_F32: false, CO_FAST: false, MODE: 1, ..Default::default() }, p, tx, None, to, None, None).unwrap();
         let col = as_f16(&run.go(&mut dev)[0]);
         let mut want = vec![0f32; col.len()];
         for b in 0..bsz { for tt in 0..tout { for ci in 0..cin { for k in 0..ks {
@@ -328,7 +328,7 @@ fn k7_conv2d_direct_residual_and_im2col() {
         let p = Conv2dPush { B: bsz as u32, Cin: cin as u32, H: hh as u32, W: ww as u32, Cout: cout as u32, Ho: ho as u32, Wo: wo as u32, KH: k as u32, KW: k as u32,
             SY: s as u32, SX: s as u32, PY: pd, PX: pd, G: g as u32, alpha: 1.0, lsh: 0 };
         let act = o::ACT_RELU;
-        ops::conv2d(&mut run.b, "conv2d", Conv2dSpec { MODE: 0, ACT: act, HAS_BIAS: true, HAS_RES: res, RES_FIRST: true, IN_F32: false, OUT_F32: true, VEC8: false }, p, tx, Some(tw), to, Some(tb), tr).unwrap();
+        ops::conv2d(&mut run.b, "conv2d", Conv2dSpec { W_F32: false, MODE: 0, ACT: act, HAS_BIAS: true, HAS_RES: res, RES_FIRST: true, IN_F32: false, OUT_F32: true, VEC8: false }, p, tx, Some(tw), to, Some(tb), tr).unwrap();
         let gout = as_f32(&run.go(&mut dev)[0]);
         let xa = |b: usize, c: usize, y: i64, xx: i64| if y < 0 || xx < 0 || y >= hh as i64 || xx >= ww as i64 { 0.0 } else { x[((b * cin + c) * hh + y as usize) * ww + xx as usize] as f64 };
         let epi = o::Epi { alpha: 1.0, act, res_first: true };
@@ -350,7 +350,7 @@ fn k7_conv2d_direct_residual_and_im2col() {
         let tx = run.input("x", f16s(&x));
         let cols = cin * k * k;
         let to = run.output("col", (bsz * ho * wo * cols * 2) as u64);
-        ops::conv2d(&mut run.b, "im2col", Conv2dSpec { MODE: 1, ..Default::default() }, p, tx, None, to, None, None).unwrap();
+        ops::conv2d(&mut run.b, "im2col", Conv2dSpec { W_F32: false, MODE: 1, ..Default::default() }, p, tx, None, to, None, None).unwrap();
         let col = as_f16(&run.go(&mut dev)[0]);
         let mut want = vec![0f32; col.len()];
         for b in 0..bsz { for y in 0..ho { for xx in 0..wo { for ci in 0..cin { for ky in 0..k { for kx in 0..k {

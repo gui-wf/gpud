@@ -59,7 +59,7 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     let tb = s.in32("bias", nn as usize, 0.2);
     let gp = GemmFmaPush { M: m, N: nn, K: k, lda: k, ldb: k, ldc: nn, ldr: nn, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 };
     let to = s.out("gemm_fma", (m * nn * 4) as u64);
-    ops::gemm(&mut s.b, "k2", GemmKernel::Fma(GemmFmaSpec { TM: 2, TN: 2, PARTS: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: false, B_F32: false }), gp, 1, ta, tw, to, Some(tb), None)?;
+    ops::gemm(&mut s.b, "k2", GemmKernel::Fma(GemmFmaSpec { GT: 0, TM: 2, TN: 2, PARTS: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: false, B_F32: false }), gp, 1, ta, tw, to, Some(tb), None)?;
     if coopmat {
         let to = s.out("gemm_wmma", (m * nn * 4) as u64);
         ops::gemm(&mut s.b, "k1", GemmKernel::Wmma(GemmWmmaSpec { WG_X: 64, SG: 32, WM: 2, WN: 2, PARTS: 2, ACT: 2, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, B_TILED: false }), gp, 1, ta, tw, to, Some(tb), None)?;
@@ -69,7 +69,7 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
         ops::gemm(&mut s.b, "k1blk", GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 1, WN: 1, SGM: 2, SGN: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: false, A_CONV: false }), gp, 1, ta, tw, to, Some(tb), None)?;
     }
     let to = s.out("gemv_rows", (4 * nn * 4) as u64);
-    ops::gemv(&mut s.b, "k3", GemvRowsSpec { WG_X: 128, SG: 64, RMAX: 8, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: false },
+    ops::gemv(&mut s.b, "k3", GemvRowsSpec { W_F32: false, WG_X: 128, SG: 64, RMAX: 8, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: false },
         GemvRowsPush { R: 4, N: nn, K: k, ldx: k, ldy: nn, ldr: 0, alpha: 1.0 }, ta, tw, to, None, None, None)?;
     // K4
     let tg = s.in32("gamma", k as usize, 1.0);
@@ -87,8 +87,8 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     let tp = s.in16("pe", ((2 * t - 1) * d) as usize, 1.0);
     let tu = s.in32("u", d as usize, 0.3);
     let to = s.out("attn_relpos", (t * d * 4) as u64);
-    ops::attn_relpos(&mut s.b, "k5b", AttnRelposSpec { WG_X: 64, D: d, KC: 32, OUT_F32: true, HAS_KLEN: false },
-        AttnRelposPush { T: t, q_st: d, q_sh: 0, q_sb: 0, k_st: d, k_sh: 0, k_sb: 0, v_st: d, v_sh: 0, v_sb: 0, o_st: d, o_sh: 0, o_sb: 0, p_st: d, p_sh: 0, P0: t as i32 - 1, PI: -1, PJ: 1, WIN: 4, scale: 0.125 },
+    ops::attn_relpos(&mut s.b, "k5b", AttnRelposSpec { WG_X: 64, D: d, KC: 32, OUT_F32: true, HAS_KLEN: false, ..Default::default() },
+        AttnRelposPush { T: t, q_st: d, q_sh: 0, q_sb: 0, k_st: d, k_sh: 0, k_sb: 0, v_st: d, v_sh: 0, v_sb: 0, o_st: d, o_sh: 0, o_sb: 0, p_st: d, p_sh: 0, P0: t as i32 - 1, PI: -1, PJ: 1, WIN: 4, scale: 0.125, Q0: 0, H0: 0, C0: 0, CN: 0, NH: 0 },
         1, 1, 2 * t - 1, tq, tk, tv, tp, to, tu, tu, None)?;
     let tl = s.inp("rowlen", u32b(&[24, 9]));
     let ti = s.inp("ind", u32b(&(0..2 * t).map(|i| (i % 3 == 0) as u32 * 0).collect::<Vec<_>>()));
@@ -101,13 +101,13 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     let tc = s.in16("cx", 4 * 40, 1.0);
     let tcw = s.in16("cw", 4 * 9, 0.3);
     let to = s.out("conv1d", (4 * 40 * 4) as u64);
-    ops::conv1d(&mut s.b, "k6", Conv1dSpec { MODE: 0, ACT: 2, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: false, OUT_F32: true },
+    ops::conv1d(&mut s.b, "k6", Conv1dSpec { W_F32: false, CO_FAST: false, MODE: 0, ACT: 2, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: false, OUT_F32: true },
         Conv1dPush { B: 1, Cin: 4, T: 40, Cout: 4, Tout: 40, KS: 9, S: 1, P: 4, DIL: 1, G: 4, i_sc: 40, i_st: 1, i_sb: 160, o_sc: 40, o_st: 1, o_sb: 160, alpha: 1.0 }, tc, Some(tcw), to, None, None)?;
     let t2 = s.in16("c2x", 2 * 8 * 8, 1.0);
     let t2w = s.in16("c2w", 3 * 2 * 9, 0.3);
     let t2b = s.in32("c2b", 3, 0.1);
     let to = s.out("conv2d", (3 * 4 * 4 * 4) as u64);
-    ops::conv2d(&mut s.b, "k7", Conv2dSpec { MODE: 0, ACT: 3, HAS_BIAS: true, HAS_RES: false, RES_FIRST: true, IN_F32: false, OUT_F32: true, VEC8: false },
+    ops::conv2d(&mut s.b, "k7", Conv2dSpec { W_F32: false, MODE: 0, ACT: 3, HAS_BIAS: true, HAS_RES: false, RES_FIRST: true, IN_F32: false, OUT_F32: true, VEC8: false },
         Conv2dPush { B: 1, Cin: 2, H: 8, W: 8, Cout: 3, Ho: 4, Wo: 4, KH: 3, KW: 3, SY: 2, SX: 2, PY: 1, PX: 1, G: 1, alpha: 1.0, lsh: 0 }, t2, Some(t2w), to, Some(t2b), None)?;
     // K8: framing (Kaldi path: DC, preemph) and log
     let ts = s.in32("samples", 1200, 0.5);

@@ -16,10 +16,14 @@ layout(constant_id = 3) const bool HAS_RES = false;
 layout(constant_id = 4) const bool RES_FIRST = false;
 layout(constant_id = 5) const bool IN_F32 = false;
 layout(constant_id = 6) const bool OUT_F32 = false;
+layout(constant_id = 7) const bool W_F32 = false;   // f32 weights (the f32-grade plans)
+layout(constant_id = 8) const bool CO_FAST = false; // direct mode: output channel fastest across threads (time-major tensors coalesce)
 
 layout(std430, binding = 0) readonly buffer BufI16 { float16_t x16[]; };
 layout(std430, binding = 0) readonly buffer BufI32 { float x32[]; };
 layout(std430, binding = 1) readonly buffer BufW { float16_t w[]; };
+layout(std430, binding = 1) readonly buffer BufW32 { float w32[]; };
+float ldw(uint i) { return W_F32 ? w32[i] : float(w[i]); }
 layout(std430, binding = 2) writeonly buffer BufO16 { float16_t o16[]; };
 layout(std430, binding = 2) writeonly buffer BufO32 { float o32[]; };
 layout(std430, binding = 3) readonly buffer BufBias { float bias[]; };
@@ -55,8 +59,8 @@ void main() {
     }
     const uint total = p.B * p.Cout * p.Tout;
     if (gid >= total) return;
-    const uint t = gid % p.Tout;
-    const uint co = (gid / p.Tout) % p.Cout;
+    const uint t = CO_FAST ? (gid / p.Cout) % p.Tout : gid % p.Tout;
+    const uint co = CO_FAST ? gid % p.Cout : (gid / p.Tout) % p.Cout;
     const uint b = gid / (p.Tout * p.Cout);
     const uint cig = p.Cin / p.G;
     const uint g = co / (p.Cout / p.G);
@@ -65,7 +69,7 @@ void main() {
         const uint wb = (co * cig + ci) * p.KS;
         for (uint k = 0u; k < p.KS; ++k) {
             int ts = int(t * p.S) - p.P + int(k * p.DIL);
-            s = fma(float(w[wb + k]), xin(b, g * cig + ci, ts), s);
+            s = fma(ldw(wb + k), xin(b, g * cig + ci, ts), s);
         }
     }
     const uint oi = b * p.o_sb + co * p.o_sc + t * p.o_st;

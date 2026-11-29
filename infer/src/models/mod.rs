@@ -4,6 +4,7 @@ pub mod wav2vec2;
 pub mod whisper;
 pub mod resnet293;
 pub mod nemotron;
+pub mod parakeet;
 
 use crate::Error;
 

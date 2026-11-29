@@ -4,7 +4,19 @@
 // local window |i - j| <= WIN (WIN = 0: full). Same flash loop and the same masking rule as K5a: keys
 // outside the length or window are never visited; a row with no visible key outputs exact zeros (what
 // NeMo's masked_fill(0) produces). The position table p is [P, H, D] addressed by p_st / p_sh.
+// Query rows are Q0 + (local index), heads H0 + (workgroup y): an op split along queries or heads moves
+// Q0 / H0, never the key or window math.
+// SGQ (the f32 path, Parakeet): one subgroup of SG lanes per query, lane l owning dims l, l + SG, ...;
+// (LPQ > 0: groups of LPQ lanes, one query each) every score is the lane partial (q+u).k + (q+v).p reduced by a fixed xor butterfly, so a query's
+// bits depend on its row, its keys and SG only. QKV_F32: q, k, v and p stored f32. CHUNK_ACC (as K5a):
+// per key chunk of KC (counted from the window start) the chunk max, its exp-sum and weighted values
+// from zero, merged once per chunk into the running (max, sum, out).
+// Key spans (CHUNK_ACC with SGQ): an op visits a query's chunks [C0, C0 + CN) only (CN = 0: all), loading
+// the running (max, sum, out) left by the op before it from binding 8 when C0 > 0 and storing it when chunks
+// remain; the state is f32 as in registers, so a query's bits are the unsplit op's, wherever the spans cut.
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
 
 layout(local_size_x_id = 0) in;
@@ -12,6 +24,11 @@ layout(constant_id = 1) const uint D = 64;
 layout(constant_id = 2) const uint KC = 32;
 layout(constant_id = 3) const bool OUT_F32 = false;
 layout(constant_id = 4) const bool HAS_KLEN = false;
+layout(constant_id = 5) const bool SGQ = false;
+layout(constant_id = 6) const bool QKV_F32 = false;
+layout(constant_id = 7) const bool CHUNK_ACC = false;
+layout(constant_id = 8) const uint SG = 64;
+layout(constant_id = 9) const uint LPQ = 0;   // SGQ lanes per query (0: the whole subgroup); a divisor of SG
 
 layout(std430, binding = 0) readonly buffer BufQ { float16_t q[]; };
 layout(std430, binding = 1) readonly buffer BufK { float16_t k[]; };
@@ -22,6 +39,12 @@ layout(std430, binding = 4) writeonly buffer BufO32 { float o32[]; };
 layout(std430, binding = 5) readonly buffer BufU { float ub[]; };
 layout(std430, binding = 6) readonly buffer BufVb { float vb[]; };
 layout(std430, binding = 7) readonly buffer BufLen { uint klen[]; };
+// key-span resumption (CHUNK_ACC, SGQ): per (b, h, i) the running (max, sum, out[D]) at ((b * NH + h) * T + i) * (D + 2)
+layout(std430, binding = 8) buffer BufState { float stt[]; };
+layout(std430, binding = 0) readonly buffer BufQ32 { float q32[]; };
+layout(std430, binding = 1) readonly buffer BufK32 { float k32[]; };
+layout(std430, binding = 2) readonly buffer BufV32 { float v32[]; };
+layout(std430, binding = 3) readonly buffer BufP32 { float pe32[]; };
 
 layout(push_constant) uniform Push {
     uint T;
@@ -33,12 +56,143 @@ layout(push_constant) uniform Push {
     int P0; int PI; int PJ;
     uint WIN;
     float scale;
+    uint Q0;
+    uint H0;
+    uint C0; uint CN; uint NH;
 } p;
 
+float ldq(uint i) { return QKV_F32 ? q32[i] : float(q[i]); }
+float ldk(uint i) { return QKV_F32 ? k32[i] : float(k[i]); }
+float ldv(uint i) { return QKV_F32 ? v32[i] : float(v[i]); }
+float ldp(uint i) { return QKV_F32 ? pe32[i] : float(pe[i]); }
+
+const uint LP = LPQ == 0u ? SG : LPQ;
+const uint DL = SGQ ? D / LP : 1u;   // dims per lane
+
+float bfly(float x) {
+    precise float v = x;
+    for (uint off = LP / 2u; off > 0u; off >>= 1u) v = v + subgroupShuffleXor(v, off);
+    return v;
+}
+
+void main_sgq() {
+    const uint lane = gl_SubgroupInvocationID % LP;
+    const uint QPW = gl_WorkGroupSize.x / LP;
+    const uint i = p.Q0 + gl_WorkGroupID.x * QPW + gl_LocalInvocationID.x / LP;
+    const uint h = p.H0 + gl_WorkGroupID.y;
+    const uint b = gl_WorkGroupID.z;
+    const uint L = HAS_KLEN ? min(klen[b], p.T) : p.T;
+    if (i >= p.T) return;
+    float qu[DL];
+    float qv[DL];
+    float ov[DL];
+    [[unroll]] for (uint e = 0u; e < DL; ++e) {
+        const uint d = lane + e * LP;
+        float qd = ldq(b * p.q_sb + h * p.q_sh + i * p.q_st + d);
+        precise float a = qd + ub[h * D + d];
+        precise float c = qd + vb[h * D + d];
+        qu[e] = a;
+        qv[e] = c;
+        ov[e] = 0.0;
+    }
+    uint jlo = 0u, jhi = L;
+    if (p.WIN > 0u) { jlo = i > p.WIN ? i - p.WIN : 0u; jhi = min(L, i + p.WIN + 1u); }
+    float m = F_NINF;
+    float l = 0.0;
+    const uint nch = i < L ? (jhi - jlo + KC - 1u) / KC : 0u;
+    const bool span = CHUNK_ACC && p.CN != 0u;
+    const uint c1 = span ? min(nch, p.C0 + p.CN) : nch;
+    const uint sbase = ((b * p.NH + h) * p.T + i) * (D + 2u);
+    if (span && p.C0 > 0u) {
+        if (p.C0 >= nch) return;   // finished (and written) by an earlier span
+        m = stt[sbase]; l = stt[sbase + 1u];
+        [[unroll]] for (uint e = 0u; e < DL; ++e) ov[e] = stt[sbase + 2u + lane + e * LP];
+    }
+    const uint jend = CHUNK_ACC ? min(jhi, jlo + c1 * KC) : jhi;
+    if (i < L) {
+        for (uint j0 = jlo + (span ? p.C0 * KC : 0u); j0 < jend; j0 += (CHUNK_ACC ? KC : jhi - jlo)) {
+            const uint jn = CHUNK_ACC ? min(KC, jhi - j0) : jhi - jlo;
+            if (CHUNK_ACC) {
+                float sc[KC];
+                float cm = F_NINF;
+                for (uint jj = 0u; jj < jn; ++jj) {
+                    const uint j = j0 + jj;
+                    const uint kb = b * p.k_sb + h * p.k_sh + j * p.k_st;
+                    const uint pb = uint(p.P0 + int(i) * p.PI + int(j) * p.PJ) * p.p_st + h * p.p_sh;
+                    precise float part = 0.0;
+                    [[unroll]] for (uint e = 0u; e < DL; ++e) {
+                        const uint d = lane + e * LP;
+                        part = fma(qu[e], ldk(kb + d), part);
+                        part = fma(qv[e], ldp(pb + d), part);
+                    }
+                    precise float s = bfly(part) * p.scale;
+                    sc[jj] = s;
+                    cm = max(cm, s);
+                }
+                float cl = 0.0;
+                float co[DL];
+                [[unroll]] for (uint e = 0u; e < DL; ++e) co[e] = 0.0;
+                for (uint jj = 0u; jj < jn; ++jj) {
+                    const uint vbase = b * p.v_sb + h * p.v_sh + (j0 + jj) * p.v_st;
+                    precise float ex = exp_acc(sc[jj] - cm);
+                    cl = cl + ex;
+                    [[unroll]] for (uint e = 0u; e < DL; ++e) co[e] = fma(ex, ldv(vbase + lane + e * LP), co[e]);
+                }
+                if (cm > m) {
+                    precise float corr = exp_acc(m - cm);
+                    precise float t = l * corr;
+                    l = t + cl;
+                    [[unroll]] for (uint e = 0u; e < DL; ++e) { precise float u = ov[e] * corr; ov[e] = u + co[e]; }
+                    m = cm;
+                } else {
+                    precise float corr = exp_acc(cm - m);
+                    precise float t = cl * corr;
+                    l = l + t;
+                    [[unroll]] for (uint e = 0u; e < DL; ++e) { precise float u = co[e] * corr; ov[e] = ov[e] + u; }
+                }
+            } else {
+                for (uint j = jlo; j < jhi; ++j) {
+                    const uint kb = b * p.k_sb + h * p.k_sh + j * p.k_st;
+                    const uint pb = uint(p.P0 + int(i) * p.PI + int(j) * p.PJ) * p.p_st + h * p.p_sh;
+                    precise float part = 0.0;
+                    [[unroll]] for (uint e = 0u; e < DL; ++e) {
+                        const uint d = lane + e * LP;
+                        part = fma(qu[e], ldk(kb + d), part);
+                        part = fma(qv[e], ldp(pb + d), part);
+                    }
+                    precise float s = bfly(part) * p.scale;
+                    const uint vbase = b * p.v_sb + h * p.v_sh + j * p.v_st;
+                    if (s > m) {
+                        precise float corr = exp_acc(m - s);
+                        l = fma(l, corr, 1.0);
+                        [[unroll]] for (uint e = 0u; e < DL; ++e) ov[e] = fma(ov[e], corr, ldv(vbase + lane + e * LP));
+                        m = s;
+                    } else {
+                        precise float ex = exp_acc(s - m);
+                        l = l + ex;
+                        [[unroll]] for (uint e = 0u; e < DL; ++e) ov[e] = fma(ex, ldv(vbase + lane + e * LP), ov[e]);
+                    }
+                }
+            }
+        }
+    }
+    if (span && c1 < nch) {
+        if (lane == 0u) { stt[sbase] = m; stt[sbase + 1u] = l; }
+        [[unroll]] for (uint e = 0u; e < DL; ++e) stt[sbase + 2u + lane + e * LP] = ov[e];
+        return;
+    }
+    [[unroll]] for (uint e = 0u; e < DL; ++e) {
+        float y = l > 0.0 ? div_acc(ov[e], l) : 0.0;
+        uint oi = b * p.o_sb + h * p.o_sh + i * p.o_st + lane + e * LP;
+        if (OUT_F32) o32[oi] = y; else o16[oi] = float16_t(y);
+    }
+}
+
 void main() {
+    if (SGQ) { main_sgq(); return; }
     const uint WG = gl_WorkGroupSize.x;
-    const uint i = gl_WorkGroupID.x * WG + gl_LocalInvocationID.x;
-    const uint h = gl_WorkGroupID.y;
+    const uint i = p.Q0 + gl_WorkGroupID.x * WG + gl_LocalInvocationID.x;
+    const uint h = p.H0 + gl_WorkGroupID.y;
     const uint b = gl_WorkGroupID.z;
     const uint L = HAS_KLEN ? min(klen[b], p.T) : p.T;
     if (i >= p.T) return;

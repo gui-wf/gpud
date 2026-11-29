@@ -50,3 +50,5 @@ pub fn rf16(v: &[f32]) -> Vec<f32> { v.iter().map(|x| spirivia_infer::f16_val(sp
 pub mod w2v;
 pub mod r293;
 pub mod nem;
+pub mod nem_crc;
+pub mod pk;

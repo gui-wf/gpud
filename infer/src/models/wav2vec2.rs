@@ -258,7 +258,7 @@ pub fn build_with(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool, pr:
     if f32p {
         // extractor L0 as im2col (f32, K = 10) + split GEMM
         let col = act(&mut cx.b, "c0.col", lf[0], 10, false, false);
-        ops::conv1d(&mut cx.b, "c0.im2col", Conv1dSpec { MODE: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: true },
+        ops::conv1d(&mut cx.b, "c0.im2col", Conv1dSpec { MODE: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: true, CO_FAST: false, W_F32: false },
             Conv1dPush { B: bsz, Cin: 1, T: samples, Cout: C, Tout: lf[0], KS: 10, S: 5, P: 0, DIL: 1, G: 1, i_sc: samples, i_st: 1, i_sb: samples, o_sc: 0, o_st: 0, o_sb: 0, alpha: 1.0 },
             wave, None, col, None, None)?;
         cx.gemm("c0.gemm", "c0", ACT_NONE, true, gp(bt0, C, 10, 10, 10, C, C), col, x0, None, Offs::default())?;
@@ -268,7 +268,7 @@ pub fn build_with(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool, pr:
         // MEASURED 25 ms at 128 frames), then an exact 2-D copy to time-major rows
         let x0c = act(&mut cx.b, "c0.xc", lf[0], C, false, false);
         let (cw, cb) = (cx.wt("c0.w")?, cx.wt("c0.b")?);
-        ops::conv1d(&mut cx.b, "c0", Conv1dSpec { MODE: 0, ACT: 0, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: true },
+        ops::conv1d(&mut cx.b, "c0", Conv1dSpec { MODE: 0, ACT: 0, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: true, CO_FAST: false, W_F32: false },
             Conv1dPush { B: bsz, Cin: 1, T: samples, Cout: C, Tout: lf[0], KS: 10, S: 5, P: 0, DIL: 1, G: 1, i_sc: samples, i_st: 1, i_sb: samples, o_sc: bt0, o_st: 1, o_sb: lf[0], alpha: 1.0 },
             wave, Some(cw), x0c, Some(cb), None)?;
         ops::eltwise(&mut cx.b, "c0.t", EltwiseSpec { OP: 30, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: bt0, cols: C, is0: 1, is1: bt0, os0: C, os1: 1 }, x0c, None, x0)?;
@@ -280,7 +280,7 @@ pub fn build_with(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool, pr:
         if l > 0 {
             let (ks, s) = CONV[l];
             let col = act(&mut cx.b, &format!("c{l}.col"), lf[l], C * ks, true, false);
-            ops::conv1d(&mut cx.b, &format!("c{l}.im2col"), Conv1dSpec { MODE: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: f32p, OUT_F32: f32p },
+            ops::conv1d(&mut cx.b, &format!("c{l}.im2col"), Conv1dSpec { MODE: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: f32p, OUT_F32: f32p, CO_FAST: false, W_F32: false },
                 Conv1dPush { B: bsz, Cin: C, T: lf[l - 1], Cout: C, Tout: lf[l], KS: ks, S: s, P: 0, DIL: 1, G: 1, i_sc: 1, i_st: C, i_sb: lf[l - 1] * C, o_sc: 0, o_st: 0, o_sb: 0, alpha: 1.0 },
                 g, None, col, None, None)?;
             x = act(&mut cx.b, &format!("c{l}.x"), lf[l], C, false, false);
@@ -306,7 +306,7 @@ pub fn build_with(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool, pr:
     let cg = D / POS_G;
     for gi in 0..POS_G {
         let col = act(&mut cx.b, &format!("pos.col{gi}"), tf, cg * POS_K, true, false);
-        ops::conv1d_at(&mut cx.b, &format!("pos.im2col{gi}"), Conv1dSpec { MODE: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: f32p },
+        ops::conv1d_at(&mut cx.b, &format!("pos.im2col{gi}"), Conv1dSpec { MODE: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: f32p, CO_FAST: false, W_F32: false },
             Conv1dPush { B: bsz, Cin: cg, T: tf, Cout: cg, Tout: tf, KS: POS_K, S: 1, P: (POS_K / 2) as i32, DIL: 1, G: 1, i_sc: 1, i_st: D, i_sb: tf * D, o_sc: 0, o_st: 0, o_sb: 0, alpha: 1.0 },
             hm, (gi * cg) as u64 * 4, None, col, None, None)?;
         let k = cg * POS_K;
