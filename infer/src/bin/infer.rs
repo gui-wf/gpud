@@ -4,7 +4,7 @@
 //!   spirivia-infer verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate]
 //!                                                warm-up battery + gate, pipeline binaries, blob hashes
 //!   spirivia-infer pack-nemotron <model.safetensors> <out.blob>
-//!   spirivia-infer diarize --blob FILE [--precision split|fma] [--validate] [--slots N] [--logits F32FILE] [--json FILE] <wav>...
+//!   spirivia-infer diarize --blob FILE [--precision fma|fmatiled|split] [--validate] [--slots N] [--logits F32FILE] [--json FILE] <wav>...
 //!                                                Nemotron-3-Diarization on the GPU, one file at a time
 //!                                                (or side by side with --slots), segments as diarize.py
 //!   spirivia-infer bench [--rounds N] [--json FILE]
@@ -246,7 +246,7 @@ fn diarize(args: &[String]) -> Result<(), Error> {
     let t_wall = std::time::Instant::now();
     let c0 = cpu_s();
     let blob_path = arg(args, "--blob").ok_or_else(|| Error::Input("--blob".into()))?;
-    let pr = arg(args, "--precision").map(|s| Precision::parse(&s).ok_or_else(|| Error::Input(format!("precision {s}")))).transpose()?.unwrap_or(Precision::F32Split);
+    let pr = arg(args, "--precision").map(|s| Precision::parse(&s).ok_or_else(|| Error::Input(format!("precision {s}")))).transpose()?.unwrap_or(Precision::F32Fma);
     let slots: u32 = arg(args, "--slots").map(|s| s.parse().unwrap_or(1)).unwrap_or(1);
     let validate = args.iter().any(|a| a == "--validate");
     let mut wavs = Vec::new();
@@ -279,7 +279,7 @@ fn diarize(args: &[String]) -> Result<(), Error> {
     let audio: f64 = files.iter().map(|f| f.len() as f64 / 16000.0).sum();
     let mut outs = Vec::new();
     for (w, r) in wavs.iter().zip(&res) {
-        let segs: Vec<serde_json::Value> = r.segments.iter().filter(|s| s.end > s.start).map(|s| serde_json::json!([s.start_s(), s.end_s(), format!("SPEAKER_{:02}", s.speaker)])).collect();
+        let segs: Vec<serde_json::Value> = nemotron::production_order(&r.segments).iter().map(|s| serde_json::json!([s.start_s(), s.end_s(), format!("SPEAKER_{:02}", s.speaker)])).collect();
         outs.push(serde_json::json!({"wav": w, "frames": r.frames, "chunks": r.chunks, "segments": segs}));
     }
     if let Some(lf) = arg(args, "--logits") {

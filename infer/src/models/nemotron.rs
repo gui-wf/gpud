@@ -23,8 +23,10 @@
 //! at the row after the input exactly as the reference's zero padding. So a chunk's logits do not
 //! depend on the slot, the batch or the neighbours (T4).
 //!
-//! Precision: f32 activations everywhere; every GEMM f32-grade: `F32Split` (hi/lo f16 weights, A and
-//! B split on the matrix units, the wav2vec2 plan) or `F32Fma` (K2 with f32 A and B).
+//! Precision: f32 activations everywhere; every GEMM f32-grade. Plans: `F32Fma` (K2, f32 A and B,
+//! adopted by T8: fastest per audio-s with T2/T3/T4 passed), `F32FmaTiled` (K2 PARTS = K/16, closest
+//! to the exact function in T1), `F32Split` (hi/lo f16 weights on the matrix units, the wav2vec2 plan).
+//! Attention uses K5a CHUNK_ACC (per-chunk sums), which T1 measured as the main error source otherwise.
 
 use crate::blob::{self, Blob, Format};
 use crate::ops::{self, GemmKernel, Offs};
@@ -179,12 +181,15 @@ pub fn pack(safetensors: &Path, out: &Path) -> Result<Vec<blob::Entry>, Error> {
 pub enum Precision {
     /// f32 activations; weights as hi/lo f16 pairs; GEMMs on the matrix units as hi*hi + (hi*lo + lo*hi) 2^-11.
     F32Split,
-    /// f32 activations and weights; GEMMs on K2 (packed FMA, f32 A and B).
+    /// f32 activations and weights; GEMMs on K2 (packed FMA, f32 A and B), one sequential sum over K.
     F32Fma,
+    /// F32Fma with every 16-wide k tile summed from zero and the tiles added in order (K2 PARTS = K/16):
+    /// closer to the exact function (T1), slower.
+    F32FmaTiled,
 }
 impl Precision {
-    pub fn name(self) -> &'static str { match self { Precision::F32Split => "nemotron-f32split-v1", Precision::F32Fma => "nemotron-f32fma-v1" } }
-    pub fn parse(s: &str) -> Option<Precision> { match s { "split" | "f32split" => Some(Precision::F32Split), "fma" | "f32fma" => Some(Precision::F32Fma), _ => None } }
+    pub fn name(self) -> &'static str { match self { Precision::F32Split => "nemotron-f32split-v1", Precision::F32Fma => "nemotron-f32fma-v1", Precision::F32FmaTiled => "nemotron-f32fma-tiled-v1" } }
+    pub fn parse(s: &str) -> Option<Precision> { match s { "split" | "f32split" => Some(Precision::F32Split), "fma" | "f32fma" => Some(Precision::F32Fma), "fmatiled" | "f32fmatiled" => Some(Precision::F32FmaTiled), _ => None } }
 }
 
 /// The checkpoint's weights in device memory (GTT), shared by every program.
@@ -196,7 +201,7 @@ impl Weights {
         let mut bufs = BTreeMap::new();
         for name in b.entries.keys() {
             let mat = name.ends_with(".w") || name.ends_with(".wl") || name.ends_with(".wf");
-            let used = !mat || match precision { Precision::F32Split => !name.ends_with(".wf"), Precision::F32Fma => name.ends_with(".wf") };
+            let used = !mat || match precision { Precision::F32Split => !name.ends_with(".wf"), Precision::F32Fma | Precision::F32FmaTiled => name.ends_with(".wf") };
             if used { bufs.insert(name.clone(), b.upload(dev, name, Residence::Gtt)?); }
         }
         if !bufs.contains_key("L30.fc2.b") || !bufs.contains_key("window") { return Err(Error::Blob("blob is not a Nemotron pack".into())); }
@@ -220,13 +225,13 @@ fn gp(m: u32, n: u32, k: u32, lda: u32, ldb: u32, ldc: u32, ldr: u32) -> GemmFma
     GemmFmaPush { M: m, N: n, K: k, lda, ldb, ldc, ldr, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 }
 }
 
-fn kernel(pr: Precision, act: u32, bias: bool, res: bool, m: u32, n: u32) -> GemmKernel {
+fn kernel(pr: Precision, act: u32, bias: bool, res: bool, m: u32, n: u32, k: u32) -> GemmKernel {
     match pr {
         Precision::F32Split => {
             let direct = m % 64 == 0 && n % 64 == 0;
             GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: true, RES_F32: true, KSTEPS: 1, A_SPLIT: true, B_SPLIT: true, DIRECT_C: direct })
         }
-        Precision::F32Fma => GemmKernel::Fma(GemmFmaSpec { TM: 4, TN: 4, PARTS: 1, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: true, RES_F32: true, A_F32: true, B_F32: true }),
+        Precision::F32Fma | Precision::F32FmaTiled => GemmKernel::Fma(GemmFmaSpec { TM: 4, TN: 4, PARTS: if pr == Precision::F32FmaTiled { k.div_ceil(16) } else { 1 }, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: true, RES_F32: true, A_F32: true, B_F32: true }),
     }
 }
 
@@ -249,10 +254,10 @@ impl Ctx<'_> {
     fn gemm(&mut self, label: &str, wname: &str, bias: bool, act: u32, p: GemmFmaPush, a: T, c: T, res: Option<T>) -> Result<(), Error> {
         let (w, wl) = match self.pr {
             Precision::F32Split => (self.wt(&format!("{wname}.w"))?, Some(self.wt(&format!("{wname}.wl"))?)),
-            Precision::F32Fma => (self.wt(&format!("{wname}.wf"))?, None),
+            Precision::F32Fma | Precision::F32FmaTiled => (self.wt(&format!("{wname}.wf"))?, None),
         };
         let bi = if bias { Some(self.wt(&format!("{wname}.b"))?) } else { None };
-        let k = kernel(self.pr, act, bias, res.is_some(), p.M, p.N);
+        let k = kernel(self.pr, act, bias, res.is_some(), p.M, p.N, p.K);
         ops::gemm_split(&mut self.b, label, k, p, 1, a, w, wl, c, bi, res, Offs::default())
     }
     fn ln(&mut self, label: &str, rows: u32, x: T, y: T, g: &str, bt: &str) -> Result<(), Error> {
@@ -609,6 +614,14 @@ pub fn segments(logits: &[f32], valid: usize) -> Vec<Segment> {
     }
     out.sort_by_key(|g| (g.start, g.speaker));
     out
+}
+
+/// The order nemotron/diarize.py writes: segments with end > start, sorted by (start, end, speaker)
+/// (its tuple sort; extract_speaker_dict's own order is (start, speaker)).
+pub fn production_order(segs: &[Segment]) -> Vec<Segment> {
+    let mut v: Vec<Segment> = segs.iter().copied().filter(|s| s.end > s.start).collect();
+    v.sort_by_key(|g| (g.start, g.end, g.speaker));
+    v
 }
 
 /// A whole-file result.

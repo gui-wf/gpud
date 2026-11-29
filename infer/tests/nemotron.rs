@@ -1,6 +1,6 @@
 //! Nemotron-3-Diarization on the device (T1, T2, T3, T4, T5), under the Khronos validation layer with
 //! synchronization validation (T7). Fixtures: tools/nemotron_ref.py (SPIRIVIA_INFER_FIXTURES), canary
-//! WAVs (SPIRIVIA_NEMOTRON_DATA). Precision plan: NEMOTRON_PRECISION (split | fma, default split).
+//! WAVs (SPIRIVIA_NEMOTRON_DATA). Precision plan: NEMOTRON_PRECISION (fma | fmatiled | split, default fma: T8 adopted it).
 mod common;
 use common::nem::*;
 use common::*;
@@ -8,7 +8,7 @@ use spirivia_infer::models::nemotron::{self as nm, Nemotron, Precision, SlotIn, 
 
 const CHUNKED: [&str; 4] = ["INST_032", "INST_030", "INST_038", "INST_023"];
 
-fn precision() -> Precision { std::env::var("NEMOTRON_PRECISION").ok().and_then(|s| Precision::parse(&s)).unwrap_or(Precision::F32Split) }
+fn precision() -> Precision { std::env::var("NEMOTRON_PRECISION").ok().and_then(|s| Precision::parse(&s)).unwrap_or(Precision::F32Fma) }
 
 // T1 bound: against the exact function (tools/nemotron_f64.py, float64 on the golden's own chunk
 // inputs), the device's error is at most 1.25x torch fp32's (max and RMS, per tap).
@@ -176,7 +176,7 @@ fn t3_canary_against_production() {
             floor_max = floor_max.max(fm);
             floor_flips = floor_flips.max(flips(pl, f.get("logits"), valid, f64::INFINITY).0);
         }
-        let segs: Vec<(u32, u32, u32)> = r.segments.iter().filter(|s| s.end > s.start).map(|s| (s.start, s.end, s.speaker)).collect();
+        let segs: Vec<(u32, u32, u32)> = nm::production_order(&r.segments).iter().map(|s| (s.start, s.end, s.speaker)).collect();
         let seg_eq = segs == prod.segments();
         // frame-level disagreement of the speaker sets (a DER numerator over all valid frames)
         let mut der = 0usize;
@@ -184,6 +184,7 @@ fn t3_canary_against_production() {
         eprintln!("{id}: {} frames, logits max {dm:.3e} rms {dr:.3e} (floor max {floor_max:.3e}); decision flips {dflip} (floor {floor_flips}); frames differing {der} ({:.4}%); segments {} vs {} equal {seg_eq}",
             r.frames, 100.0 * der as f64 / valid as f64, segs.len(), prod.segments().len());
         if dflip as f64 > (floor_flips as f64 * 1.25).max(0.0) && dflip > 0 { bad.push(id.clone()); }
+        if dflip == 0 && !seg_eq { bad.push(format!("{id} (segments)")); }
     }
     m.free(&mut dev);
     assert_no_validation_messages(&dev);
