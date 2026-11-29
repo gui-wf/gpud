@@ -23,6 +23,10 @@
 //!                                                one resident engine for all requests; OUT holds per
 //!                                                window 256 L2-normalised f32 then 256 raw (NaN when the
 //!                                                window has no frame); one JSON line of accounting each
+//!   spirivia-infer pack-nemotron <model.safetensors> <out.blob>
+//!   spirivia-infer diarize --blob FILE [--precision fma|fmatiled|split] [--validate] [--slots N] [--logits F32FILE] [--json FILE] <wav>...
+//!                                                Nemotron-3-Diarization on the GPU, one file at a time
+//!                                                (or side by side with --slots), segments as diarize.py
 
 use spirivia_infer::ops::{self, GemmKernel};
 use spirivia_infer::plan::{Builder, Kind, Program, DEFAULT_SLICE_MS};
@@ -50,6 +54,8 @@ fn main() {
         Some("pack-w2v") => pack_w2v(&args),
         Some("pack-resnet") => pack_resnet(&args),
         Some("embed") => embed(&args),
+        Some("pack-nemotron") => pack_nemotron(&args),
+        Some("diarize") => diarize(&args),
         _ => { eprintln!("usage: spirivia-infer facts | verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate] | bench [--rounds N] [--json FILE] | pack-w2v SAFETENSORS BLOB | align --blob BLOB --req REQ.json [--precision f16|split] [--batch N] [--out OUT.json] [--validate]"); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e}"); std::process::exit(1); }
@@ -412,5 +418,70 @@ fn embed(args: &[String]) -> Result<(), Error> {
         if !m.is_empty() { for x in &m { eprintln!("{x}"); } return Err(Error::Vulkan(format!("{} validation messages", m.len()))); }
     }
     eng.free(&mut dev);
+    Ok(())
+}
+
+fn pack_nemotron(args: &[String]) -> Result<(), Error> {
+    let (src, out) = (args.get(2).ok_or_else(|| Error::Input("pack-nemotron <safetensors> <out>".into()))?, args.get(3).ok_or_else(|| Error::Input("pack-nemotron <safetensors> <out>".into()))?);
+    let e = spirivia_infer::models::nemotron::pack(&PathBuf::from(src), &PathBuf::from(out))?;
+    println!("{out}: {} entries", e.len());
+    Ok(())
+}
+
+fn diarize(args: &[String]) -> Result<(), Error> {
+    use spirivia_infer::models::nemotron::{self, Nemotron, Precision};
+    let t_wall = std::time::Instant::now();
+    let c0 = cpu_s();
+    let blob_path = arg(args, "--blob").ok_or_else(|| Error::Input("--blob".into()))?;
+    let pr = arg(args, "--precision").map(|s| Precision::parse(&s).ok_or_else(|| Error::Input(format!("precision {s}")))).transpose()?.unwrap_or(Precision::F32Fma);
+    let slots: u32 = arg(args, "--slots").map(|s| s.parse().unwrap_or(1)).unwrap_or(1);
+    let validate = args.iter().any(|a| a == "--validate");
+    let mut wavs = Vec::new();
+    let mut i = 2;
+    while i < args.len() {
+        if ["--blob", "--precision", "--slots", "--logits", "--json", "--cache"].contains(&args[i].as_str()) { i += 2; continue; }
+        if args[i].starts_with("--") { i += 1; continue; }
+        wavs.push(args[i].clone());
+        i += 1;
+    }
+    let mut dev = Device::open(DeviceOptions { validation: validate, cache_dir: arg(args, "--cache").map(PathBuf::from) })?;
+    let blob = blob::Blob::open(&PathBuf::from(&blob_path))?;
+    let mut m = Nemotron::new(&mut dev, &blob, pr, nemotron::SLICE_MS)?;
+    m.warm(&mut dev, &[slots])?;
+    let c_ready = cpu_s();
+    let w_ready = t_wall.elapsed().as_secs_f64();
+    let mut files = Vec::new();
+    for w in &wavs { files.push(spirivia_infer::models::read_wav(w)?); }
+    let c_read = cpu_s();
+    let refs: Vec<&[f32]> = files.iter().map(|f| f.as_slice()).collect();
+    let g0 = m.gpu_s;
+    let res = if slots == 1 { refs.iter().map(|f| m.diarize(&mut dev, f)).collect::<Result<Vec<_>, _>>()? } else {
+        let mut out = Vec::new();
+        for grp in refs.chunks(slots as usize) { out.extend(m.diarize_many(&mut dev, grp, slots, &(0..grp.len()).collect::<Vec<_>>())?); }
+        out
+    };
+    let c_work = cpu_s() - c_read;
+    let gpu = m.gpu_s - g0;
+    let backend = m.backend(&dev);
+    let audio: f64 = files.iter().map(|f| f.len() as f64 / 16000.0).sum();
+    let mut outs = Vec::new();
+    for (w, r) in wavs.iter().zip(&res) {
+        let segs: Vec<serde_json::Value> = nemotron::production_order(&r.segments).iter().map(|s| serde_json::json!([s.start_s(), s.end_s(), format!("SPEAKER_{:02}", s.speaker)])).collect();
+        outs.push(serde_json::json!({"wav": w, "frames": r.frames, "chunks": r.chunks, "segments": segs}));
+    }
+    if let Some(lf) = arg(args, "--logits") {
+        let b: Vec<u8> = res.iter().flat_map(|r| r.logits.iter().flat_map(|x| x.to_le_bytes())).collect();
+        std::fs::write(&lf, b)?;
+    }
+    let msgs = dev.take_messages();
+    m.free(&mut dev);
+    let doc = serde_json::json!({
+        "backend": backend.hex(), "precision": pr.name(), "slots": slots, "audio_s": audio,
+        "cpu_s_ready": c_ready - c0, "wall_s_ready": w_ready, "cpu_s_work": c_work, "gpu_s": gpu, "cpu_s_total": cpu_s() - c0,
+        "wall_s": t_wall.elapsed().as_secs_f64(), "validation_messages": msgs.len(), "files": outs,
+    });
+    if let Some(j) = arg(args, "--json") { std::fs::write(&j, serde_json::to_string(&doc).unwrap())?; }
+    eprintln!("diarize: {} files, {audio:.1} audio-s, work cpu {c_work:.3} s, gpu {gpu:.3} s, validation messages {}", wavs.len(), msgs.len());
+    if validate && !msgs.is_empty() { for x in &msgs { eprintln!("{x}"); } return Err(Error::Vulkan(format!("{} validation messages", msgs.len()))); }
     Ok(())
 }

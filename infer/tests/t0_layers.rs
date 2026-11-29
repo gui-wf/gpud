@@ -74,7 +74,7 @@ fn rand16(r: &mut Rng, n: usize, s: f64) -> Vec<f32> { rf16(&(0..n).map(|_| (r.n
 
 /// q/k/v laid out [b, t, h, d].
 #[allow(clippy::too_many_arguments)]
-fn bidir(dev: &mut Device, bsz: usize, h: usize, tq: usize, tk: usize, d: usize, q: &[f32], k: &[f32], v: &[f32], klen: Option<&[u32]>, scale: f32) -> Vec<f32> {
+fn bidir(dev: &mut Device, bsz: usize, h: usize, tq: usize, tk: usize, d: usize, q: &[f32], k: &[f32], v: &[f32], klen: Option<&[u32]>, scale: f32, chunk: bool) -> Vec<f32> {
     let mut run = Run::new();
     let tqt = run.input("q", f16s(q));
     let tkt = run.input("k", f16s(k));
@@ -84,13 +84,15 @@ fn bidir(dev: &mut Device, bsz: usize, h: usize, tq: usize, tk: usize, d: usize,
     let hd = (h * d) as u32;
     let p = AttnBidirPush { Tq: tq as u32, Tk: tk as u32, q_st: hd, q_sh: d as u32, q_sb: tq as u32 * hd, k_st: hd, k_sh: d as u32, k_sb: tk as u32 * hd,
         v_st: hd, v_sh: d as u32, v_sb: tk as u32 * hd, o_st: hd, o_sh: d as u32, o_sb: tq as u32 * hd, scale };
-    ops::attn_bidir(&mut run.b, "attn", AttnBidirSpec { WG_X: 64, D: d as u32, KC: 32, OUT_F32: true, HAS_KLEN: klen.is_some(), QKV_F32: false }, p, bsz as u32, h as u32, tqt, tkt, tvt, to, tl).unwrap();
+    ops::attn_bidir(&mut run.b, "attn", AttnBidirSpec { WG_X: 64, D: d as u32, KC: 32, OUT_F32: true, HAS_KLEN: klen.is_some(), QKV_F32: false, CHUNK_ACC: chunk }, p, bsz as u32, h as u32, tqt, tkt, tvt, to, tl).unwrap();
     as_f32(&run.go(dev)[0])
 }
 
 #[test]
 fn k5a_attn_bidir_masked_and_padding_invariant() {
     let mut dev = open();
+    // the per-key form and the CHUNK_ACC form (per-chunk sums, merged), each against the oracle
+    for chunk in [false, true] {
     let (bsz, h, tq, tk, d) = (2usize, 3usize, 50usize, 70usize, 64usize);
     let mut r = Rng(51);
     let q = rand16(&mut r, bsz * tq * h * d, 1.0);
@@ -98,7 +100,7 @@ fn k5a_attn_bidir_masked_and_padding_invariant() {
     let v = rand16(&mut r, bsz * tk * h * d, 1.0);
     let klen = [70u32, 33];
     let scale = 0.125f32;
-    let g = bidir(&mut dev, bsz, h, tq, tk, d, &q, &k, &v, Some(&klen), scale);
+    let g = bidir(&mut dev, bsz, h, tq, tk, d, &q, &k, &v, Some(&klen), scale, chunk);
     let mut rv = vec![0.0; g.len()];
     let mut bd = vec![0.0; g.len()];
     for b in 0..bsz { for hh in 0..h { for i in 0..tq {
@@ -108,18 +110,19 @@ fn k5a_attn_bidir_masked_and_padding_invariant() {
         let (oo, ee) = o::attend(&qi, &kk, &vv, scale as f64, None, None);
         for x in 0..d { let idx = ((b * tq + i) * h + hh) * d + x; rv[idx] = oo[x]; bd[idx] = ee[x] + o::out32(oo[x]); }
     } } }
-    check("k5a", &g, &rv, &bd);
+    check(if chunk { "k5a chunk-acc" } else { "k5a" }, &g, &rv, &bd);
     // padding invariance: batch 1 alone with exactly its 33 keys equals its slice in the padded batch
     let k1: Vec<f32> = k[tk * h * d..(tk + 33) * h * d].to_vec();
     let v1: Vec<f32> = v[tk * h * d..(tk + 33) * h * d].to_vec();
-    let alone = bidir(&mut dev, 1, h, tq, 33, d, &q[tq * h * d..], &k1, &v1, None, scale);
+    let alone = bidir(&mut dev, 1, h, tq, 33, d, &q[tq * h * d..], &k1, &v1, None, scale, chunk);
     bits_eq("k5a padded == alone", &g[tq * h * d..], &alone);
     // and garbage in the padded keys changes nothing
     let mut kg = k.clone();
     let mut vg = v.clone();
     for j in 33..tk { for x in 0..h * d { kg[(tk + j) * h * d + x] = 1000.0; vg[(tk + j) * h * d + x] = -500.0; } }
-    let g2 = bidir(&mut dev, bsz, h, tq, tk, d, &q, &kg, &vg, Some(&klen), scale);
+    let g2 = bidir(&mut dev, bsz, h, tq, tk, d, &q, &kg, &vg, Some(&klen), scale, chunk);
     bits_eq("k5a pad contents", &g, &g2);
+    }
     assert_no_validation_messages(&dev);
 }
 
@@ -725,5 +728,42 @@ fn k12_pool_modes() {
     let rs: Vec<f64> = y.iter().map(|v| o::act(o::ACT_SIGMOID, *v as f64)).collect();
     let bs: Vec<f64> = rs.iter().map(|v| (o::FN_ULPS + 1.0) * o::ulp32(*v) + o::U32 * v).collect();
     check("k12 sigmoid", &gs, &rs, &bs);
+    assert_no_validation_messages(&dev);
+}
+
+// ------------------------------------------------------------------------------------- eltwise OP 32
+
+/// Rotary embedding (HF rotate_half form): exact against the same f32 operations done on the host
+/// (each product rounded, then the sum), positions = row % period; a wrong half (sign or offset)
+/// is caught by the mutation check.
+#[test]
+fn eltwise_rope_is_exact() {
+    let mut dev = open();
+    let (rows, cols, hd, period) = (10usize, 128usize, 64usize, 4usize);
+    let mut r = Rng(91);
+    let x: Vec<f32> = (0..rows * cols).map(|_| r.normal() as f32).collect();
+    let tab: Vec<f32> = (0..period * hd).map(|_| r.sym(1.0) as f32).collect();
+    let mut run = Run::new();
+    let tx = run.input("x", f32s(&x));
+    let tt = run.input("tab", f32s(&tab));
+    let to = run.output("o", (rows * cols * 4) as u64);
+    ops::eltwise(&mut run.b, "rope", EltwiseSpec { OP: 32, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: rows as u32, cols: cols as u32, is0: hd as u32, is1: period as u32, os0: 0, os1: 0 }, tx, Some(tt), to).unwrap();
+    let g = as_f32(&run.go(&mut dev)[0]);
+    let h = hd / 2;
+    let want = |sign: f32| -> Vec<f32> {
+        (0..rows * cols).map(|i| {
+            let (rr, c) = (i / cols, i % cols);
+            let d = c % hd;
+            let j = d % h;
+            let pos = rr % period;
+            let (cs, sn) = (tab[pos * hd + j], tab[pos * hd + h + j]);
+            let other = if d < h { -x[i + h] } else { x[i - h] } * sign;
+            let t1 = x[i] * cs;
+            let t2 = other * sn;
+            t1 + t2
+        }).collect()
+    };
+    bits_eq("rope", &g, &want(1.0));
+    assert!(g.iter().zip(want(-1.0)).any(|(a, b)| a.to_bits() != b.to_bits()), "mutation (rotation sign) not caught");
     assert_no_validation_messages(&dev);
 }

@@ -493,7 +493,7 @@ pub fn build_encoder(dev: &mut Device, w: &Weights, cross: &CrossCache, nb: usiz
         let vq = c.b.view(&format!("{p}.v"), qkv, (2 * D * 2) as u64, kb - (2 * D * 2) as u64)?;
         let att = c.inter(&format!("{p}.att"), m * D * 2);
         let (s3, s1) = ((3 * D) as u32, D as u32);
-        ops::attn_bidir(&mut c.b, &format!("{p}.attn"), AttnBidirSpec { WG_X: 64, D: HD as u32, KC: 32, OUT_F32: false, HAS_KLEN: false, QKV_F32: false },
+        ops::attn_bidir(&mut c.b, &format!("{p}.attn"), AttnBidirSpec { WG_X: 64, D: HD as u32, KC: 32, OUT_F32: false, HAS_KLEN: false, QKV_F32: false, CHUNK_ACC: false },
             AttnBidirPush { Tq: ENC_T as u32, Tk: ENC_T as u32, q_st: s3, q_sh: HD as u32, q_sb: ENC_T as u32 * s3, k_st: s3, k_sh: HD as u32, k_sb: ENC_T as u32 * s3,
                 v_st: s3, v_sh: HD as u32, v_sb: ENC_T as u32 * s3, o_st: s1, o_sh: HD as u32, o_sb: ENC_T as u32 * s1, scale: 0.125 },
             nb as u32, HEADS as u32, qkv, kq, vq, att, None)?;

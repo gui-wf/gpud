@@ -686,6 +686,11 @@ pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: 
     let (n_in, n_out, n) = match s.OP {
         22 => (p.rows as u64 * 2 * p.cols as u64, p.rows as u64 * p.cols as u64, p.rows as u64 * p.cols as u64),
         30 => (extent(&[(p.rows as u64, p.is0 as u64), (p.cols as u64, p.is1 as u64)], 1), extent(&[(p.rows as u64, p.os0 as u64), (p.cols as u64, p.os1 as u64)], 1), p.rows as u64 * p.cols as u64),
+        32 => {
+            if !s.IN_F32 || p.is0 == 0 || p.is0 % 2 != 0 || p.cols % p.is0 != 0 || p.is1 == 0 { return Err(Error::Plan(format!("{label}: rotary needs f32 input, an even head dim dividing cols, and a position period"))); }
+            let n = p.rows as u64 * p.cols as u64;
+            (n, n, n)
+        }
         31 => {
             if p.is0 == 0 || p.rows % p.is0 != 0 { return Err(Error::Plan(format!("{label}: row mask needs rows a multiple of the per-batch length is0"))); }
             let n = p.rows as u64 * p.cols as u64;
@@ -697,6 +702,7 @@ pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: 
     need(b, label, o, n_out * e(s.OUT_F32))?;
     let mut binds = vec![Bind::r(0, a), Bind::w(2, o)];
     if s.OP == 20 || s.OP == 21 { let t = bb.ok_or_else(|| Error::Plan(format!("{label}: binary op needs b")))?; need(b, label, t, n * e(s.IN_F32))?; binds.push(Bind::r(1, t)); }
+    if s.OP == 32 { let t = bb.ok_or_else(|| Error::Plan(format!("{label}: rotary needs its table")))?; need(b, label, t, (p.rows.min(p.is1) as u64) * p.is0 as u64 * 4)?; binds.push(Bind::r(1, t)); }
     if s.OP == 31 { let t = bb.ok_or_else(|| Error::Plan(format!("{label}: row mask needs lengths")))?; need(b, label, t, (p.rows / p.is0) as u64 * 4)?; binds.push(Bind::r(1, t)); }
     let t_of = |n: u64| est((n * 60) as f64, (n * 12) as f64);
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;

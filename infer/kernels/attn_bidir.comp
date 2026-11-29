@@ -13,6 +13,10 @@ layout(constant_id = 2) const uint KC = 32;
 layout(constant_id = 3) const bool OUT_F32 = false;
 layout(constant_id = 4) const bool HAS_KLEN = false;
 layout(constant_id = 5) const bool QKV_F32 = false;   // q, k, v stored f32 (the f32-activation plans)
+// CHUNK_ACC: per key chunk, the chunk's scores first (max over the chunk), its exp-sum and weighted
+// values accumulated from zero, then merged into the running (max, sum, out) with one rescale: sums
+// grow per chunk, not per key (error ~ KC + Tk / KC adds instead of Tk), in a fixed order.
+layout(constant_id = 6) const bool CHUNK_ACC = false;
 
 layout(std430, binding = 0) readonly buffer BufQ { float16_t q[]; };
 layout(std430, binding = 1) readonly buffer BufK { float16_t k[]; };
@@ -66,6 +70,38 @@ void main() {
         }
         barrier();
         if (!live) continue;
+        if (CHUNK_ACC) {
+            float sc[KC];
+            float cm = F_NINF;
+            for (uint j = 0u; j < jn; ++j) {
+                precise float s = 0.0;
+                [[unroll]] for (uint d = 0u; d < D; ++d) s = fma(qv[d], sK[j * D + d], s);
+                s = s * p.scale;
+                sc[j] = s;
+                cm = max(cm, s);
+            }
+            float cl = 0.0;
+            float co[D];
+            [[unroll]] for (uint d = 0u; d < D; ++d) co[d] = 0.0;
+            for (uint j = 0u; j < jn; ++j) {
+                precise float e = exp_acc(sc[j] - cm);
+                cl = cl + e;
+                [[unroll]] for (uint d = 0u; d < D; ++d) co[d] = fma(e, sV[j * D + d], co[d]);
+            }
+            if (cm > m) {
+                precise float corr = exp_acc(m - cm);
+                precise float t = l * corr;
+                l = t + cl;
+                [[unroll]] for (uint d = 0u; d < D; ++d) { precise float u = ov[d] * corr; ov[d] = u + co[d]; }
+                m = cm;
+            } else {
+                precise float corr = exp_acc(cm - m);
+                precise float t = cl * corr;
+                l = l + t;
+                [[unroll]] for (uint d = 0u; d < D; ++d) { precise float u = co[d] * corr; ov[d] = ov[d] + u; }
+            }
+            continue;
+        }
         for (uint j = 0u; j < jn; ++j) {
             precise float s = 0.0;
             [[unroll]] for (uint d = 0u; d < D; ++d) s = fma(qv[d], sK[j * D + d], s);

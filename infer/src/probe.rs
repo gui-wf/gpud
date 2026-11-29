@@ -82,7 +82,7 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     let tk = s.in16("k", (t * d) as usize, 1.0);
     let tv = s.in16("v", (t * d) as usize, 1.0);
     let to = s.out("attn_bidir", (t * d * 4) as u64);
-    ops::attn_bidir(&mut s.b, "k5a", AttnBidirSpec { WG_X: 64, D: d, KC: 32, OUT_F32: true, HAS_KLEN: false, QKV_F32: false },
+    ops::attn_bidir(&mut s.b, "k5a", AttnBidirSpec { WG_X: 64, D: d, KC: 32, OUT_F32: true, HAS_KLEN: false, QKV_F32: false, CHUNK_ACC: false },
         AttnBidirPush { Tq: t, Tk: t, q_st: d, q_sh: 0, q_sb: 0, k_st: d, k_sh: 0, k_sb: 0, v_st: d, v_sh: 0, v_sb: 0, o_st: d, o_sh: 0, o_sb: 0, scale: 0.125 }, 1, 1, tq, tk, tv, to, None)?;
     let tp = s.in16("pe", ((2 * t - 1) * d) as usize, 1.0);
     let tu = s.in32("u", d as usize, 0.3);

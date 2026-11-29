@@ -314,7 +314,7 @@ pub fn build_with(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool, pr:
             Offs { a: 0, w: (gi * cg * k) as u64 * 2, c: (gi * cg) as u64 * 4, bias: (gi * cg) as u64 * 4, res: (gi * cg) as u64 * 4 })?;
     }
     // encoder layers
-    let attn = AttnBidirSpec { WG_X: 64, D: 64, KC: 32, OUT_F32: f32p, HAS_KLEN: true, QKV_F32: f32p };
+    let attn = AttnBidirSpec { WG_X: 64, D: 64, KC: 32, OUT_F32: f32p, HAS_KLEN: true, QKV_F32: f32p, CHUNK_ACC: false };
     let hd = D / HEADS;
     for i in 0..LAYERS {
         let p = |s: &str| format!("L{i}.{s}");
