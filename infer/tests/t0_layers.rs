@@ -148,7 +148,7 @@ fn k5b_attn_relpos_full_and_windowed() {
         let to = run.output("o", (t * h * d * 4) as u64);
         let hd = (h * d) as u32;
         let p = AttnRelposPush { T: t as u32, q_st: hd, q_sh: d as u32, q_sb: 0, k_st: hd, k_sh: d as u32, k_sb: 0, v_st: hd, v_sh: d as u32, v_sb: 0,
-            o_st: hd, o_sh: d as u32, o_sb: 0, p_st: hd, p_sh: d as u32, P0: t as i32 - 1, PI: -1, PJ: 1, WIN: win, scale: 0.125, Q0: 0 };
+            o_st: hd, o_sh: d as u32, o_sb: 0, p_st: hd, p_sh: d as u32, P0: t as i32 - 1, PI: -1, PJ: 1, WIN: win, scale: 0.125, Q0: 0, H0: 0, C0: 0, CN: 0, NH: 0 };
         ops::attn_relpos(&mut run.b, "relpos", AttnRelposSpec { WG_X: 64, D: d as u32, KC: 32, OUT_F32: true, HAS_KLEN: true, ..Default::default() }, p, 1, h as u32, npos as u32,
             tq_, tk_, tv_, tp_, to, tu, tvb, Some(tl)).unwrap();
         let g = as_f32(&run.go(&mut dev)[0]);

@@ -572,7 +572,7 @@ pub fn build_encoder(dev: &mut Device, w: &Weights, slots: u32, tb: u32, att: At
         let (u, vb) = (cx.wt(&p("bu"))?, cx.wt(&p("bv"))?);
         let scale = 1.0f32 / (HD as f32).sqrt();
         ops::attn_relpos(&mut cx.b, &p("attn"), attn, AttnRelposPush { T: tb, q_st: D, q_sh: HD, q_sb: tb * D, k_st: D, k_sh: HD, k_sb: tb * D, v_st: D, v_sh: HD, v_sb: tb * D,
-            o_st: D, o_sh: HD, o_sb: tb * D, p_st: D, p_sh: HD, P0: center as i32, PI: -1, PJ: 1, WIN: win, scale, Q0: 0 }, slots, HEADS, npos, qkv[0], qkv[1], qkv[2], pe, ao, u, vb, Some(klen))?;
+            o_st: D, o_sh: HD, o_sb: tb * D, p_st: D, p_sh: HD, P0: center as i32, PI: -1, PJ: 1, WIN: win, scale, Q0: 0, H0: 0, C0: 0, CN: 0, NH: 0 }, slots, HEADS, npos, qkv[0], qkv[1], qkv[2], pe, ao, u, vb, Some(klen))?;
         let x2 = cx.act(&p("x2"), slots, tb, D, tapped(&p("x2")));
         cx.gemm(&p("o.gemm"), &p("o"), None, ACT_NONE, 1.0, gp(n, D, D, D, D, D, D), ao, x2, Some(x1), Offs::default())?;
         let a = cx.act(&p("a2"), slots, tb, D, false);

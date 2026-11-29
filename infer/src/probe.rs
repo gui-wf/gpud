@@ -88,7 +88,7 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     let tu = s.in32("u", d as usize, 0.3);
     let to = s.out("attn_relpos", (t * d * 4) as u64);
     ops::attn_relpos(&mut s.b, "k5b", AttnRelposSpec { WG_X: 64, D: d, KC: 32, OUT_F32: true, HAS_KLEN: false, ..Default::default() },
-        AttnRelposPush { T: t, q_st: d, q_sh: 0, q_sb: 0, k_st: d, k_sh: 0, k_sb: 0, v_st: d, v_sh: 0, v_sb: 0, o_st: d, o_sh: 0, o_sb: 0, p_st: d, p_sh: 0, P0: t as i32 - 1, PI: -1, PJ: 1, WIN: 4, scale: 0.125, Q0: 0 },
+        AttnRelposPush { T: t, q_st: d, q_sh: 0, q_sb: 0, k_st: d, k_sh: 0, k_sb: 0, v_st: d, v_sh: 0, v_sb: 0, o_st: d, o_sh: 0, o_sb: 0, p_st: d, p_sh: 0, P0: t as i32 - 1, PI: -1, PJ: 1, WIN: 4, scale: 0.125, Q0: 0, H0: 0, C0: 0, CN: 0, NH: 0 },
         1, 1, 2 * t - 1, tq, tk, tv, tp, to, tu, tu, None)?;
     let tl = s.inp("rowlen", u32b(&[24, 9]));
     let ti = s.inp("ind", u32b(&(0..2 * t).map(|i| (i % 3 == 0) as u32 * 0).collect::<Vec<_>>()));

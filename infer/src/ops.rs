@@ -4,7 +4,7 @@
 //! and adds it to the `Builder`. Programs (and the T0 tests, and the probe battery) go through these.
 
 use crate::Error;
-use crate::plan::{Bind, Builder, T, est, est_gemm};
+use crate::plan::{Bind, Builder, Kind, T, est, est_gemm};
 use crate::vk::*;
 
 fn e(f32: bool) -> u64 { if f32 { 4 } else { 2 } }
@@ -290,7 +290,7 @@ pub fn attn_relpos(b: &mut Builder, label: &str, s: AttnRelposSpec, p: AttnRelpo
     let lp = if s.LPQ == 0 { s.SG } else { s.LPQ };
     if s.SGQ && (s.WG_X % s.SG != 0 || s.D % lp != 0 || s.SG % lp != 0 || !lp.is_power_of_two()) { return Err(Error::Plan(format!("{label}: SGQ needs WG_X a multiple of SG, LPQ a power of two dividing SG and D"))); }
     if s.CHUNK_ACC && !s.SGQ { return Err(Error::Plan(format!("{label}: CHUNK_ACC is a SGQ variant"))); }
-    if p.Q0 != 0 { return Err(Error::Plan(format!("{label}: Q0 is set by the split, pass 0"))); }
+    if p.Q0 != 0 || p.H0 != 0 || p.C0 != 0 || p.CN != 0 { return Err(Error::Plan(format!("{label}: Q0, H0, C0 and CN are set by the split, pass 0"))); }
     let (bb, h, d, t) = (batch as u64, heads as u64, s.D as u64, p.T as u64);
     let ei = e(s.QKV_F32);
     for (name, tt, sb, sh, st) in [("q", q, p.q_sb, p.q_sh, p.q_st), ("k", k, p.k_sb, p.k_sh, p.k_st), ("v", v, p.v_sb, p.v_sh, p.v_st)] {
@@ -315,21 +315,51 @@ pub fn attn_relpos(b: &mut Builder, label: &str, s: AttnRelposSpec, p: AttnRelpo
     let mut binds = vec![Bind::r(0, q), Bind::r(1, k), Bind::r(2, v), Bind::r(3, pe), Bind::w(4, o), Bind::r(5, u), Bind::r(6, vb)];
     if let Some(l) = klen { binds.push(Bind::r(7, l)); }
     let keys = if p.WIN > 0 { (2 * p.WIN as u64 + 1).min(t) } else { t };
-    // split along query rows (Q0 moves; one query's bits depend only on its row and its keys)
-    let t_of = |nq: u64| est((bb * h * nq * keys * (6 * d + 30)) as f64, (bb * h * (nq * 3 + keys * nq) * d * ei) as f64);
+    // split along query rows (Q0 moves; one query's bits depend only on its row, its head and its keys),
+    // then (SGQ with CHUNK_ACC) along key spans of whole KC chunks, the running state through a scratch
+    // buffer (bit-identical to one op), else along heads (H0 moves)
+    let t_of = |nq: u64, nh: u64, nk: u64| est((bb * nh * nq * nk * (6 * d + 30)) as f64, (bb * nh * (nq * 3 + nk * nq) * d * ei + if nk < keys { bb * nh * nq * (d + 2) * 8 } else { 0 }) as f64);
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let per_group = if s.SGQ { (s.WG_X / lp) as u64 } else { s.WG_X as u64 };
+    let spans = s.SGQ && s.CHUNK_ACC;
+    let kc = s.KC as u64;
+    let nchunks = keys.div_ceil(kc);
+    // the widest query chunk whose single-chunk op (spans) or whole-key op fits, then the most chunks per span
     let mut chunk = t.div_ceil(per_group) * per_group;
-    while chunk > per_group && t_of(chunk) > cap { chunk = (chunk / 2).div_ceil(per_group) * per_group; }
+    let unit = if spans { kc.min(keys) } else { keys };
+    while chunk > per_group && t_of(chunk, h, unit) > cap { chunk = (chunk / 2).div_ceil(per_group) * per_group; }
+    let mut cn = if spans { nchunks } else { 0 };
+    if spans { while cn > 1 && t_of(chunk, h, (cn * kc).min(keys)) > cap { cn = cn.div_ceil(2); } }
+    let mut hc = h;
+    while hc > 1 && t_of(chunk, hc, if spans { (cn * kc).min(keys) } else { keys }) > cap { hc = hc.div_ceil(2); }
+    let split_keys = spans && cn < nchunks;
+    if split_keys {
+        let stt = b.tensor(&format!("{label}.state"), Kind::Intermediate, bb * h * t * (d + 2) * 4);
+        binds.push(Bind::rw(8, stt));
+    }
+    let nk_op = if split_keys { (cn * kc).min(keys) } else { keys };
     let (mut q0, mut part) = (0u64, 0);
     while q0 < t {
         let nq = chunk.min(t - q0);
-        let mut pp = p;
-        pp.Q0 = q0 as u32;
-        let lab = if chunk < t { format!("{label}#{part}") } else { label.to_string() };
-        b.op(&lab, &s, &pp, [nq.div_ceil(per_group) as u32, heads, batch], &binds, t_of(nq))?;
+        let mut c0 = 0u64;
+        loop {
+            let mut h0 = 0u64;
+            while h0 < h {
+                let nh = hc.min(h - h0);
+                let mut pp = p;
+                pp.Q0 = q0 as u32;
+                pp.H0 = h0 as u32;
+                pp.NH = heads;
+                if split_keys { pp.C0 = c0 as u32; pp.CN = cn as u32; }
+                let lab = if chunk < t || hc < h || split_keys { format!("{label}#{part}") } else { label.to_string() };
+                b.op(&lab, &s, &pp, [nq.div_ceil(per_group) as u32, nh as u32, batch], &binds, t_of(nq, nh, nk_op))?;
+                h0 += nh;
+                part += 1;
+            }
+            c0 += cn;
+            if !split_keys || c0 >= nchunks { break; }
+        }
         q0 += nq;
-        part += 1;
     }
     Ok(())
 }
