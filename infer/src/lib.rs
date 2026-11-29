@@ -8,6 +8,7 @@
 
 pub mod backend;
 pub mod blob;
+pub mod models;
 pub mod oracle;
 pub mod ops;
 pub mod plan;

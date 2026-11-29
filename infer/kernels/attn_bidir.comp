@@ -12,10 +12,14 @@ layout(constant_id = 1) const uint D = 64;
 layout(constant_id = 2) const uint KC = 32;
 layout(constant_id = 3) const bool OUT_F32 = false;
 layout(constant_id = 4) const bool HAS_KLEN = false;
+layout(constant_id = 5) const bool QKV_F32 = false;   // q, k, v stored f32 (an f32-grade plan)
 
 layout(std430, binding = 0) readonly buffer BufQ { float16_t q[]; };
 layout(std430, binding = 1) readonly buffer BufK { float16_t k[]; };
 layout(std430, binding = 2) readonly buffer BufV { float16_t v[]; };
+layout(std430, binding = 0) readonly buffer BufQ32 { float q32[]; };
+layout(std430, binding = 1) readonly buffer BufK32 { float k32[]; };
+layout(std430, binding = 2) readonly buffer BufV32 { float v32[]; };
 layout(std430, binding = 3) writeonly buffer BufO16 { float16_t o16[]; };
 layout(std430, binding = 3) writeonly buffer BufO32 { float o32[]; };
 layout(std430, binding = 4) readonly buffer BufLen { uint klen[]; };
@@ -44,7 +48,8 @@ void main() {
     float qv[D];
     float ov[D];
     [[unroll]] for (uint d = 0u; d < D; ++d) {
-        qv[d] = live ? float(q[b * p.q_sb + h * p.q_sh + i * p.q_st + d]) : 0.0;
+        const uint qi = b * p.q_sb + h * p.q_sh + i * p.q_st + d;
+        qv[d] = live ? (QKV_F32 ? q32[qi] : float(q[qi])) : 0.0;
         ov[d] = 0.0;
     }
     float m = F_NINF;
@@ -54,8 +59,10 @@ void main() {
         barrier();
         for (uint e = tid; e < jn * D; e += WG) {
             uint j = e / D, d = e % D;
-            sK[e] = float(k[b * p.k_sb + h * p.k_sh + (j0 + j) * p.k_st + d]);
-            sV[e] = float(v[b * p.v_sb + h * p.v_sh + (j0 + j) * p.v_st + d]);
+            const uint ki = b * p.k_sb + h * p.k_sh + (j0 + j) * p.k_st + d;
+            const uint vi = b * p.v_sb + h * p.v_sh + (j0 + j) * p.v_st + d;
+            sK[e] = QKV_F32 ? k32[ki] : float(k[ki]);
+            sV[e] = QKV_F32 ? v32[vi] : float(v[vi]);
         }
         barrier();
         if (!live) continue;

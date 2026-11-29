@@ -84,7 +84,7 @@ fn bidir(dev: &mut Device, bsz: usize, h: usize, tq: usize, tk: usize, d: usize,
     let hd = (h * d) as u32;
     let p = AttnBidirPush { Tq: tq as u32, Tk: tk as u32, q_st: hd, q_sh: d as u32, q_sb: tq as u32 * hd, k_st: hd, k_sh: d as u32, k_sb: tk as u32 * hd,
         v_st: hd, v_sh: d as u32, v_sb: tk as u32 * hd, o_st: hd, o_sh: d as u32, o_sb: tq as u32 * hd, scale };
-    ops::attn_bidir(&mut run.b, "attn", AttnBidirSpec { WG_X: 64, D: d as u32, KC: 32, OUT_F32: true, HAS_KLEN: klen.is_some() }, p, bsz as u32, h as u32, tqt, tkt, tvt, to, tl).unwrap();
+    ops::attn_bidir(&mut run.b, "attn", AttnBidirSpec { WG_X: 64, D: d as u32, KC: 32, OUT_F32: true, HAS_KLEN: klen.is_some(), QKV_F32: false }, p, bsz as u32, h as u32, tqt, tkt, tvt, to, tl).unwrap();
     as_f32(&run.go(dev)[0])
 }
 
@@ -701,5 +701,72 @@ fn k12_pool_modes() {
     let rs: Vec<f64> = y.iter().map(|v| o::act(o::ACT_SIGMOID, *v as f64)).collect();
     let bs: Vec<f64> = rs.iter().map(|v| (o::FN_ULPS + 1.0) * o::ulp32(*v) + o::U32 * v).collect();
     check("k12 sigmoid", &gs, &rs, &bs);
+    assert_no_validation_messages(&dev);
+}
+
+/// `bidir` with q/k/v stored f32 (the QKV_F32 variant).
+#[allow(clippy::too_many_arguments)]
+fn bidir32(dev: &mut Device, bsz: usize, h: usize, tq: usize, tk: usize, d: usize, q: &[f32], k: &[f32], v: &[f32], klen: Option<&[u32]>, scale: f32) -> Vec<f32> {
+    let mut run = Run::new();
+    let tqt = run.input("q", f32s(q));
+    let tkt = run.input("k", f32s(k));
+    let tvt = run.input("v", f32s(v));
+    let tl = klen.map(|l| run.input("klen", u32s(l)));
+    let to = run.output("o", (bsz * tq * h * d * 4) as u64);
+    let hd = (h * d) as u32;
+    let p = AttnBidirPush { Tq: tq as u32, Tk: tk as u32, q_st: hd, q_sh: d as u32, q_sb: tq as u32 * hd, k_st: hd, k_sh: d as u32, k_sb: tk as u32 * hd,
+        v_st: hd, v_sh: d as u32, v_sb: tk as u32 * hd, o_st: hd, o_sh: d as u32, o_sb: tq as u32 * hd, scale };
+    ops::attn_bidir(&mut run.b, "attn32", AttnBidirSpec { WG_X: 64, D: d as u32, KC: 32, OUT_F32: true, HAS_KLEN: klen.is_some(), QKV_F32: true }, p, bsz as u32, h as u32, tqt, tkt, tvt, to, tl).unwrap();
+    as_f32(&run.go(dev)[0])
+}
+
+/// QKV_F32: on f16-representable inputs the f32-storage variant is bit-equal to the f16 one (same
+/// math, only the loads differ); on full f32 inputs it is within the oracle bound.
+#[test]
+fn k5a_qkv_f32_variant() {
+    let mut dev = open();
+    let (bsz, h, tq, tk, d) = (2usize, 3usize, 40usize, 45usize, 32usize);
+    let mut r = Rng(77);
+    let q = rand16(&mut r, bsz * tq * h * d, 1.0);
+    let k = rand16(&mut r, bsz * tk * h * d, 1.0);
+    let v = rand16(&mut r, bsz * tk * h * d, 1.0);
+    let klen = [45u32, 20];
+    let a = bidir(&mut dev, bsz, h, tq, tk, d, &q, &k, &v, Some(&klen), 0.17);
+    let b = bidir32(&mut dev, bsz, h, tq, tk, d, &q, &k, &v, Some(&klen), 0.17);
+    bits_eq("k5a qkv f32 == f16 on f16 values", &a, &b);
+    let qf: Vec<f32> = (0..q.len()).map(|_| r.normal() as f32).collect();
+    let kf: Vec<f32> = (0..k.len()).map(|_| r.normal() as f32).collect();
+    let vf: Vec<f32> = (0..v.len()).map(|_| r.normal() as f32).collect();
+    let g = bidir32(&mut dev, bsz, h, tq, tk, d, &qf, &kf, &vf, Some(&klen), 0.17);
+    let mut rv = vec![0.0; g.len()];
+    let mut bd = vec![0.0; g.len()];
+    for bb in 0..bsz { for hh in 0..h { for i in 0..tq {
+        let qi: Vec<f64> = (0..d).map(|x| qf[((bb * tq + i) * h + hh) * d + x] as f64).collect();
+        let kk: Vec<Vec<f64>> = (0..klen[bb] as usize).map(|j| (0..d).map(|x| kf[((bb * tk + j) * h + hh) * d + x] as f64).collect()).collect();
+        let vv: Vec<Vec<f64>> = (0..klen[bb] as usize).map(|j| (0..d).map(|x| vf[((bb * tk + j) * h + hh) * d + x] as f64).collect()).collect();
+        let (oo, ee) = o::attend(&qi, &kk, &vv, 0.17, None, None);
+        for x in 0..d { let idx = ((bb * tq + i) * h + hh) * d + x; rv[idx] = oo[x]; bd[idx] = ee[x] + o::out32(oo[x]); }
+    } } }
+    check("k5a qkv f32", &g, &rv, &bd);
+    assert_no_validation_messages(&dev);
+}
+
+/// Dispatch splitting of K5a (by batch, then by query rows): a batch large enough to be split equals
+/// each of its texts run alone (one dispatch), bit for bit.
+#[test]
+fn k5a_split_dispatch_bit_equal() {
+    let mut dev = open();
+    let (bsz, h, t, d) = (6usize, 12usize, 512usize, 32usize);
+    let mut r = Rng(91);
+    let q = rand16(&mut r, bsz * t * h * d, 1.0);
+    let k = rand16(&mut r, bsz * t * h * d, 1.0);
+    let v = rand16(&mut r, bsz * t * h * d, 1.0);
+    let klen = [512u32, 300, 512, 17, 450, 512];
+    let all = bidir(&mut dev, bsz, h, t, t, d, &q, &k, &v, Some(&klen), 0.18);
+    for b in [0usize, 3, 5] {
+        let s = b * t * h * d..(b + 1) * t * h * d;
+        let one = bidir(&mut dev, 1, h, t, t, d, &q[s.clone()], &k[s.clone()], &v[s.clone()], Some(&klen[b..b + 1]), 0.18);
+        bits_eq(&format!("k5a split batch {b}"), &all[s], &one);
+    }
     assert_no_validation_messages(&dev);
 }

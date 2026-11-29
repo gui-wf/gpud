@@ -202,18 +202,54 @@ pub fn norm(b: &mut Builder, label: &str, s: NormSpec, mut p: NormPush, x: T, y:
 /// Bidirectional attention over B batches x H heads; klen (u32 per batch) when HAS_KLEN.
 #[allow(clippy::too_many_arguments)]
 pub fn attn_bidir(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidirPush, batch: u32, heads: u32, q: T, k: T, v: T, o: T, klen: Option<T>) -> Result<(), Error> {
+    attn_bidir_at(b, label, s, p, batch, heads, (q, 0), (k, 0), (v, 0), (o, 0), klen)
+}
+
+/// `attn_bidir` with each of q, k, v, o starting `off` elements into its tensor (q, k and v as column
+/// ranges of one fused projection; the offset is a binding offset, so the kernel is unchanged).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_bidir_at(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidirPush, batch: u32, heads: u32, (q, qo): (T, u64), (k, ko): (T, u64), (v, vo): (T, u64), (o, oo): (T, u64), klen: Option<T>) -> Result<(), Error> {
     if s.HAS_KLEN != klen.is_some() { return Err(Error::Plan(format!("{label}: klen binding disagrees with spec"))); }
     let (bb, h, d) = (batch as u64, heads as u64, s.D as u64);
     let (tq, tk) = (p.Tq as u64, p.Tk as u64);
-    need(b, label, q, extent(&[(bb, p.q_sb as u64), (h, p.q_sh as u64), (tq, p.q_st as u64)], d) * 2)?;
-    need(b, label, k, extent(&[(bb, p.k_sb as u64), (h, p.k_sh as u64), (tk, p.k_st as u64)], d) * 2)?;
-    need(b, label, v, extent(&[(bb, p.v_sb as u64), (h, p.v_sh as u64), (tk, p.v_st as u64)], d) * 2)?;
-    need(b, label, o, extent(&[(bb, p.o_sb as u64), (h, p.o_sh as u64), (tq, p.o_st as u64)], d) * e(s.OUT_F32))?;
+    let eo = e(s.OUT_F32);
+    let ei = e(s.QKV_F32);
+    need(b, label, q, (qo + extent(&[(bb, p.q_sb as u64), (h, p.q_sh as u64), (tq, p.q_st as u64)], d)) * ei)?;
+    need(b, label, k, (ko + extent(&[(bb, p.k_sb as u64), (h, p.k_sh as u64), (tk, p.k_st as u64)], d)) * ei)?;
+    need(b, label, v, (vo + extent(&[(bb, p.v_sb as u64), (h, p.v_sh as u64), (tk, p.v_st as u64)], d)) * ei)?;
+    need(b, label, o, (oo + extent(&[(bb, p.o_sb as u64), (h, p.o_sh as u64), (tq, p.o_st as u64)], d)) * eo)?;
     if let Some(l) = klen { need(b, label, l, bb * 4)?; }
-    let mut binds = vec![Bind::r(0, q), Bind::r(1, k), Bind::r(2, v), Bind::w(3, o)];
-    if let Some(l) = klen { binds.push(Bind::r(4, l)); }
-    let t = est((bb * h * tq * tk * (4 * d + 30)) as f64, (bb * h * (tq + 2 * tk) * d * 2) as f64);
-    b.op(label, &s, &p, [tq.div_ceil(s.WG_X as u64) as u32, heads, batch], &binds, t)
+    let t_of = |nb: u64, nq: u64| est((nb * h * nq * tk * (4 * d + 30)) as f64, (nb * h * (nq + 2 * tk) * d * ei) as f64);
+    // split by batches, then (one batch still too long) by query rows in multiples of the workgroup, so
+    // each dispatch stays under half the pre-flight cap; a query row's bits do not depend on the split
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let wg = s.WG_X as u64;
+    let mut nb = bb;
+    while nb > 1 && t_of(nb, tq) > cap { nb = nb.div_ceil(2); }
+    let mut nq = tq.div_ceil(wg) * wg;
+    while nq > wg && t_of(nb, nq) > cap { nq = (nq / 2).div_ceil(wg) * wg; }
+    let split = nb < bb || nq < tq;
+    let mut part = 0;
+    let mut b0 = 0u64;
+    while b0 < bb {
+        let cb = nb.min(bb - b0);
+        let mut t0 = 0u64;
+        while t0 < tq {
+            let cq = nq.min(tq - t0);
+            let (qa, oa) = (qo + b0 * p.q_sb as u64 + t0 * p.q_st as u64, oo + b0 * p.o_sb as u64 + t0 * p.o_st as u64);
+            let (ka, va) = (ko + b0 * p.k_sb as u64, vo + b0 * p.v_sb as u64);
+            let mut binds = vec![Bind::r(0, q).at(qa * ei, 0), Bind::r(1, k).at(ka * ei, 0), Bind::r(2, v).at(va * ei, 0), Bind::w(3, o).at(oa * eo, extent(&[(cb, p.o_sb as u64), (h, p.o_sh as u64), (cq, p.o_st as u64)], d) * eo)];
+            if let Some(l) = klen { binds.push(Bind::r(4, l).at(b0 * 4, 0)); }
+            let mut pp = p;
+            pp.Tq = cq as u32;
+            let lab = if split { format!("{label}#{part}") } else { label.to_string() };
+            b.op(&lab, &s, &pp, [cq.div_ceil(wg) as u32, heads, cb as u32], &binds, t_of(cb, cq))?;
+            t0 += cq;
+            part += 1;
+        }
+        b0 += cb;
+    }
+    Ok(())
 }
 
 // ----------------------------------------------------------------------------------------------- K5b
