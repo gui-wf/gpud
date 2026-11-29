@@ -10,7 +10,8 @@ writes; the Rust tests refuse a fixture whose CRC differs from this file's (a st
       an emulation of spirivia-infer's precision plan (f16 weights; f16 storage where the GPU program
       stores f16; f32 elsewhere), plus the max |x| at every f16 storage point.
   align <wav> <asr.pkl> <out_dir> <tag>
-      whisperx.align exactly as the lab calls it (pt, cpu, no char alignments), with each segment's
+      whisperx.align exactly as the lab calls it (pt, cpu, no char alignments, inside the lab's
+      trimmed_char_tails: `trimmed_char_tails` below is a copy of spirivia-lab liblab/asr.py's), with each segment's
       emissions (log_softmax of the model's logits, as whisperx computes them), the punkt sentence spans
       it used, and its output, floats as IEEE bit patterns.
 
@@ -201,6 +202,70 @@ def golden(wav, asr_pkl, out_dir, tag, seg, t0, t1):
 
 # -------------------------------------------------------------------------------------------- align
 
+class trimmed_char_tails:
+    """spirivia-lab liblab/asr.py `trimmed_char_tails` (the rule, its why there): a char's span ends after
+    its last frame where its own emission (the wildcard's best non-blank) beats the blank, at least its
+    first frame kept, score the mean over the kept frames, starts unchanged; within a word only the
+    dictionary chars heard (own emission beats blank on the entry frame or in the span) carry times (the
+    rest NaN); with none heard, all its dictionary chars; with no dictionary char, its wildcards."""
+
+    def __enter__(self):
+        import whisperx.alignment as wa
+        self._wa, self._bt, self._mr = wa, wa.backtrack_beam, wa.merge_repeats
+        seen = {}
+
+        def backtrack_beam(trellis, emission, tokens, blank_id=0, beam_width=5):
+            seen.update(emission=emission, tokens=tokens, blank=blank_id)
+            return self._bt(trellis, emission, tokens, blank_id, beam_width)
+
+        def merge_repeats(path, transcript):
+            return merge_repeats_trimmed(path, transcript, seen["emission"], seen["tokens"], seen["blank"])
+
+        wa.backtrack_beam, wa.merge_repeats = backtrack_beam, merge_repeats
+        return self
+
+    def __exit__(self, *exc):
+        self._wa.backtrack_beam, self._wa.merge_repeats = self._bt, self._mr
+
+
+def merge_repeats_trimmed(path, transcript, emission, tokens, blank_id):
+    from whisperx.alignment import Segment, get_wildcard_emission
+
+    def emitted(t, tok):
+        e = emission[t]
+        own = e[tok] if tok >= 0 else get_wildcard_emission(e, [tok], blank_id)[0]
+        return bool(own > e[blank_id])
+
+    i1, i2 = 0, 0
+    segments, heard = [], []
+    while i1 < len(path):
+        while i2 < len(path) and path[i1].token_index == path[i2].token_index:
+            i2 += 1
+        tok = tokens[path[i1].token_index]
+        k = i2
+        while k > i1 + 1 and not emitted(path[k - 1].time_index, tok):
+            k -= 1
+        t0 = path[i1].time_index
+        heard.append(emitted(path[k - 1].time_index, tok) or (t0 > 0 and emitted(t0 - 1, tok)))
+        score = sum(path[j].score for j in range(i1, k)) / (k - i1)
+        segments.append(Segment(transcript[path[i1].token_index], t0, path[k - 1].time_index + 1, score))
+        i1 = i2
+    if len(segments) != len(tokens):
+        return segments
+    # per word ("|"-separated): only its heard dictionary chars carry times; with none heard, all its
+    # dictionary chars; with no dictionary char, its wildcards
+    w0 = 0
+    for i in range(len(tokens) + 1):
+        if i == len(tokens) or transcript[i] == "|":
+            ks = range(w0, i)
+            timed = [k for k in ks if tokens[k] != -1 and heard[k]] or [k for k in ks if tokens[k] != -1] or list(ks)
+            for k in ks:
+                if k not in timed:
+                    segments[k].start = segments[k].end = float("nan")
+            w0 = i + 1
+    return segments
+
+
 def align(wav, asr_pkl, out_dir, tag, threads):
     setup(threads)
     import whisperx
@@ -210,7 +275,8 @@ def align(wav, asr_pkl, out_dir, tag, threads):
     segs = segments(asr_pkl)
     ems = []
     hook = model.register_forward_hook(lambda m, i, o: ems.append(torch.log_softmax(o.logits, dim=-1)[0].clone()))
-    res = whisperx.align(segs, model, meta, audio, "cpu", return_char_alignments=False)
+    with trimmed_char_tails():
+        res = whisperx.align(segs, model, meta, audio, "cpu", return_char_alignments=False)
     hook.remove()
     splitter = nltk_load("tokenizers/punkt/english.pickle")
     spans = [list(splitter.span_tokenize(s["text"])) for s in segs]

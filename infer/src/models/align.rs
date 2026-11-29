@@ -8,7 +8,9 @@
 //!   (torch's CPU cumsum accumulates float in double: MEASURED, equal on 5000 random values);
 //! - `backtrack_beam` with beam width 2: Python's stable sort (reverse=True keeps equal scores in
 //!   order), infinite scores skipped, point scores `exp` in f32;
-//! - `merge_repeats` mean as a sequential f64 sum (Python 3.11 `sum`);
+//! - `merge_repeats` mean as a sequential f64 sum (Python 3.11 `sum`), with the lab's trimmed char
+//!   tails (spans end at the last frame the char beats the blank; within a word only heard dictionary
+//!   chars carry times), which the reference applies the same way;
 //! - character times `round(x, 3)` with Python's correctly rounded `round`; word score through pandas'
 //!   `mean` (numpy pairwise sum with NaN filled by 0, divided by the count) and numpy's `round`
 //!   (rint(x * 1000) / 1000);
@@ -206,17 +208,46 @@ fn backtrack_beam(tr: &[f32], e: &Emission, tokens: &[i64], blank: usize, width:
     Some(best.path)
 }
 
-struct CharSeg { start: usize, end: usize, score: f64 }
+/// A char's frames [start, end) as whisperx's `merge_repeats` would give them, after the lab's
+/// trimmed char tails (spirivia-lab `liblab/asr.py` `trimmed_char_tails`); NaN for an untimed char.
+struct CharSeg { start: f64, end: f64, score: f64 }
 
-fn merge_repeats(path: &[Point]) -> Vec<CharSeg> {
+/// `merge_repeats` with the lab's rule on top (whisperx's trellis has no state after a token, so a
+/// stay scores the blank and every blank frame after a char joins its span):
+/// - a span ends after the last of its frames where the token's own emission beats the blank (the
+///   wildcard's best non-blank for `*`), compared in f32; at least its first frame stays; the score is
+///   the mean (sequential f64 sum) over the frames kept. Starts are unchanged.
+/// - within a word ("|"-separated) only the dictionary chars heard (own emission beats the blank on the
+///   frame that enters the char, or in its span) carry times; the rest are NaN, skipped by the word and
+///   sentence min/max. A word with no heard char keeps all its dictionary chars; one with no
+///   dictionary char (a number) keeps its wildcards. The trellis places unheard chars and wildcards
+///   wherever the blanks cost least, so they would pull word edges into gaps.
+fn merge_repeats(path: &[Point], e: &Emission, tokens: &[i64], clean: &[char], blank: usize) -> Vec<CharSeg> {
+    let emitted = |t: usize, tok: i64| wildcard(e, t, tok, blank) > e.at(t, blank);
     let (mut i1, mut i2) = (0, 0);
-    let mut out = Vec::new();
+    let (mut out, mut heard) = (Vec::new(), Vec::new());
     while i1 < path.len() {
         while i2 < path.len() && path[i1].token == path[i2].token { i2 += 1; }
+        let tok = tokens[path[i1].token];
+        let mut k = i2;
+        while k > i1 + 1 && !emitted(path[k - 1].time, tok) { k -= 1; }
+        let t0 = path[i1].time;
+        heard.push(emitted(path[k - 1].time, tok) || (t0 > 0 && emitted(t0 - 1, tok)));
         let mut s = 0f64;
-        for p in &path[i1..i2] { s += p.score; }
-        out.push(CharSeg { start: path[i1].time, end: path[i2 - 1].time + 1, score: s / (i2 - i1) as f64 });
+        for p in &path[i1..k] { s += p.score; }
+        out.push(CharSeg { start: t0 as f64, end: (path[k - 1].time + 1) as f64, score: s / (k - i1) as f64 });
         i1 = i2;
+    }
+    if out.len() != tokens.len() { return out; } // align() reports it
+    let mut w0 = 0;
+    for i in 0..=tokens.len() {
+        if i == tokens.len() || clean[i] == '|' {
+            let dict: Vec<usize> = (w0..i).filter(|&k| tokens[k] != -1).collect();
+            let heard_dict: Vec<usize> = dict.iter().copied().filter(|&k| heard[k]).collect();
+            let timed = if !heard_dict.is_empty() { heard_dict } else if !dict.is_empty() { dict } else { (w0..i).collect() };
+            for k in w0..i { if !timed.contains(&k) { out[k].start = f64::NAN; out[k].end = f64::NAN; } }
+            w0 = i + 1;
+        }
     }
     out
 }
@@ -295,7 +326,7 @@ pub fn align(segs: &[SegIn], spans: &[Vec<(usize, usize)>], d: &Dict, preps: &[P
         if e.data.len() != e.frames * e.vocab || e.frames == 0 || blank >= e.vocab { return Err(AlignError::Emissions(sdx)); }
         let tr = trellis(e, tokens, blank);
         let Some(path) = backtrack_beam(&tr, e, tokens, blank, 2) else { out.push(keep); continue };
-        let cs = merge_repeats(&path);
+        let cs = merge_repeats(&path, e, tokens, clean, blank);
         if cs.len() != clean.len() { return Err(AlignError::Raises(sdx, "path does not cover every token")); }
         if e.frames < 2 { return Err(AlignError::Raises(sdx, "division by zero: one emission frame")); }
         let (t1, t2) = (s.start, s.end);
@@ -311,8 +342,8 @@ pub fn align(segs: &[SegIn], spans: &[Vec<(usize, usize)>], d: &Dict, preps: &[P
             let (mut st, mut en, mut sc) = (None, None, None);
             if nextc == Some(&cdx) {
                 let c = &cs[k];
-                st = Some(py_round3(c.start as f64 * ratio + t1));
-                en = Some(py_round3(c.end as f64 * ratio + t1));
+                st = Some(py_round3(c.start * ratio + t1));
+                en = Some(py_round3(c.end * ratio + t1));
                 sc = Some(py_round3(c.score));
                 k += 1;
                 nextc = pos.next();
@@ -375,6 +406,31 @@ mod tests {
         assert_eq!(py_round3(0.1875), 0.188);
         assert_eq!(py_round3(2.675), 2.675);
         assert_eq!(np_round3(0.0625), 0.062);
+    }
+    /// "ab abb." over 50 frames: the second word is heard as "ab" at frames 20-24 (its last "b" is
+    /// never emitted), then a laugh (blank) up to the segment end, whose last frame is the next
+    /// speaker's first sound (the "." wildcard lands there). The second word ends after its last
+    /// heard char, not at the segment end.
+    #[test]
+    fn char_tails_end_at_their_last_emitted_frame() {
+        let d: Dict = [("<pad>", 0), ("a", 1), ("b", 2), ("|", 3)].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let (nf, nv) = (50, 4);
+        let mut data = vec![-20f32; nf * nv];
+        let mut put = |t: usize, v: usize| { for u in 0..nv { data[t * nv + u] = if u == v { -0.01 } else { -20.0 }; } };
+        for t in 0..nf { put(t, 0); }
+        for (t, v) in [(5, 1), (6, 1), (8, 2), (12, 3), (20, 1), (23, 2), (49, 1)] { put(t, v); }
+        let e = Emission { frames: nf, vocab: nv, data };
+        let segs = vec![SegIn { start: 0.0, end: 0.98, text: "ab abb.".into() }];
+        let preps = prepare(&segs, &d, 16000);
+        let got = align(&segs, &[vec![(0, 7)]], &d, &preps, &[Some(e)]).unwrap();
+        let w = &got.word_segments;
+        assert_eq!(w.len(), 2);
+        // the trellis consumes a token's emission on the transition into it, so a char's span starts
+        // one frame after the frame that emits it (whisperx's labelling, unchanged); the first "b" is
+        // emitted at 23, its span starts at 24 and keeps 24; the second "b" lands wherever the trellis
+        // puts it and is untimed; the blanks up to 48 are a gap
+        assert_eq!(w[1].end, Some(0.5), "{w:?}");
+        assert!(w[0].end.unwrap() < w[1].start.unwrap());
     }
     #[test]
     fn nearest_interpolation_rounds_half_down() {
