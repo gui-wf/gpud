@@ -84,7 +84,7 @@ fn own_math_functions() {
         let mut b = Builder::new();
         let a = b.tensor("x", Kind::Input, n as u64 * 4);
         let y = b.tensor("y", Kind::Output, n as u64 * 4);
-        ops::eltwise(&mut b, "unary", EltwiseSpec { OP: op, IN_F32: true, OUT_F32: true }, EltwisePush { n, ..Default::default() }, a, None, y).unwrap();
+        ops::forced::eltwise(&mut b, "unary", EltwiseSpec { OP: op, IN_F32: true, OUT_F32: true }, EltwisePush { n, ..Default::default() }, a, None, y).unwrap();
         let (p, _) = build_run(&mut dev, b, |d, p| p.write(d, a, 0, &f32s(&x)).unwrap());
         let g = as_f32(&p.read(&mut dev, y, 0, n as u64 * 4).unwrap());
         // the reference is evaluated at the f32 input and rounded to f32 (subnormal results flush
@@ -114,7 +114,7 @@ fn run_gemm(dev: &mut spirivia_infer::vk::Device, kern: GemmKernel, c: &GemmCase
     let tr = c.res.then(|| b.tensor("res", Kind::Input, (z * m * n * 2) as u64));
     let p = GemmFmaPush { M: m as u32, N: n as u32, K: k as u32, lda: k as u32, ldb: k as u32, ldc: n as u32, ldr: n as u32,
         sa: (m * k) as u32, sb: if tiled { 0 } else { (n * k) as u32 }, sc: (m * n) as u32, sr: (m * n) as u32, alpha: c.alpha };
-    ops::gemm(&mut b, "gemm", kern, p, z as u32, ta, tw, tc, tb, tr).unwrap();
+    ops::forced::gemm(&mut b, "gemm", kern, p, z as u32, ta, tw, tc, tb, tr).unwrap();
     let wb = if tiled { blob::tile16(n, k, &blob::to_f16(w)).iter().flat_map(|x| x.to_le_bytes()).collect() } else { f16s(w) };
     let (prog, _) = build_run(dev, b, |d, p| {
         p.write(d, ta, 0, &f16s(a)).unwrap();
@@ -214,11 +214,11 @@ fn k1_gemm_wmma_against_oracle_rowmajor_and_tiled() {
             // the other register tilings: tiling moves where a row is summed, never in what order
             for (wm, wn) in [(4u32, 4u32), (2, 4), (4, 2)] {
                 let sp = wmma_spec_t(c, parts, false, true, wm, wn);
-                if ops::wmma_shared_bytes(&sp) > ops::SHARED_MAX {
+                if ops::forced::wmma_shared_bytes(&sp) > ops::SHARED_MAX {
                     let mut b = Builder::new();
                     let t = b.tensor("x", Kind::Input, 1 << 20);
                     let p = GemmFmaPush { M: 16, N: 16, K: 16, lda: 16, ldb: 16, ldc: 16, ldr: 16, ..Default::default() };
-                    assert!(ops::gemm(&mut b, "big", GemmKernel::Wmma(sp), p, 1, t, t, t, None, None).is_err(), "over-shared tile must be refused");
+                    assert!(ops::forced::gemm(&mut b, "big", GemmKernel::Wmma(sp), p, 1, t, t, t, None, None).is_err(), "over-shared tile must be refused");
                     continue;
                 }
                 let v = run_gemm(&mut dev, GemmKernel::Wmma(wmma_spec_t(c, parts, false, true, wm, wn)), c, &a, &w, &bias, &res, true, false);
@@ -268,9 +268,9 @@ fn run_gemv(dev: &mut spirivia_infer::vk::Device, rows: usize, n: usize, k: usiz
     let tw = b.tensor("w", Kind::Weight, (n * k * if i8w { 1 } else { 2 }) as u64);
     let ty = b.tensor("y", Kind::Output, (rows * n * 4) as u64);
     let ts = i8w.then(|| b.tensor("scale", Kind::Weight, (n * 4) as u64));
-    let s = GemvRowsSpec { W_F32: false, WG_X: 128, SG: 64, RMAX: rmax, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: i8w };
+    let s = GemvRowsSpec { W_F32: false, WG_X: 128, SG: 64, HW: 64, RMAX: rmax, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: i8w };
     let p = GemvRowsPush { R: rows as u32, N: n as u32, K: k as u32, ldx: k as u32, ldy: n as u32, ldr: 0, alpha: 1.0 };
-    ops::gemv(&mut b, "gemv", s, p, tx, tw, ty, None, None, ts).unwrap();
+    ops::forced::gemv(&mut b, "gemv", s, p, tx, tw, ty, None, None, ts).unwrap();
     let (q, sc) = blob::quant_i8_rows(n, k, w);
     let (prog, _) = build_run(dev, b, |d, p| {
         p.write(d, tx, 0, &f16s(x)).unwrap();
@@ -341,7 +341,7 @@ fn gemm_split_dispatches_equal_unsplit_columns() {
         let mut b = Builder::new();
         let t = b.tensor("x", Kind::Input, 256 << 20);
         let p = GemmFmaPush { M: 8, N: 51866, K: 1280, lda: 1280, ldb: 1280, ldc: 51866, ldr: 0, alpha: 1.0, ..Default::default() };
-        ops::gemm(&mut b, "probe", kern, p, 1, t, t, t, Some(t), None).unwrap();
+        ops::forced::gemm(&mut b, "probe", kern, p, 1, t, t, t, Some(t), None).unwrap();
         assert!(b.ops().len() > 1, "{kern:?}: expected a split");
         let full = run_gemm(&mut dev, kern, &big, &a, &w, &bias, &res, false, false);
         for c0 in [0usize, 25000, 51866 - 700] {

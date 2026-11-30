@@ -138,7 +138,13 @@ pub struct Builder {
     prune_unbound: bool,
     /// Test-only mutation control for T7: record no barriers, so synchronization validation must fire.
     pub omit_barriers_for_test: bool,
+    /// Test hook (T0 and variant tests): rewrites the tiling resolved for a contract-level op. It may not
+    /// move the kernel or the order, so a retiled program computes the same bits.
+    pub retile: Option<Retile>,
 }
+
+/// See `Builder::retile`: (key, rows, the resolved schedule) -> a different tiling, or None to keep it.
+pub type Retile = std::rc::Rc<dyn Fn(&crate::schedule::Key, u32, &crate::schedule::Schedule) -> Option<crate::schedule::Schedule>>;
 
 /// Realizes one contract-level op under a schedule (it calls the spec-level `ops::forced` constructor).
 pub type Realize = std::rc::Rc<dyn Fn(&mut Builder, &crate::schedule::Schedule) -> Result<(), Error>>;
@@ -172,6 +178,11 @@ impl Builder {
             let sched = match dev.schedules.get(&d.key, d.rows) {
                 Some((s, _)) => s,
                 None => crate::tune::tune(dev, self, &d.key, d.rows, d.candidates, &d.realize).map_err(|e| Error::Plan(format!("{}: tuning {}: {e}", d.label, d.key.0)))?,
+            };
+            let sched = match self.retile.as_ref().and_then(|f| f(&d.key, d.rows, &sched)) {
+                Some(t) if t.kernel != sched.kernel || t.order != sched.order => return Err(Error::Plan(format!("{}: retile moved the order of {}", d.label, d.key.0))),
+                Some(t) => t,
+                None => sched,
             };
             sched.validate().map_err(Error::Plan)?;
             (d.realize)(self, &sched)?;

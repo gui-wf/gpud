@@ -25,7 +25,7 @@
 //! only), and padding chunks are zeros, so a chunk's scores do not depend on its batch or slot (T4).
 
 use crate::blob::{self, Blob, Format};
-use crate::ops::{self, GemmKernel};
+use crate::ops;
 use crate::plan::{Builder, Kind, Program, RunStats, T};
 use crate::vk::*;
 use crate::{Backend, Error};
@@ -64,9 +64,6 @@ pub const MAX_S: f64 = 30.0;
 /// Chunks per program (a stated choice: ~160 MiB of arena; the bits do not depend on it).
 pub const BATCH: u32 = 32;
 pub const SLICE_MS: f64 = 4.0;
-/// Sequences per K17 workgroup (they share the gate row's registers). MEASURED per 32-chunk batch
-/// (median of 6 runs): SEQ 4 with K2 8x4 tiles 104 ms, SEQ 8 109 ms, SEQ 16 (4x4 tiles) 216 ms.
-pub const LSTM_SEQ: u32 = 4;
 pub const PRECISION: &str = "pyannote-seg-f32-sharedconv0-v2";
 /// The host half that decides the windows (enters the Backend as its decode string).
 pub const HOST: &str = "pyannote3.4-aggregate-hamming whisperx-binarize onset0.500 offset0.363 max30 merge30 int(t*16000)";
@@ -180,11 +177,8 @@ impl Weights {
 
 const ACT_SIGMOID: u32 = 5;
 
-/// K2 in f32, k summed in order. (Tiled sums, PARTS = K / 16, MEASURED no closer to float64 on either
-/// record and 7% slower per batch: 76 against 71 ms.)
-fn fma32(act: u32, bias: bool, _k: u32) -> GemmKernel {
-    GemmKernel::Fma(GemmFmaSpec { TM: 8, TN: 4, PARTS: 1, ACT: act, HAS_BIAS: bias, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: true, B_F32: true, GT: 0 })
-}
+/// An f32 GEMM (f32 A, B and C); the device's schedule picks the kernel, its order and its tile.
+fn fma32(act: u32, bias: bool) -> ops::Gemm { ops::Gemm { act, bias, out_f32: true, a_f32: true, b_f32: true, ..Default::default() } }
 fn gp(m: u32, n: u32, k: u32) -> GemmFmaPush { GemmFmaPush { M: m, N: n, K: k, lda: k, ldb: k, ldc: n, ldr: n, alpha: 1.0, ..Default::default() } }
 
 /// Samples of a batch of `b` chunks (chunk i starts at i * STEP).
@@ -200,7 +194,7 @@ pub struct VadProgram {
 
 pub fn build(dev: &mut Device, w: &Weights, batch: u32, taps: bool) -> Result<VadProgram, Error> {
     let bsz = batch;
-    let mut b = Builder::new();
+    let mut b = Builder::for_device(dev);
     let ns = span_samples(bsz);
     let tg = (bsz - 1) * CHUNK_FRAMES + T0;
     let audio = b.tensor("audio", Kind::Input, ns as u64 * 4);
@@ -209,16 +203,16 @@ pub fn build(dev: &mut Device, w: &Weights, batch: u32, taps: bool) -> Result<Va
         if taps && keep { let t = b.tensor(name, Kind::Output, elems * 4); tap_list.insert(name.to_string(), (t, elems)); t } else { b.tensor(name, Kind::Intermediate, elems * 4) }
     };
     let stats = b.tensor("stats", Kind::Intermediate, bsz as u64 * 8);
-    ops::pool(&mut b, "wav_norm.stats", PoolSpec { MODE: 0, IN_F32: true, OUT_F32: true, UNBIASED: 0 },
+    ops::pool(&mut b, "wav_norm.stats", PoolContract { MODE: 0, IN_F32: true, OUT_F32: true, UNBIASED: 0 },
         PoolPush { B: bsz, C: 1, T: CHUNK, sc: 0, st: 1, sb: STEP, n: 0, eps: EPS, ..Default::default() }, audio, stats, None)?;
     // conv0 of the raw samples as one GEMM: row t of A is samples [10 t, 10 t + 251) (lda 10), so G is
     // time-major [tg, 80]
     let g = b.tensor("conv0", Kind::Intermediate, (FILTERS * tg) as u64 * 4);
     let f0 = w.t(&mut b, "f0.w")?;
-    ops::gemm(&mut b, "conv0", fma32(0, false, K0), GemmFmaPush { M: tg, N: FILTERS, K: K0, lda: S0, ldb: K0, ldc: FILTERS, ldr: FILTERS, alpha: 1.0, ..Default::default() }, 1, audio, f0, g, None, None)?;
+    ops::gemm(&mut b, "conv0", fma32(0, false), GemmFmaPush { M: tg, N: FILTERS, K: K0, lda: S0, ldb: K0, ldc: FILTERS, ldr: FILTERS, alpha: 1.0, ..Default::default() }, 1, audio, f0, g, None, None)?;
     let sp = act(&mut b, "sincpool", (bsz * FILTERS * P0) as u64, false);
     let (wn, fs) = (w.t(&mut b, "wn")?, w.t(&mut b, "f0.s")?);
-    let sn = |mode: u32| SincnetSpec { MODE: mode };
+    let sn = |mode: u32| SincnetContract { MODE: mode };
     ops::sincnet(&mut b, "sincpool", sn(0), SincnetPush { B: bsz, C: FILTERS, Tin: 0, Tout: P0, i_sb: 0, i_sc: 1, i_st: FILTERS, o_sb: FILTERS * P0, o_sc: 1, o_st: FILTERS, n: 0, cs: CHUNK_FRAMES, eps: EPS, slope: SLOPE }, g, sp, Some(stats), Some(wn), Some(fs))?;
     // time-major from here; each norm output carries a tail so the next conv's GEMM (A rows of 5
     // consecutive frames, lda = channels) stays in range on its last rows. Rows t >= T - 4 of a chunk
@@ -235,7 +229,7 @@ pub fn build(dev: &mut Device, w: &Weights, batch: u32, taps: bool) -> Result<Va
         let _ = tc;
         let cv = b.tensor(&format!("conv{i}"), Kind::Intermediate, (bsz * tin * C1) as u64 * 4);
         let (cw, cb) = (w.t(&mut b, &format!("c{i}.w"))?, w.t(&mut b, &format!("c{i}.b"))?);
-        ops::gemm(&mut b, &format!("conv{i}"), fma32(0, true, 5 * cin), GemmFmaPush { M: bsz * tin, N: C1, K: 5 * cin, lda: cin, ldb: 5 * cin, ldc: C1, ldr: C1, alpha: 1.0, ..Default::default() }, 1, x, cw, cv, Some(cb), None)?;
+        ops::gemm(&mut b, &format!("conv{i}"), fma32(0, true), GemmFmaPush { M: bsz * tin, N: C1, K: 5 * cin, lda: cin, ldb: 5 * cin, ldc: C1, ldr: C1, alpha: 1.0, ..Default::default() }, 1, x, cw, cv, Some(cb), None)?;
         let pl = b.tensor(&format!("pool{i}"), Kind::Intermediate, (bsz * tp * C1) as u64 * 4);
         let (isb, isc, ist) = tm(C1, tin);
         let (osb, osc, ost) = tm(C1, tp);
@@ -253,23 +247,23 @@ pub fn build(dev: &mut Device, w: &Weights, batch: u32, taps: bool) -> Result<Va
     for l in 0..LAYERS {
         let z = b.tensor(&format!("lstm{l}.z"), Kind::Intermediate, (rows * 8 * H) as u64 * 4);
         let (wi, bi, wh) = (w.t(&mut b, &format!("l{l}.wih"))?, w.t(&mut b, &format!("l{l}.b"))?, w.t(&mut b, &format!("l{l}.whh"))?);
-        ops::gemm(&mut b, &format!("lstm{l}.x"), fma32(0, true, din), gp(rows, 8 * H, din), 1, x, wi, z, Some(bi), None)?;
+        ops::gemm(&mut b, &format!("lstm{l}.x"), fma32(0, true), gp(rows, 8 * H, din), 1, x, wi, z, Some(bi), None)?;
         let ho = act(&mut b, &format!("lstm{l}"), (rows * 2 * H) as u64, true);
-        ops::lstm_seq(&mut b, &format!("lstm{l}.r"), LstmSeqSpec { H, WG_X: 4 * H, SEQ: LSTM_SEQ }, LstmSeqPush { B: bsz, T: FRAMES, ldz: 8 * H, ldo: 2 * H, s0: 0, ns: 0, init: 1 }, z, wh, hst, cst, ho)?;
+        ops::lstm_seq(&mut b, &format!("lstm{l}.r"), LstmSeqContract { H, WG_X: 4 * H }, LstmSeqPush { B: bsz, T: FRAMES, ldz: 8 * H, ldo: 2 * H, s0: 0, ns: 0, init: 1 }, z, wh, hst, cst, ho)?;
         x = ho;
         din = 2 * H;
     }
     for (i, n) in ["lin0", "lin1"].into_iter().enumerate() {
         let y = b.tensor(&format!("{n}.y"), Kind::Intermediate, (rows * H) as u64 * 4);
         let (lw, lb) = (w.t(&mut b, &format!("{n}.w"))?, w.t(&mut b, &format!("{n}.b"))?);
-        ops::gemm(&mut b, n, fma32(0, true, if i == 0 { 2 * H } else { H }), gp(rows, H, if i == 0 { 2 * H } else { H }), 1, x, lw, y, Some(lb), None)?;
+        ops::gemm(&mut b, n, fma32(0, true), gp(rows, H, if i == 0 { 2 * H } else { H }), 1, x, lw, y, Some(lb), None)?;
         let a = act(&mut b, n, (rows * H) as u64, true);
         ops::sincnet(&mut b, &format!("{n}.lrelu"), sn(3), SincnetPush { n: rows * H, eps: EPS, slope: SLOPE, ..Default::default() }, y, a, None, None, None)?;
         x = a;
     }
     let out = b.tensor("scores", Kind::Output, (rows * CLASSES) as u64 * 4);
     let (cw, cb) = (w.t(&mut b, "cls.w")?, w.t(&mut b, "cls.b")?);
-    ops::gemm(&mut b, "cls", fma32(ACT_SIGMOID, true, H), gp(rows, CLASSES, H), 1, x, cw, out, Some(cb), None)?;
+    ops::gemm(&mut b, "cls", fma32(ACT_SIGMOID, true), gp(rows, CLASSES, H), 1, x, cw, out, Some(cb), None)?;
     let prog = b.finish(dev)?;
     Ok(VadProgram { prog, batch: bsz, audio, out, taps: tap_list })
 }

@@ -18,7 +18,7 @@ fn im2col_split_with_padding_is_exact() {
         let tx = b.tensor("x", Kind::Input, (bsz * t * d * 4) as u64);
         let n = bsz * t * cin * ks;
         let to = b.tensor("col", Kind::Output, (n * if out32 { 4 } else { 2 }) as u64);
-        ops::conv1d_at(&mut b, "im2col", Conv1dSpec { W_F32: false, CO_FAST: false, MODE: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: out32 },
+        ops::forced::conv1d_at(&mut b, "im2col", Conv1dSpec { W_F32: false, CO_FAST: false, MODE: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: out32 },
             Conv1dPush { B: bsz as u32, Cin: cin as u32, T: t as u32, Cout: cin as u32, Tout: t as u32, KS: ks as u32, S: 1, P: pd as i32, DIL: 1, G: 1, i_sc: 1, i_st: d as u32, i_sb: (t * d) as u32, o_sc: 0, o_st: 0, o_sb: 0, alpha: 1.0 },
             tx, (goff * 4) as u64, None, to, None, None).unwrap();
         let parts = b.ops().len();

@@ -21,7 +21,7 @@ fn run2(dev: &mut Device, split: bool, bsplit: bool, m: usize, n: usize, k: usiz
     let tc = b.tensor("c", Kind::Output, (m * n * 4) as u64);
     let twl = bsplit.then(|| b.tensor("wl", Kind::Weight, (n * k * 2) as u64));
     let p = GemmFmaPush { M: m as u32, N: n as u32, K: k as u32, lda: k as u32, ldb: k as u32, ldc: n as u32, ldr: n as u32, alpha: 1.0, ..Default::default() };
-    ops::gemm_split(&mut b, "g", GemmKernel::WmmaBlk(spec(split, bsplit)), p, 1, ta, tw, twl, tc, None, None, ops::Offs::default()).unwrap();
+    ops::forced::gemm_split(&mut b, "g", GemmKernel::WmmaBlk(spec(split, bsplit)), p, 1, ta, tw, twl, tc, None, None, ops::Offs::default()).unwrap();
     let (hi, lo) = spirivia_infer::blob::split_f16(w);
     let (prog, _) = build_run(dev, b, |d, p| {
         p.write(d, ta, 0, &if split { f32s(a) } else { f16s(a) }).unwrap();
@@ -146,7 +146,7 @@ fn split_variants_cost() {
         let twl = bsp.then(|| b.tensor("wl", Kind::Weight, (n * k * 2) as u64));
         let tc = b.tensor("c", Kind::Output, (m * n * 4) as u64);
         let p = GemmFmaPush { M: m as u32, N: n as u32, K: k as u32, lda: k as u32, ldb: k as u32, ldc: n as u32, ldr: n as u32, alpha: 1.0, ..Default::default() };
-        ops::gemm_split(&mut b, "g", GemmKernel::WmmaBlk(sp), p, 1, ta, tw, twl, tc, None, None, ops::Offs::default()).unwrap();
+        ops::forced::gemm_split(&mut b, "g", GemmKernel::WmmaBlk(sp), p, 1, ta, tw, twl, tc, None, None, ops::Offs::default()).unwrap();
         let (prog, _) = build_run(&mut dev, b, |_, _| {});
         progs.push(prog);
     }
@@ -181,7 +181,7 @@ fn k1_direct_c_equals_staged_epilogue() {
         let tr = b.tensor("r", Kind::Input, (m * n * 4) as u64);
         let tc = b.tensor("c", Kind::Output, (m * n * 4) as u64);
         let p = GemmFmaPush { M: m as u32, N: n as u32, K: k as u32, lda: k as u32, ldb: k as u32, ldc: n as u32, ldr: n as u32, alpha: 1.0, ..Default::default() };
-        ops::gemm_split(&mut b, "g", GemmKernel::WmmaBlk(sp), p, 1, ta, tw, Some(twl), tc, Some(tb), Some(tr), ops::Offs::default()).unwrap();
+        ops::forced::gemm_split(&mut b, "g", GemmKernel::WmmaBlk(sp), p, 1, ta, tw, Some(twl), tc, Some(tb), Some(tr), ops::Offs::default()).unwrap();
         let (hi, lo) = spirivia_infer::blob::split_f16(&w);
         let (prog, _) = build_run(&mut dev, b, |d, p| {
             p.write(d, ta, 0, &f32s(&a)).unwrap(); p.write(d, tw, 0, &f16s(&hi)).unwrap(); p.write(d, twl, 0, &f16s(&lo)).unwrap();
@@ -196,6 +196,6 @@ fn k1_direct_c_equals_staged_epilogue() {
     let t = b.tensor("x", Kind::Input, 1 << 20);
     let sp = GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: true, KSTEPS: 1, A_SPLIT: false, B_SPLIT: false, DIRECT_C: true, EPI8: false, A_CONV: false };
     let p = GemmFmaPush { M: 64, N: 46, K: 16, lda: 16, ldb: 16, ldc: 46, ldr: 46, alpha: 1.0, ..Default::default() };
-    assert!(ops::gemm(&mut b, "partial", GemmKernel::WmmaBlk(sp), p, 1, t, t, t, None, None).is_err());
+    assert!(ops::forced::gemm(&mut b, "partial", GemmKernel::WmmaBlk(sp), p, 1, t, t, t, None, None).is_err());
     assert_no_validation_messages(&dev);
 }

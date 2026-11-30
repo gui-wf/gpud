@@ -29,7 +29,7 @@
 //! Attention uses K5a CHUNK_ACC (per-chunk sums), which T1 measured as the main error source otherwise.
 
 use crate::blob::{self, Blob, Format};
-use crate::ops::{self, GemmKernel, Offs};
+use crate::ops::{self, Offs};
 use crate::plan::{Builder, Kind, Program, RunStats, T};
 use crate::vk::*;
 use crate::{Backend, Error};
@@ -225,13 +225,14 @@ fn gp(m: u32, n: u32, k: u32, lda: u32, ldb: u32, ldc: u32, ldr: u32) -> GemmFma
     GemmFmaPush { M: m, N: n, K: k, lda, ldb, ldc, ldr, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 }
 }
 
-fn kernel(pr: Precision, act: u32, bias: bool, res: bool, m: u32, n: u32, k: u32) -> GemmKernel {
+/// The GEMM contract of a precision: hi/lo f16 splits on the matrix units, or f32 FMA (one sum over K
+/// as the device orders it, or the tiled order the precision names).
+fn kernel(pr: Precision, act: u32, bias: bool, res: bool) -> ops::Gemm {
+    let g = ops::Gemm { act, bias, res, out_f32: true, res_f32: true, ..Default::default() };
     match pr {
-        Precision::F32Split => {
-            let direct = m % 64 == 0 && n % 64 == 0;
-            GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: true, RES_F32: true, KSTEPS: 1, A_SPLIT: true, B_SPLIT: true, DIRECT_C: direct, EPI8: false, A_CONV: false })
-        }
-        Precision::F32Fma | Precision::F32FmaTiled => GemmKernel::Fma(GemmFmaSpec { TM: 4, TN: 4, PARTS: if pr == Precision::F32FmaTiled { k.div_ceil(16) } else { 1 }, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: true, RES_F32: true, A_F32: true, B_F32: true, GT: 0 }),
+        Precision::F32Split => ops::Gemm { a_split: true, b_split: true, ..g },
+        Precision::F32Fma => ops::Gemm { a_f32: true, b_f32: true, ..g },
+        Precision::F32FmaTiled => ops::Gemm { a_f32: true, b_f32: true, acc: ops::Acc::Tiles16, ..g },
     }
 }
 
@@ -257,12 +258,12 @@ impl Ctx<'_> {
             Precision::F32Fma | Precision::F32FmaTiled => (self.wt(&format!("{wname}.wf"))?, None),
         };
         let bi = if bias { Some(self.wt(&format!("{wname}.b"))?) } else { None };
-        let k = kernel(self.pr, act, bias, res.is_some(), p.M, p.N, p.K);
+        let k = kernel(self.pr, act, bias, res.is_some());
         ops::gemm_split(&mut self.b, label, k, p, 1, a, w, wl, c, bi, res, Offs::default())
     }
     fn ln(&mut self, label: &str, rows: u32, x: T, y: T, g: &str, bt: &str) -> Result<(), Error> {
         let (g, bt) = (self.wt(g)?, self.wt(bt)?);
-        ops::norm(&mut self.b, label, NormSpec { WG_X: 256, MODE: 0, IN_F32: true, OUT_F32: true }, NormPush { rows, W: D, ldi: D, ldo: D, gridx: 0, eps: EPS }, x, y, Some(g), Some(bt))
+        ops::norm(&mut self.b, label, NormContract { MODE: 0, IN_F32: true, OUT_F32: true }, NormPush { rows, W: D, ldi: D, ldo: D, gridx: 0, eps: EPS }, x, y, Some(g), Some(bt))
     }
 }
 
@@ -271,24 +272,24 @@ impl Ctx<'_> {
 pub struct EmbedProgram { pub prog: Program, samples: T, lens: T, emb: T, pub taps: Vec<Tap> }
 
 pub fn build_embed(dev: &mut Device, w: &Weights, taps: bool) -> Result<EmbedProgram, Error> {
-    let mut cx = Ctx { b: Builder::new(), w, pr: w.precision, taps: Vec::new(), want_taps: taps };
+    let mut cx = Ctx { b: Builder::for_device(dev), w, pr: w.precision, taps: Vec::new(), want_taps: taps };
     let f = EMB_MEL;
     let samples = cx.b.tensor("samples", Kind::Input, EMB_SAMPLES as u64 * 4);
     let lens = cx.b.tensor("mel.len", Kind::Input, 4);
     let win = cx.wt("window")?;
     let fr = cx.act("frames", 1, f, NFFT, false);
-    ops::features(&mut cx.b, "frame", FeaturesSpec { MODE: 0, PAD: 0, REMOVE_DC: false, KIND: 0 },
+    ops::features(&mut cx.b, "frame", FeaturesContract { MODE: 0, PAD: 0, REMOVE_DC: false, KIND: 0 },
         FeaturesPush { n: EMB_SAMPLES, F: f, NFFT, L: NFFT, HOP, off: 0, scale: 1.0, ..Default::default() }, samples, Some(win), fr)?;
     let spec = cx.act("spec", 1, f, 2 * NB, false);
     cx.gemm("dft", "dft", false, ACT_NONE, gp(f, 2 * NB, NFFT, NFFT, NFFT, 2 * NB, 0), fr, spec, None)?;
     let pw = cx.act("power", 1, f, NB, false);
-    ops::features(&mut cx.b, "power", FeaturesSpec { MODE: 1, PAD: 0, REMOVE_DC: false, KIND: 0 }, FeaturesPush { F: f, NB, ld: 2 * NB, ..Default::default() }, spec, None, pw)?;
+    ops::features(&mut cx.b, "power", FeaturesContract { MODE: 1, PAD: 0, REMOVE_DC: false, KIND: 0 }, FeaturesPush { F: f, NB, ld: 2 * NB, ..Default::default() }, spec, None, pw)?;
     let ml = cx.act("mel", 1, f, MELS, false);
     cx.gemm("melfb", "mel", false, ACT_NONE, gp(f, MELS, NB, NB, NB, MELS, 0), pw, ml, None)?;
     let lg = cx.act("logmel", 1, f, MELS, false);
-    ops::features(&mut cx.b, "log", FeaturesSpec { MODE: 2, PAD: 0, REMOVE_DC: false, KIND: 0 }, FeaturesPush { n: f * MELS, guard: LOG_GUARD, floor_: 0.0, mul: 1.0, ..Default::default() }, ml, None, lg)?;
+    ops::features(&mut cx.b, "log", FeaturesContract { MODE: 2, PAD: 0, REMOVE_DC: false, KIND: 0 }, FeaturesPush { n: f * MELS, guard: LOG_GUARD, floor_: 0.0, mul: 1.0, ..Default::default() }, ml, None, lg)?;
     let feat = cx.act("features", 1, f, MELS, true);
-    ops::eltwise(&mut cx.b, "mel.mask", EltwiseSpec { OP: 31, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: f, cols: MELS, is0: f, is1: 0, os0: 0, os1: 0 }, lg, Some(lens), feat)?;
+    ops::eltwise(&mut cx.b, "mel.mask", EltwiseContract { OP: 31, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: f, cols: MELS, is0: f, is1: 0, os0: 0, os1: 0 }, lg, Some(lens), feat)?;
     let emb = cx.b.tensor("embeds", Kind::Output, (EMB_ROWS * D) as u64 * 4);
     cx.gemm("embed", "emb", false, ACT_NONE, gp(EMB_ROWS, D, SUB * MELS, SUB * MELS, SUB * MELS, D, 0), feat, emb, None)?;
     let taps = cx.taps;
@@ -323,7 +324,7 @@ impl EmbedProgram {
 pub struct EncProgram { pub prog: Program, pub slots: u32, x: T, klen: T, rlen: T, logits: T, pub taps: Vec<Tap> }
 
 pub fn build_encoder(dev: &mut Device, w: &Weights, slots: u32, taps: bool) -> Result<EncProgram, Error> {
-    let mut cx = Ctx { b: Builder::new(), w, pr: w.precision, taps: Vec::new(), want_taps: taps };
+    let mut cx = Ctx { b: Builder::for_device(dev), w, pr: w.precision, taps: Vec::new(), want_taps: taps };
     let rows = slots * LMAX;
     let x = cx.b.tensor("x", Kind::Input, (rows * D) as u64 * 4);
     let klen = cx.b.tensor("klen", Kind::Input, slots as u64 * 4);
@@ -331,7 +332,7 @@ pub fn build_encoder(dev: &mut Device, w: &Weights, slots: u32, taps: bool) -> R
     let rope = cx.b.tensor("rope", Kind::Input, (LMAX * HD) as u64 * 4);
     let mut h = cx.act("in_ln", slots, LMAX, D, true);
     cx.ln("in.ln", rows, x, h, "in.g", "in.b")?;
-    let attn = AttnBidirSpec { WG_X: 64, D: HD, KC: 32, OUT_F32: true, HAS_KLEN: true, QKV_F32: true, CHUNK_ACC: true };
+    let attn = AttnBidirContract { D: HD, OUT_F32: true, HAS_KLEN: true, QKV_F32: true };
     let (st, sh, sb) = (D, HD, LMAX * D);
     for i in 0..LAYERS {
         let p = |s: &str| format!("L{i}.{s}");
@@ -344,7 +345,7 @@ pub fn build_encoder(dev: &mut Device, w: &Weights, slots: u32, taps: bool) -> R
             qkv[j] = t;
             if j < 2 {
                 let r = cx.act(&p(&format!("{n}.rope")), slots, LMAX, D, false);
-                ops::eltwise(&mut cx.b, &p(&format!("{n}.rope")), EltwiseSpec { OP: 32, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows, cols: D, is0: HD, is1: LMAX, os0: 0, os1: 0 }, t, Some(rope), r)?;
+                ops::eltwise(&mut cx.b, &p(&format!("{n}.rope")), EltwiseContract { OP: 32, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows, cols: D, is0: HD, is1: LMAX, os0: 0, os1: 0 }, t, Some(rope), r)?;
                 qkv[j] = r;
             }
         }
@@ -367,9 +368,9 @@ pub fn build_encoder(dev: &mut Device, w: &Weights, slots: u32, taps: bool) -> R
     cx.gemm("proj.gemm", "proj", true, ACT_NONE, gp(rows, HEAD, D, D, D, HEAD, 0), fin, pj, None)?;
     // rows at or past the input length to +0.0: the conv's right zero padding
     let pm = cx.act("proj.masked", slots, LMAX, HEAD, false);
-    ops::eltwise(&mut cx.b, "proj.mask", EltwiseSpec { OP: 31, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows, cols: HEAD, is0: LMAX, is1: 0, os0: 0, os1: 0 }, pj, Some(rlen), pm)?;
+    ops::eltwise(&mut cx.b, "proj.mask", EltwiseContract { OP: 31, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows, cols: HEAD, is0: LMAX, is1: 0, os0: 0, os1: 0 }, pj, Some(rlen), pm)?;
     let col = cx.act("up.col", slots, LMAX, HEAD * 3, false);
-    ops::conv1d(&mut cx.b, "up.im2col", Conv1dSpec { MODE: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: true, CO_FAST: false, W_F32: false },
+    ops::conv1d(&mut cx.b, "up.im2col", Conv1dContract { MODE: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: true, CO_FAST: false, W_F32: false },
         Conv1dPush { B: slots, Cin: HEAD, T: LMAX, Cout: HEAD, Tout: LMAX, KS: 3, S: 1, P: 1, DIL: 1, G: 1, i_sc: 1, i_st: HEAD, i_sb: LMAX * HEAD, o_sc: 0, o_st: 0, o_sb: 0, alpha: 1.0 },
         pm, None, col, None, None)?;
     // upsampler + the classifier's first ReLU, [rows, 1536] = [rows * 8, 192]

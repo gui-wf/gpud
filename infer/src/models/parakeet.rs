@@ -24,7 +24,7 @@
 //! local [128, 128] (NeMo `rel_pos_local_attn`, the model card's long-form setting) above it.
 
 use crate::blob::{self, Blob, Format};
-use crate::ops::{self, GemmKernel, Offs};
+use crate::ops::{self, Offs};
 use crate::plan::{Builder, Kind, Program, RunStats, T};
 use crate::vk::*;
 use crate::{Backend, Error};
@@ -72,13 +72,6 @@ pub const BUCKET: u32 = 256;
 pub const FB: u32 = 2048;
 /// decode steps per decode run
 pub const STEPS: u32 = 24;
-/// lanes per query of the attention kernel (K5b SGQ)
-pub const ATT_LPQ: u32 = 4;
-/// K5b tile (lanes per query, key chunk): ATT_LPQ / ATT_KC unless PARAKEET_ATT="lpq,kc" (tuning runs)
-pub fn att_tile() -> (u32, u32) {
-    std::env::var("PARAKEET_ATT").ok().and_then(|v| { let mut it = v.split(',').filter_map(|x| x.parse().ok()); Some((it.next()?, it.next()?)) }).unwrap_or((ATT_LPQ, ATT_KC))
-}
-pub const ATT_KC: u32 = 32;
 /// slice target (ms of GPU time per submission): the wav2vec2 / Nemotron figure (the 860M drives the desktop)
 pub const SLICE_MS: f64 = 4.0;
 /// seconds per encoder frame (window_stride 0.01 x subsampling 8)
@@ -313,12 +306,17 @@ fn gp(m: u32, n: u32, k: u32, lda: u32, ldb: u32, ldc: u32, ldr: u32) -> GemmFma
     GemmFmaPush { M: m, N: n, K: k, lda, ldb, ldc, ldr, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 }
 }
 
-fn kernel(pr: Precision, act: u32, bias: bool, res: bool, m: u32, n: u32, k: u32) -> GemmKernel {
-    let direct = m % 64 == 0 && n % 64 == 0;
+/// The GEMM contract of a precision: f32 A split hi/lo on the matrix units against hi/lo (F32Split) or
+/// f16 (F16W) weights, or f32 FMA (one sum over K as the device orders it, or the tiled or tree order
+/// the precision names).
+fn kernel(pr: Precision, act: u32, bias: bool, res: bool) -> ops::Gemm {
+    let g = ops::Gemm { act, bias, res, out_f32: true, res_f32: true, ..Default::default() };
+    let fma = ops::Gemm { a_f32: true, b_f32: true, ..g };
     match pr {
-        Precision::F32Split | Precision::F16W => GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false,
-            OUT_F32: true, RES_F32: true, KSTEPS: 1, A_SPLIT: true, B_SPLIT: pr == Precision::F32Split, DIRECT_C: direct, EPI8: false, A_CONV: false }),
-        Precision::F32Fma | Precision::F32FmaTiled | Precision::F32FmaTree => GemmKernel::Fma(GemmFmaSpec { GT: if pr == Precision::F32FmaTree && k > 256 { 16 } else { 0 }, TM: 4, TN: 4, PARTS: if pr != Precision::F32Fma { k.div_ceil(16) } else { 1 }, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: true, RES_F32: true, A_F32: true, B_F32: true }),
+        Precision::F32Split | Precision::F16W => ops::Gemm { a_split: true, b_split: pr == Precision::F32Split, ..g },
+        Precision::F32Fma => fma,
+        Precision::F32FmaTiled => ops::Gemm { acc: ops::Acc::Tiles16, ..fma },
+        Precision::F32FmaTree => ops::Gemm { acc: ops::Acc::Tree16, ..fma },
     }
 }
 
@@ -346,19 +344,19 @@ impl Ctx<'_> {
             Precision::F32Fma | Precision::F32FmaTiled | Precision::F32FmaTree => (self.wt(&format!("{wname}.wf"))?, None),
         };
         let bi = match bias { Some(n) => Some(self.wt(n)?), None => None };
-        let k = kernel(self.pr, act, bi.is_some(), res.is_some(), p.M, p.N, p.K);
+        let k = kernel(self.pr, act, bi.is_some(), res.is_some());
         let mut p = p;
         p.alpha = alpha;
         ops::gemm_split(&mut self.b, label, k, p, 1, a, w, wl, c, bi, res, off)
     }
     fn ln(&mut self, label: &str, rows: u32, x: T, y: T, g: &str) -> Result<(), Error> {
         let (gg, bt) = (self.wt(&format!("{g}.g"))?, self.wt(&format!("{g}.b"))?);
-        ops::norm(&mut self.b, label, NormSpec { WG_X: 256, MODE: 0, IN_F32: true, OUT_F32: true }, NormPush { rows, W: D, ldi: D, ldo: D, gridx: 0, eps: EPS }, x, y, Some(gg), Some(bt))
+        ops::norm(&mut self.b, label, NormContract { MODE: 0, IN_F32: true, OUT_F32: true }, NormPush { rows, W: D, ldi: D, ldo: D, gridx: 0, eps: EPS }, x, y, Some(gg), Some(bt))
     }
     fn gemv(&mut self, label: &str, wname: &str, bias: Option<&str>, rows: u32, n: u32, k: u32, x: T, xoff: u64, y: T, res: Option<T>) -> Result<(), Error> {
         let w = self.wt(wname)?;
         let bi = match bias { Some(n) => Some(self.wt(n)?), None => None };
-        let s = GemvRowsSpec { WG_X: 256, SG: 64, RMAX: 8, ACT: 0, HAS_BIAS: bi.is_some(), HAS_RES: res.is_some(), RES_FIRST: false, OUT_F32: true, RES_F32: true, X_F32: true, W_I8: false, W_F32: true };
+        let s = GemvRowsContract { RMAX: 8, ACT: 0, HAS_BIAS: bi.is_some(), HAS_RES: res.is_some(), RES_FIRST: false, OUT_F32: true, RES_F32: true, X_F32: true, W_I8: false, W_F32: true };
         let p = GemvRowsPush { R: rows, N: n, K: k, ldx: k, ldy: n, ldr: n, alpha: 1.0 };
         if xoff == 0 { return ops::gemv(&mut self.b, label, s, p, x, w, y, bi, res, None); }
         Err(Error::Plan(format!("{label}: gemv input views are separate tensors")))
@@ -372,23 +370,23 @@ pub fn build_feat(dev: &mut Device, w: &Weights) -> Result<FeatProgram, Error> {
     // features are f32 in every plan (f16 weights there cost 1000x torch's error, T1): FMA with the
     // three-level sum, the DFT against the basis as hi + lo
     let pr = Precision::F32FmaTree;
-    let mut cx = Ctx { b: Builder::new(), w, pr, taps: Vec::new(), want_taps: false };
+    let mut cx = Ctx { b: Builder::for_device(dev), w, pr, taps: Vec::new(), want_taps: false };
     let f = FC;
     let samples = cx.b.tensor("samples", Kind::Input, FC_SAMPLES as u64 * 4);
     let win = cx.wt("window")?;
     let fr = cx.act("frames", 1, f, NFFT, false);
-    ops::features(&mut cx.b, "frame", FeaturesSpec { MODE: 0, PAD: 0, REMOVE_DC: false, KIND: 0 },
+    ops::features(&mut cx.b, "frame", FeaturesContract { MODE: 0, PAD: 0, REMOVE_DC: false, KIND: 0 },
         FeaturesPush { n: FC_SAMPLES, F: f, NFFT, L: NFFT, HOP, off: 0, scale: 1.0, ..Default::default() }, samples, Some(win), fr)?;
     let spec = cx.act("spec", 1, f, 2 * NB, false);
     let spec_hi = cx.act("spec.hi", 1, f, 2 * NB, false);
     cx.gemm("dft", "dft", None, ACT_NONE, 1.0, gp(f, 2 * NB, NFFT, NFFT, NFFT, 2 * NB, 0), fr, spec_hi, None, Offs::default())?;
     cx.gemm("dft.lo", "dftlo", None, ACT_NONE, 1.0, gp(f, 2 * NB, NFFT, NFFT, NFFT, 2 * NB, 2 * NB), fr, spec, Some(spec_hi), Offs::default())?;
     let pw = cx.act("power", 1, f, NB, false);
-    ops::features(&mut cx.b, "power", FeaturesSpec { MODE: 1, PAD: 0, REMOVE_DC: false, KIND: 0 }, FeaturesPush { F: f, NB, ld: 2 * NB, ..Default::default() }, spec, None, pw)?;
+    ops::features(&mut cx.b, "power", FeaturesContract { MODE: 1, PAD: 0, REMOVE_DC: false, KIND: 0 }, FeaturesPush { F: f, NB, ld: 2 * NB, ..Default::default() }, spec, None, pw)?;
     let ml = cx.act("mel", 1, f, MELS, false);
     cx.gemm("melfb", "mel", None, ACT_NONE, 1.0, gp(f, MELS, NB, NB, NB, MELS, 0), pw, ml, None, Offs::default())?;
     let logmel = cx.b.tensor("logmel", Kind::Output, (f * MELS) as u64 * 4);
-    ops::features(&mut cx.b, "log", FeaturesSpec { MODE: 2, PAD: 0, REMOVE_DC: false, KIND: 0 }, FeaturesPush { n: f * MELS, guard: LOG_GUARD, floor_: 0.0, mul: 1.0, ..Default::default() }, ml, None, logmel)?;
+    ops::features(&mut cx.b, "log", FeaturesContract { MODE: 2, PAD: 0, REMOVE_DC: false, KIND: 0 }, FeaturesPush { n: f * MELS, guard: LOG_GUARD, floor_: 0.0, mul: 1.0, ..Default::default() }, ml, None, logmel)?;
     let prog = cx.b.finish(dev)?;
     Ok(FeatProgram { prog, samples, logmel })
 }
@@ -411,7 +409,7 @@ pub struct SubProgram { pub prog: Program, pub slots: u32, mel: T, b0: T, b1: T,
 pub struct SubBounds { pub st: [(u32, u32); 4] }
 
 pub fn build_sub(dev: &mut Device, w: &Weights, slots: u32, taps: bool) -> Result<SubProgram, Error> {
-    let mut cx = Ctx { b: Builder::new(), w, pr: w.precision, taps: Vec::new(), want_taps: taps };
+    let mut cx = Ctx { b: Builder::for_device(dev), w, pr: w.precision, taps: Vec::new(), want_taps: taps };
     let bsz = slots;
     let c = SUBC;
     let mel = cx.b.tensor("mel", Kind::Input, (bsz * S0 * MELS) as u64 * 4);
@@ -421,14 +419,14 @@ pub fn build_sub(dev: &mut Device, w: &Weights, slots: u32, taps: bool) -> Resul
     let b3 = cx.b.tensor("b3", Kind::Input, (bsz * c) as u64 * 8);
     // mel rows outside the valid frames (and outside the file) are exactly 0
     let m0 = cx.act("mel.masked", bsz, S0, MELS, false);
-    ops::eltwise(&mut cx.b, "mask0", EltwiseSpec { OP: 35, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: bsz * S0, cols: MELS, is0: S0, is1: 0, os0: 0, os1: 0 }, mel, Some(b0), m0)?;
-    let cs = |m: u32| Conv2dSpec { MODE: 0, ACT: m, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: true, W_F32: true, VEC8: false };
+    ops::eltwise(&mut cx.b, "mask0", EltwiseContract { OP: 35, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: bsz * S0, cols: MELS, is0: S0, is1: 0, os0: 0, os1: 0 }, mel, Some(b0), m0)?;
+    let cs = |m: u32| Conv2dContract { MODE: 0, ACT: m, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: true, W_F32: true, VEC8: false };
     // conv1 3x3 s2 (time without padding: the window carries its halo), 1 -> 256, ReLU
     let y1 = cx.act("sub.y1", bsz, c * S1, 64, false);
     let (k1, kb1) = (cx.wt("sub.c1.k")?, cx.wt("sub.c1.b")?);
     conv2d_rows(&mut cx.b, "sub.c1", cs(ACT_RELU), Conv2dPush { B: bsz, Cin: 1, H: S0, W: MELS, Cout: c, Ho: S1, Wo: 64, KH: 3, KW: 3, SY: 2, SX: 2, PY: 0, PX: 1, G: 1, alpha: 1.0, lsh: 0 }, m0, k1, y1, kb1)?;
     let y1m = cx.act("sub.y1m", bsz, c * S1, 64, true);
-    ops::eltwise(&mut cx.b, "mask1", EltwiseSpec { OP: 35, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: bsz * c * S1, cols: 64, is0: S1, is1: 0, os0: 0, os1: 0 }, y1, Some(b1), y1m)?;
+    ops::eltwise(&mut cx.b, "mask1", EltwiseContract { OP: 35, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: bsz * c * S1, cols: 64, is0: S1, is1: 0, os0: 0, os1: 0 }, y1, Some(b1), y1m)?;
     let mut x = y1m;
     let (mut hin, mut win) = (S1, 64u32);
     for (st, (hout, bnd)) in [(2u32, (S2, b2)), (3, (SC, b3))] {
@@ -443,22 +441,22 @@ pub fn build_sub(dev: &mut Device, w: &Weights, slots: u32, taps: bool) -> Resul
         let back = cx.act(&format!("sub.y{st}"), bsz, c * hout, wout, false);
         for b in 0..bsz {
             let (io, oo) = ((b * c * px) as u64 * 4, (b * px * c) as u64 * 4);
-            ops::eltwise_at(&mut cx.b, &format!("sub.t{st}.{b}"), EltwiseSpec { OP: 30, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: px, cols: c, is0: 1, is1: px, os0: c, os1: 1 }, dw, io, tr, oo)?;
+            ops::eltwise_at(&mut cx.b, &format!("sub.t{st}.{b}"), EltwiseContract { OP: 30, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: px, cols: c, is0: 1, is1: px, os0: c, os1: 1 }, dw, io, tr, oo)?;
         }
         cx.gemm(&format!("sub.pw{st}.gemm"), &format!("sub.pw{st}"), Some(&format!("sub.pw{st}.b")), ACT_RELU, 1.0, gp(bsz * px, c, c, c, c, c, 0), tr, pwo, None, Offs::default())?;
         for b in 0..bsz {
             let (io, oo) = ((b * px * c) as u64 * 4, (b * c * px) as u64 * 4);
-            ops::eltwise_at(&mut cx.b, &format!("sub.b{st}.{b}"), EltwiseSpec { OP: 30, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: px, cols: c, is0: c, is1: 1, os0: 1, os1: px }, pwo, io, back, oo)?;
+            ops::eltwise_at(&mut cx.b, &format!("sub.b{st}.{b}"), EltwiseContract { OP: 30, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: px, cols: c, is0: c, is1: 1, os0: 1, os1: px }, pwo, io, back, oo)?;
         }
         let ym = cx.act(&format!("sub.y{st}m"), bsz, c * hout, wout, true);
-        ops::eltwise(&mut cx.b, &format!("mask{st}"), EltwiseSpec { OP: 35, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: bsz * c * hout, cols: wout, is0: hout, is1: 0, os0: 0, os1: 0 }, back, Some(bnd), ym)?;
+        ops::eltwise(&mut cx.b, &format!("mask{st}"), EltwiseContract { OP: 35, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: bsz * c * hout, cols: wout, is0: hout, is1: 0, os0: 0, os1: 0 }, back, Some(bnd), ym)?;
         x = ym;
         hin = hout;
         win = wout;
     }
     // [B, 256, SC, 16] -> [B * SC, 4096] (c, f), then the linear 4096 -> 1024
     let flat = cx.act("sub.flat", bsz, SC, c * 16, false);
-    ops::eltwise(&mut cx.b, "sub.flatten", EltwiseSpec { OP: 34, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: bsz * SC, cols: c * 16, is0: 16, is1: SC, os0: 0, os1: 0 }, x, None, flat)?;
+    ops::eltwise(&mut cx.b, "sub.flatten", EltwiseContract { OP: 34, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: bsz * SC, cols: c * 16, is0: 16, is1: SC, os0: 0, os1: 0 }, x, None, flat)?;
     let out = cx.b.tensor("sub.out", Kind::Output, (bsz * SC * D) as u64 * 4);
     cx.gemm("sub.lin", "sub.lin", Some("sub.lin.b"), ACT_NONE, 1.0, gp(bsz * SC, D, c * 16, c * 16, c * 16, D, 0), flat, out, None, Offs::default())?;
     if cx.want_taps { cx.taps.push(Tap { name: "sub.out".into(), t: out, rows_per_slot: SC, cols: D }); }
@@ -470,7 +468,7 @@ pub fn build_sub(dev: &mut Device, w: &Weights, slots: u32, taps: bool) -> Resul
 /// conv2d split along output rows per slot and channel group so each dispatch stays under the
 /// pre-flight cap (a row's bits do not depend on the dispatch): the time axis has no padding here.
 #[allow(clippy::too_many_arguments)]
-fn conv2d_rows(b: &mut Builder, label: &str, s: Conv2dSpec, p: Conv2dPush, x: T, w: T, o: T, bias: T) -> Result<(), Error> {
+fn conv2d_rows(b: &mut Builder, label: &str, s: Conv2dContract, p: Conv2dPush, x: T, w: T, o: T, bias: T) -> Result<(), Error> {
     ops::conv2d_split(b, label, s, p, x, w, o, bias)
 }
 
@@ -525,15 +523,14 @@ pub struct EncProgram { pub prog: Program, pub slots: u32, pub tb: u32, pub att:
 
 pub fn build_encoder(dev: &mut Device, w: &Weights, slots: u32, tb: u32, att: Attention, encp: &Buffer, taps: &[&str]) -> Result<EncProgram, Error> {
     let want = !taps.is_empty();
-    let mut cx = Ctx { b: Builder::new(), w, pr: w.precision, taps: Vec::new(), want_taps: want };
+    let mut cx = Ctx { b: Builder::for_device(dev), w, pr: w.precision, taps: Vec::new(), want_taps: want };
     let tapped = |n: &str| taps.iter().any(|t| *t == n || *t == "all");
     let n = slots * tb;
     let x = cx.b.tensor("x", Kind::Input, (n * D) as u64 * 4);
     let klen = cx.b.tensor("klen", Kind::Input, slots as u64 * 4);
     let (npos, center, win) = match att { Attention::Full => (2 * tb - 1, tb - 1, 0), Attention::Local => (2 * LOCAL_W + 1, LOCAL_W, LOCAL_W) };
     let pt = cx.b.tensor("pos.table", Kind::Input, (npos * D) as u64 * 4);
-    let (lpq, kc) = att_tile();
-    let attn = AttnRelposSpec { WG_X: 64, D: HD, KC: kc, OUT_F32: true, HAS_KLEN: true, SGQ: true, QKV_F32: true, CHUNK_ACC: true, SG: 64, LPQ: lpq };
+    let attn = AttnRelposContract { D: HD, OUT_F32: true, HAS_KLEN: true, QKV_F32: true };
     let encp_t = cx.b.external("encp", Kind::Cache, Device::handle(encp));
     let mut h = x;
     let rowb = (D as u64) * 4;
@@ -580,12 +577,12 @@ pub fn build_encoder(dev: &mut Device, w: &Weights, slots: u32, tb: u32, att: At
         let pw1 = cx.act(&p("pw1"), slots, tb, 2 * D, false);
         cx.gemm(&p("pw1.gemm"), &p("pw1"), None, ACT_NONE, 1.0, gp(n, 2 * D, D, D, D, 2 * D, 0), a, pw1, None, Offs::default())?;
         let glu = cx.act(&p("glu"), slots, tb, D, false);
-        ops::eltwise(&mut cx.b, &p("glu"), EltwiseSpec { OP: 22, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: n, cols: D, is0: 0, is1: 0, os0: 0, os1: 0 }, pw1, None, glu)?;
+        ops::eltwise(&mut cx.b, &p("glu"), EltwiseContract { OP: 22, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: n, cols: D, is0: 0, is1: 0, os0: 0, os1: 0 }, pw1, None, glu)?;
         let gm = cx.act(&p("glu.m"), slots, tb, D, false);
-        ops::eltwise(&mut cx.b, &p("glu.mask"), EltwiseSpec { OP: 31, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: n, cols: D, is0: tb, is1: 0, os0: 0, os1: 0 }, glu, Some(klen), gm)?;
+        ops::eltwise(&mut cx.b, &p("glu.mask"), EltwiseContract { OP: 31, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: n, cols: D, is0: tb, is1: 0, os0: 0, os1: 0 }, glu, Some(klen), gm)?;
         let dw = cx.act(&p("dw"), slots, tb, D, false);
         let (k, kb) = (cx.wt(&p("dw.k"))?, cx.wt(&p("dw.b"))?);
-        ops::conv1d(&mut cx.b, &p("dw"), Conv1dSpec { CO_FAST: true, MODE: 0, ACT: ACT_SILU, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: true, W_F32: true },
+        ops::conv1d(&mut cx.b, &p("dw"), Conv1dContract { CO_FAST: true, MODE: 0, ACT: ACT_SILU, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: true, W_F32: true },
             Conv1dPush { B: slots, Cin: D, T: tb, Cout: D, Tout: tb, KS: KCONV, S: 1, P: (KCONV / 2) as i32, DIL: 1, G: D, i_sc: 1, i_st: D, i_sb: tb * D, o_sc: 1, o_st: D, o_sb: tb * D, alpha: 1.0 },
             gm, Some(k), dw, Some(kb), None)?;
         let x3 = cx.act(&p("x3"), slots, tb, D, tapped(&p("x3")));
@@ -643,7 +640,7 @@ fn predictor(cx: &mut Ctx, r: u32, ids: T, state: T, newst: T, label: &str) -> R
     let rw = (r * PRED) as u64 * 4;
     let emb = cx.wt("dec.emb")?;
     let e = cx.act(&format!("{label}.e"), 1, r, PRED, false);
-    ops::gather(&mut cx.b, &format!("{label}.emb"), GatherSpec { MODE: 3, HAS_POS: false, OUT_F32: true }, GatherPush { R: r, W: PRED, CTX: 0, lds: PRED, ldd: PRED }, emb, e, ids, None, None, None, VOCAB as u64, 0)?;
+    ops::gather(&mut cx.b, &format!("{label}.emb"), GatherContract { MODE: 3, HAS_POS: false, OUT_F32: true }, GatherPush { R: r, W: PRED, CTX: 0, lds: PRED, ldd: PRED }, emb, e, ids, None, None, None, VOCAB as u64, 0)?;
     // state planes: g, h1, c1, h2, c2 (each [r, 640]); views through row-plane tensors
     let mut x = e;
     for l in 0..2u32 {
@@ -658,7 +655,7 @@ fn predictor(cx: &mut Ctx, r: u32, ids: T, state: T, newst: T, label: &str) -> R
         cx.gemv(&format!("{label}.hh{l}"), &format!("dec.hh{l}.m"), None, r, 4 * PRED, PRED, hp, 0, zb, Some(za))?;
         let hn = cx.act(&format!("{label}.h{l}n"), 1, r, PRED, false);
         let cn = cx.act(&format!("{label}.c{l}n"), 1, r, PRED, false);
-        ops::lstm_cell(&mut cx.b, &format!("{label}.cell{l}"), LstmCellSpec { H_F32: true }, LstmCellPush { R: r, H: PRED, ldz: 4 * PRED }, zb, cp, hn, cn)?;
+        ops::lstm_cell(&mut cx.b, &format!("{label}.cell{l}"), LstmCellContract { H_F32: true }, LstmCellPush { R: r, H: PRED, ldz: 4 * PRED }, zb, cp, hn, cn)?;
         plane_copy_to(cx, &format!("{label}.hout{l}"), hn, newst, ho * rw, r)?;
         plane_copy_to(cx, &format!("{label}.cout{l}"), cn, newst, co * rw, r)?;
         x = hn;
@@ -669,10 +666,10 @@ fn predictor(cx: &mut Ctx, r: u32, ids: T, state: T, newst: T, label: &str) -> R
 }
 
 fn plane_copy(cx: &mut Ctx, label: &str, src: T, off: u64, dst: T, r: u32) -> Result<(), Error> {
-    ops::eltwise_at(&mut cx.b, label, EltwiseSpec { OP: 30, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: r, cols: PRED, is0: PRED, is1: 1, os0: PRED, os1: 1 }, src, off, dst, 0)
+    ops::eltwise_at(&mut cx.b, label, EltwiseContract { OP: 30, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: r, cols: PRED, is0: PRED, is1: 1, os0: PRED, os1: 1 }, src, off, dst, 0)
 }
 fn plane_copy_to(cx: &mut Ctx, label: &str, src: T, dst: T, off: u64, r: u32) -> Result<(), Error> {
-    ops::eltwise_at(&mut cx.b, label, EltwiseSpec { OP: 30, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: r, cols: PRED, is0: PRED, is1: 1, os0: PRED, os1: 1 }, src, 0, dst, off)
+    ops::eltwise_at(&mut cx.b, label, EltwiseContract { OP: 30, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: r, cols: PRED, is0: PRED, is1: 1, os0: PRED, os1: 1 }, src, 0, dst, off)
 }
 
 /// What a decode program does: greedy steps, the predictor prime, or teacher-forced steps (T2) along
@@ -684,7 +681,7 @@ pub fn build_decoder(dev: &mut Device, w: &Weights, slots: u32, tb: u32, encp: &
     let prime = mode == DecMode::Prime;
     let teach = matches!(mode, DecMode::Teach { .. });
     let ldf = match mode { DecMode::Teach { maxf } => 1 + 3 * maxf, _ => 1 };
-    let mut cx = Ctx { b: Builder::new(), w, pr: w.precision, taps: Vec::new(), want_taps: false };
+    let mut cx = Ctx { b: Builder::for_device(dev), w, pr: w.precision, taps: Vec::new(), want_taps: false };
     let r = slots;
     let cap = STEPS;
     let ctl = cx.b.tensor("ctl", Kind::Output, (r as usize * CTL) as u64 * 4);
@@ -692,7 +689,7 @@ pub fn build_decoder(dev: &mut Device, w: &Weights, slots: u32, tb: u32, encp: &
     let emit = cx.b.tensor("emit", Kind::Output, (r * cap * 3) as u64 * 4);
     let ids = cx.b.tensor("ids", Kind::Cache, r as u64 * 4);
     let n5 = 5 * r * PRED;
-    let ts = |mode: u32| TdtSpec { MODE: mode, BLANK, NDUR, MAXSYM, TEACH: teach };
+    let ts = |mode: u32| TdtContract { MODE: mode, BLANK, NDUR, MAXSYM, TEACH: teach };
     let tp = TdtPush { R: r, W: PRED, V: VOCAB, ld: JOUT, Tb: tb, CAP: cap, n: n5, ldf };
     let forced = if teach { Some(cx.b.tensor("forced", Kind::Input, (r * ldf) as u64 * 4)) } else { None };
     let steplog = if teach { Some(cx.b.tensor("steplog", Kind::Output, (STEPS * r * JOUT) as u64 * 4)) } else { None };
@@ -710,10 +707,10 @@ pub fn build_decoder(dev: &mut Device, w: &Weights, slots: u32, tb: u32, encp: &
             let xj = cx.act(&format!("{l}.xj"), 1, r, PRED, false);
             ops::tdt(&mut cx.b, &format!("{l}.jin"), ts(0), tp, ctl, encp_t, Some(state), Some(xj), None, None, None)?;
             let lg = cx.act(&format!("{l}.logits"), 1, r, JOUT, false);
-            let gs = GemvRowsSpec { WG_X: 256, SG: 64, RMAX: 8, ACT: 0, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: true, X_F32: true, W_I8: false, W_F32: true };
+            let gs = GemvRowsContract { RMAX: 8, ACT: 0, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: true, X_F32: true, W_I8: false, W_F32: true };
             ops::gemv(&mut cx.b, &format!("{l}.joint"), gs, GemvRowsPush { R: r, N: JOUT, K: PRED, ldx: PRED, ldy: JOUT, ldr: JOUT, alpha: 1.0 }, xj, joint, lg, Some(jb), None, None)?;
             if let Some(sl) = steplog {
-                ops::eltwise_at(&mut cx.b, &format!("{l}.log"), EltwiseSpec { OP: 30, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: r, cols: JOUT, is0: JOUT, is1: 1, os0: JOUT, os1: 1 }, lg, 0, sl, (s * r * JOUT) as u64 * 4)?;
+                ops::eltwise_at(&mut cx.b, &format!("{l}.log"), EltwiseContract { OP: 30, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: r, cols: JOUT, is0: JOUT, is1: 1, os0: JOUT, os1: 1 }, lg, 0, sl, (s * r * JOUT) as u64 * 4)?;
             }
             ops::tdt(&mut cx.b, &format!("{l}.adv"), ts(1), tp, ctl, lg, None, None, Some(emit), Some(ids), forced)?;
             let newst = cx.act(&format!("{l}.new"), 1, 5 * r, PRED, false);

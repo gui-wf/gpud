@@ -185,7 +185,7 @@ fn main() {
         let (spec, bindings, push) = parse(&fs::read_to_string(&src_path).unwrap());
         variants += &format!("    {c},\n");
         arms_name += &format!("            Kernel::{c} => \"{n}\",\n");
-        arms_spv += &format!("            Kernel::{c} => [include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.f0.spv\")), include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.f1.spv\")), include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.f2.spv\"))],\n");
+        arms_spv += &format!("            Kernel::{c} => [&include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.f0.spv\"))[..], &include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.f1.spv\"))[..], &include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.f2.spv\"))[..]],\n");
         arms_hash += &format!("            Kernel::{c} => [{:?}, {:?}, {:?}],\n", hashes[0], hashes[1], hashes[2]);
         let axes: Vec<String> = spec.iter().filter(|f| f.axis > 0).map(|f| format!("({}, {})", f.id, if f.axis == 1 { "Axis::Order" } else { "Axis::Tile" })).collect();
         arms_axes += &format!("            Kernel::{c} => &[{}],\n", axes.join(", "));

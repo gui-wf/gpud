@@ -62,3 +62,32 @@ pub fn cos(a: &[f32], b: &[f32]) -> f64 {
     for (x, y) in a.iter().zip(b) { d += *x as f64 * *y as f64; na += (*x as f64).powi(2); nb += (*y as f64).powi(2); }
     d / (na.sqrt() * nb.sqrt())
 }
+
+/// The K1 tilings resnet293 named by hand before schedules (T8 `tile_sweep`), as a `Builder::retile`:
+/// `tuned` the per-shape winners (else 2x2 tiles, 1x2 over 4x1 subgroups when N <= 32), `epi8` the
+/// 8-wide epilogue where it applies. The variant tests check every tiling gives the same bits.
+#[allow(dead_code)]
+pub fn variant_retile(epi8: bool, tuned: bool) -> spirivia_infer::plan::Retile {
+    use spirivia_infer::ops::key_parts;
+    use spirivia_infer::schedule::Schedule;
+    use spirivia_infer::vk::Kernel;
+    std::rc::Rc::new(move |key: &spirivia_infer::schedule::Key, _rows: u32, s: &Schedule| {
+        if s.kernel != Kernel::GemmWmmaBlk { return None; }
+        let (c, d) = key_parts(key);
+        let flag = |id: u32| c.iter().any(|&(i, v)| i == id && v != 0);
+        let (n, k, res, out32) = (d[0], d[1], flag(2), flag(4));
+        let tuned_tile = match (n, k, res) {
+            (32, 128, false) | (128, 1152, false) | (256, 2304, false) => Some((1, 2, 4, 1, 2)),
+            (32, 288, false) | (128, 32, true) | (64, 128, false) | (256, 512, false) | (256, 1024, false) => Some((1, 1, 4, 2, 2)),
+            (64, 256, false) | (128, 256, false) | (128, 512, false) => Some((2, 2, 4, 2, 2)),
+            (64, 576, false) => Some((2, 2, 4, 1, 2)),
+            (256, 64, true) => Some((2, 2, 2, 2, 2)),
+            (512, 128, true) => Some((4, 2, 2, 2, 1)),
+            (1024, 256, true) => Some((2, 1, 4, 2, 2)),
+            _ => None,
+        };
+        let (wm, wn, sgm, sgn, ks) = tuned.then_some(tuned_tile).flatten().unwrap_or(if n <= 32 { (2, 2, 4, 1, 2) } else { (2, 2, 2, 2, 2) });
+        let e8 = epi8 && !out32 && n % 8 == 0;
+        Some(Schedule { kernel: s.kernel, order: s.order.clone(), tile: vec![(0, 32 * sgm * sgn), (1, 32), (2, wm), (3, wn), (4, sgm), (5, sgn), (12, ks), (15, 0), (16, e8 as u32)] })
+    })
+}

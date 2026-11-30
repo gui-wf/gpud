@@ -155,9 +155,9 @@ fn gemm_prog(dev: &mut Device, k: GemmKernel, m: u32, n: u32, kk: u32, tiled: bo
     let tc = b.tensor("c", Kind::Intermediate, (m * n * 2) as u64);
     let tz = b.tensor("sink", Kind::Output, 16);
     let p = GemmFmaPush { M: m, N: n, K: kk, lda: kk, ldb: kk, ldc: n, ldr: n, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 };
-    ops::gemm(&mut b, "gemm", k, p, 1, ta, tw, tc, None, None)?;
+    ops::forced::gemm(&mut b, "gemm", k, p, 1, ta, tw, tc, None, None)?;
     // keep the output alive: copy 16 bytes of it out
-    ops::probe(&mut b, "sink", ProbeSpec { MODE: 1 }, 1, 1, Some(tc), tz, 0)?;
+    ops::forced::probe(&mut b, "sink", ProbeSpec { MODE: 1 }, 1, 1, Some(tc), tz, 0)?;
     let prog = b.finish(dev)?;
     fill(dev, &prog, ta, (m * kk * 2) as u64, 1)?;
     fill(dev, &prog, tw, wb, 2)?;
@@ -171,7 +171,7 @@ fn gemv_prog(dev: &mut Device, rows: u32, n: u32, k: u32, i8w: bool) -> Result<P
     let ts = i8w.then(|| b.tensor("s", Kind::Weight, (n * 4) as u64));
     let ty = b.tensor("y", Kind::Output, (rows * n * 2) as u64);
     let rmax = rows.next_power_of_two().max(8);
-    ops::gemv(&mut b, "gemv", GemvRowsSpec { W_F32: false, WG_X: 256, SG: 64, RMAX: rmax, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, X_F32: false, W_I8: i8w },
+    ops::forced::gemv(&mut b, "gemv", GemvRowsSpec { W_F32: false, WG_X: 256, SG: 64, HW: 64, RMAX: rmax, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, X_F32: false, W_I8: i8w },
         GemvRowsPush { R: rows, N: n, K: k, ldx: k, ldy: n, ldr: 0, alpha: 1.0 }, tx, tw, ty, None, None, ts)?;
     let p = b.finish(dev)?;
     fill(dev, &p, tx, (rows * k * 2) as u64, 3)?;

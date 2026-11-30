@@ -197,7 +197,7 @@ fn t0_k16_sincnet_modes() {
         let to = run.output("o", (bb * c * tout * 4) as u64);
         let (isc, ist) = if tm { (1, c) } else { (frames, 1) };
         let (osb, osc, ost) = if tm { (tout * c, 1, c) } else { (c * tout, tout, 1) };
-        ops::sincnet(&mut run.b, "sincpool", SincnetSpec { MODE: 0 }, SincnetPush { B: bb as u32, C: c as u32, Tout: tout as u32, i_sc: isc as u32, i_st: ist as u32, o_sb: osb as u32, o_sc: osc as u32, o_st: ost as u32, cs: cs as u32, ..Default::default() }, tg, to, Some(ts), Some(tw), Some(tsum)).unwrap();
+        ops::forced::sincnet(&mut run.b, "sincpool", SincnetSpec { MODE: 0 }, SincnetPush { B: bb as u32, C: c as u32, Tout: tout as u32, i_sc: isc as u32, i_st: ist as u32, o_sb: osb as u32, o_sc: osc as u32, o_st: ost as u32, cs: cs as u32, ..Default::default() }, tg, to, Some(ts), Some(tw), Some(tsum)).unwrap();
         let out = as_f32(&run.go(&mut dev)[0]);
         let (mut rv, mut rb, mut gv) = (vec![], vec![], vec![]);
         for b in 0..bb { for ch in 0..c { for t in 0..tout {
@@ -216,9 +216,9 @@ fn t0_k16_sincnet_modes() {
     let (tx, tgam, tbet) = (run.input("x", f32s(&x)), run.input("g", f32s(&gam)), run.input("b", f32s(&bet)));
     let (tpo, tno, tlo) = (run.output("pool", (bb * tp * c * 4) as u64), run.output("norm", (bb * tin * c * 4) as u64), run.output("lrelu", (bb * tin * c * 4) as u64));
     let tmp = |t: usize| SincnetPush { B: bb as u32, C: c as u32, i_sb: (tin * c) as u32, i_sc: 1, i_st: c as u32, o_sb: (t * c) as u32, o_sc: 1, o_st: c as u32, eps: 1e-5, slope: 0.01, ..Default::default() };
-    ops::sincnet(&mut run.b, "pool3", SincnetSpec { MODE: 1 }, SincnetPush { Tin: tin as u32, Tout: tp as u32, ..tmp(tp) }, tx, tpo, None, None, None).unwrap();
-    ops::sincnet(&mut run.b, "inorm", SincnetSpec { MODE: 2 }, SincnetPush { Tin: tin as u32, ..tmp(tin) }, tx, tno, None, Some(tgam), Some(tbet)).unwrap();
-    ops::sincnet(&mut run.b, "lrelu", SincnetSpec { MODE: 3 }, SincnetPush { n: (bb * tin * c) as u32, slope: 0.01, ..Default::default() }, tx, tlo, None, None, None).unwrap();
+    ops::forced::sincnet(&mut run.b, "pool3", SincnetSpec { MODE: 1 }, SincnetPush { Tin: tin as u32, Tout: tp as u32, ..tmp(tp) }, tx, tpo, None, None, None).unwrap();
+    ops::forced::sincnet(&mut run.b, "inorm", SincnetSpec { MODE: 2 }, SincnetPush { Tin: tin as u32, ..tmp(tin) }, tx, tno, None, Some(tgam), Some(tbet)).unwrap();
+    ops::forced::sincnet(&mut run.b, "lrelu", SincnetSpec { MODE: 3 }, SincnetPush { n: (bb * tin * c) as u32, slope: 0.01, ..Default::default() }, tx, tlo, None, None, None).unwrap();
     let out = run.go(&mut dev);
     let (gp, gn, gl) = (as_f32(&out[0]), as_f32(&out[1]), as_f32(&out[2]));
     for b in 0..bb { for ch in 0..c {
@@ -258,7 +258,7 @@ fn t0_k17_lstm_seq() {
         let th = run.input("h", f32s(&h0));
         let tc = run.input("c", f32s(&c0));
         let to = run.output("out", (bb * tt * 2 * hb * 4) as u64);
-        ops::lstm_seq(&mut run.b, "lstm", spec, LstmSeqPush { B: bb as u32, T: tt as u32, ldz: (8 * hb) as u32, ldo: (2 * hb) as u32, s0: 0, ns: 0, init }, tz, tw, th, tc, to).unwrap();
+        ops::forced::lstm_seq(&mut run.b, "lstm", spec, LstmSeqPush { B: bb as u32, T: tt as u32, ldz: (8 * hb) as u32, ldo: (2 * hb) as u32, s0: 0, ns: 0, init }, tz, tw, th, tc, to).unwrap();
         let out = as_f32(&run.go(&mut dev)[0]);
         let mut worst = 0f64;
         for mutate in [false, true] {

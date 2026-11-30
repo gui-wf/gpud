@@ -21,7 +21,7 @@
 //! embedding does not depend on its bucket, slot or neighbours (T4).
 
 use crate::blob::{self, Blob, Format};
-use crate::ops::{self, GemmKernel};
+use crate::ops;
 use crate::plan::{Bucket, Builder, Kind, Program, RunStats, T};
 use crate::vk::*;
 use crate::{Backend, Error};
@@ -250,41 +250,19 @@ impl Weights {
 
 pub const PRECISION: &str = "resnet293-f16store-f32math-v1";
 
-/// Kernel variants of the program, chosen by measurement (T8, `profile_ops`, `tile_sweep`); each
-/// enters `Backend` through the pipelines it selects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Program variants (math paths; the device's schedule picks every kernel tile, T8 `tile_sweep`'s
+/// winners are the 860M's shipped table).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Variant {
-    /// K1 EPI8 (16-byte residual loads and C stores in the epilogue)
-    pub epi8: bool,
-    /// K1 tile per GEMM shape from `tile_sweep` (else 2x2 tiles over 2x2 subgroups for every shape)
-    pub tuned: bool,
     /// 3x3 and strided convs as K1 A_CONV implicit GEMMs (else K7 im2col + K1); Cin % 8 == 0 only.
     /// Off: MEASURED slower at the 8 s bucket (347 / 365 ms against 311 / 285 ms, interleaved), the
     /// staging decode costs more than the im2col pass it saves.
     pub implicit: bool,
 }
-impl Default for Variant { fn default() -> Self { Variant { epi8: true, tuned: true, implicit: false } } }
 
-/// (WM, WN, SGM, SGN, KSTEPS) per (N, K, residual): the fastest of 12 candidates at the 8 s window's
-/// shapes (MEASURED, tile_sweep, best of 5 round-robin, 2026-11-28; see the report's table).
-fn tile(n: u32, k: u32, res: bool) -> Option<(u32, u32, u32, u32, u32)> {
-    Some(match (n, k, res) {
-        (32, 128, false) | (128, 1152, false) | (256, 2304, false) => (1, 2, 4, 1, 2),
-        (32, 288, false) | (128, 32, true) | (64, 128, false) | (256, 512, false) | (256, 1024, false) => (1, 1, 4, 2, 2),
-        (64, 256, false) | (128, 256, false) | (128, 512, false) => (2, 2, 4, 2, 2),
-        (64, 576, false) => (2, 2, 4, 1, 2),
-        (256, 64, true) => (2, 2, 2, 2, 2),
-        (512, 128, true) => (4, 2, 2, 2, 1),
-        (1024, 256, true) => (2, 1, 4, 2, 2),
-        _ => return None,
-    })
-}
-
-/// K1 blocked WMMA for one conv GEMM: the tuned tile, else 2x2 tiles (1x2 over 4x1 subgroups when
-/// N <= 32), 2 k-steps per stage.
-pub fn k1(v: Variant, n: u32, k: u32, act: u32, res: bool, out32: bool, a_conv: bool) -> GemmKernel {
-    let (wm, wn, sgm, sgn, ks) = v.tuned.then(|| tile(n, k, res)).flatten().unwrap_or(if n <= 32 { (2, 2, 4, 1, 2) } else { (2, 2, 2, 2, 2) });
-    GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: act, HAS_BIAS: true, HAS_RES: res, RES_FIRST: true, OUT_F32: out32, RES_F32: false, KSTEPS: ks, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: v.epi8 && !out32 && n % 8 == 0, A_CONV: a_conv })
+/// One conv GEMM's contract: f16 activations and weights, bias, the residual added first, f16 C.
+pub fn k1(act: u32, res: bool, out32: bool, a_conv: bool) -> ops::Gemm {
+    ops::Gemm { act, bias: true, res, res_first: true, out_f32: out32, a_conv, ..Default::default() }
 }
 const RELU: u32 = 3;
 
@@ -317,15 +295,15 @@ impl Cx<'_> {
         let (wt, bt) = (self.w.t(&mut self.b, &format!("{name}.w"))?, self.w.t(&mut self.b, &format!("{name}.b"))?);
         let p = gp(self.bsz * ho * wo, cout, k * k * cin);
         if k == 1 && s == 1 {
-            ops::gemm(&mut self.b, name, k1(self.v, cout, k * k * cin, act, res.is_some(), false, false), p, 1, x, wt, o, Some(bt), res)?;
+            ops::gemm(&mut self.b, name, k1(act, res.is_some(), false, false), p, 1, x, wt, o, Some(bt), res)?;
         } else if self.v.implicit && cin % 8 == 0 {
             let cv = ops::ConvA { bsz: self.bsz, h, w, cin, ho, wo, k, s, pad: k / 2, lsh, len: self.lens };
-            ops::gemm_conv(&mut self.b, name, k1(self.v, cout, k * k * cin, act, res.is_some(), false, true), p, cv, x, wt, o, Some(bt), res)?;
+            ops::gemm_conv(&mut self.b, name, k1(act, res.is_some(), false, true), p, cv, x, wt, o, Some(bt), res)?;
         } else {
             let col = self.b.tensor(&format!("{name}.col"), Kind::Intermediate, (self.bsz * ho * wo * k * k * cin) as u64 * 2);
             let pc = Conv2dPush { B: self.bsz, Cin: cin, H: h, W: w, Cout: cout, Ho: ho, Wo: wo, KH: k, KW: k, SY: s, SX: s, PY: (k / 2) as i32, PX: (k / 2) as i32, G: 1, alpha: 1.0, lsh };
             ops::conv2d_im2col_nhwc(&mut self.b, &format!("{name}.im2col"), pc, x, col, self.lens)?;
-            ops::gemm(&mut self.b, name, k1(self.v, cout, k * k * cin, act, res.is_some(), false, false), p, 1, col, wt, o, Some(bt), res)?;
+            ops::gemm(&mut self.b, name, k1(act, res.is_some(), false, false), p, 1, col, wt, o, Some(bt), res)?;
         }
         Ok((o, ho, wo))
     }
@@ -335,10 +313,14 @@ impl Cx<'_> {
 /// outputs readable (T1); off, they live in the arena like every intermediate.
 pub fn build(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool) -> Result<ResProgram, Error> { build_v(dev, w, bucket, taps, Variant::default()) }
 
-pub fn build_v(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool, v: Variant) -> Result<ResProgram, Error> {
+pub fn build_v(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool, v: Variant) -> Result<ResProgram, Error> { build_with(dev, w, bucket, taps, v, None) }
+
+/// `build_v` with a test retiling (`Builder::retile`: tilings under one order must be bit-equal).
+pub fn build_with(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool, v: Variant, retile: Option<crate::plan::Retile>) -> Result<ResProgram, Error> {
     let (bsz, tb) = (bucket.rows, bucket.len);
     if tb % 8 != 0 { return Err(Error::Plan(format!("bucket frames {tb} not a multiple of 8"))); }
-    let mut b = Builder::new();
+    let mut b = Builder::for_device(dev);
+    b.retile = retile;
     let feats = b.tensor("feats", Kind::Input, (bsz * tb * MELS) as u64 * 2);
     let lens = b.tensor("lens", Kind::Input, bsz as u64 * 4);
     let mut cx = Cx { b, w, bsz, lens, v };
@@ -369,13 +351,13 @@ pub fn build_v(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool, v: Var
     }
     // stats pool: workgroup (c, slot * 10 + f) over the slot's ceil(len / 8) valid frames
     let pooled = cx.b.tensor("pooled", Kind::Intermediate, (bsz * POOL_DIM) as u64 * 2);
-    ops::pool(&mut cx.b, "pool", PoolSpec { MODE: 4, IN_F32: false, OUT_F32: false, UNBIASED: 1 },
+    ops::pool(&mut cx.b, "pool", PoolContract { MODE: 4, IN_F32: false, OUT_F32: false, UNBIASED: 1 },
         PoolPush { B: bsz * wd, C: cin, T: h, sc: 1, st: wd * cin, sb: cin, n: 0, eps: STD_EPS, lsh, nb2: wd, sb2: h * wd * cin }, x, pooled, Some(lens))?;
     let emb = cx.b.tensor("emb", Kind::Output, (bsz * EMB) as u64 * 4);
     let (sw, sbias) = (cx.w.t(&mut cx.b, "seg.w")?, cx.w.t(&mut cx.b, "seg.b")?);
-    ops::gemm(&mut cx.b, "seg", k1(cx.v, EMB, POOL_DIM, 0, false, true, false), gp(bsz, EMB, POOL_DIM), 1, pooled, sw, emb, Some(sbias), None)?;
+    ops::gemm(&mut cx.b, "seg", k1(0, false, true, false), gp(bsz, EMB, POOL_DIM), 1, pooled, sw, emb, Some(sbias), None)?;
     let embn = cx.b.tensor("embn", Kind::Output, (bsz * EMB) as u64 * 4);
-    ops::pool(&mut cx.b, "l2", PoolSpec { MODE: 2, IN_F32: true, OUT_F32: true, UNBIASED: 0 }, PoolPush { B: bsz, C: EMB, eps: 1e-12, ..Default::default() }, emb, embn, None)?;
+    ops::pool(&mut cx.b, "l2", PoolContract { MODE: 2, IN_F32: true, OUT_F32: true, UNBIASED: 0 }, PoolPush { B: bsz, C: EMB, eps: 1e-12, ..Default::default() }, emb, embn, None)?;
     let prog = cx.b.finish(dev)?;
     Ok(ResProgram { prog, bucket, feats, lens, emb, embn, taps: tap_list })
 }

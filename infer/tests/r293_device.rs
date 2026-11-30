@@ -106,10 +106,12 @@ fn profile_ops() {
     let w = Weights::load(&mut dev, &b).unwrap();
     let tb: u32 = std::env::var("R293_PROFILE_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(800);
     let on = |k: &str| std::env::var(k).map(|s| s != "0").unwrap_or(true);
-    let v = m::Variant { epi8: on("R293_EPI8"), tuned: on("R293_TUNED"), implicit: on("R293_IMPLICIT") };
-    let mut p = m::build_v(&mut dev, &w, Bucket { rows: 1, len: tb }, false, v).unwrap();
+    let v = m::Variant { implicit: on("R293_IMPLICIT") };
+    // R293_EPI8 / R293_TUNED off: the hand tilings of the T8 measure instead of the device's schedule
+    let retile = (!on("R293_EPI8") || !on("R293_TUNED")).then(|| r293::variant_retile(on("R293_EPI8"), on("R293_TUNED")));
+    let mut p = m::build_with(&mut dev, &w, Bucket { rows: 1, len: tb }, false, v, retile).unwrap();
     p.calibrate(&mut dev, m::SLICE_MS).unwrap();
-    eprintln!("{v:?}");
+    eprintln!("{v:?} epi8 {} tuned {}", on("R293_EPI8"), on("R293_TUNED"));
     let meas = p.prog.measured.clone().unwrap();
     let mut g: std::collections::BTreeMap<String, (f64, usize)> = Default::default();
     for (l, t) in p.prog.op_labels().iter().zip(&meas) {
@@ -152,7 +154,7 @@ fn tile_sweep() {
         for &(wm, wn, sgm, sgn, ks) in &cands {
             if wn * sgn * 16 > n.max(32) { continue; }
             let s = GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: 3, HAS_BIAS: true, HAS_RES: res, RES_FIRST: true, OUT_F32: false, RES_F32: false, KSTEPS: ks, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: true, A_CONV: false };
-            if ops::blk_shared_bytes(&s) > ops::SHARED_MAX { continue; }
+            if ops::forced::blk_shared_bytes(&s) > ops::SHARED_MAX { continue; }
             let mut b = Builder::new();
             let a = b.tensor("a", Kind::Weight, (mm * k * 2) as u64);
             let w = b.tensor("w", Kind::Weight, (n * k * 2) as u64);
@@ -160,7 +162,7 @@ fn tile_sweep() {
             let r = res.then(|| b.tensor("r", Kind::Weight, (mm * n * 2) as u64));
             let c = b.tensor("c", Kind::Output, (mm * n * 2) as u64);
             let p = GemmFmaPush { M: mm, N: n, K: k, lda: k, ldb: k, ldc: n, ldr: n, alpha: 1.0, ..Default::default() };
-            if ops::gemm(&mut b, "g", GemmKernel::WmmaBlk(s), p, 1, a, w, c, Some(bi), r).is_err() { continue; }
+            if ops::forced::gemm(&mut b, "g", GemmKernel::WmmaBlk(s), p, 1, a, w, c, Some(bi), r).is_err() { continue; }
             let mut pr = b.finish(&mut dev).unwrap();
             pr.write(&mut dev, a, 0, &vec![0x3c; (mm * k * 2) as usize]).unwrap();
             pr.write(&mut dev, w, 0, &vec![0x2c; (n * k * 2) as usize]).unwrap();
@@ -192,9 +194,11 @@ fn variants_bit_equal() {
     let feats = g.get("feats");
     let bucket = Bucket { rows: 1, len: Resnet293::bucket_frames(g.frames()).unwrap() };
     let mut outs = Vec::new();
-    for v in [m::Variant { epi8: false, tuned: false, implicit: false }, m::Variant { epi8: true, tuned: false, implicit: false },
-              m::Variant { epi8: true, tuned: true, implicit: false }, m::Variant::default()] {
-        let mut p = m::build_v(&mut dev, &w, bucket, true, v).unwrap();
+    // (epi8, tuned) hand tilings, then the device's schedule
+    let plain = |epi8, tuned| (m::Variant::default(), Some((epi8, tuned)));
+    for (v, tiling) in [plain(false, false), plain(true, false), plain(true, true), (m::Variant::default(), None)] {
+        let mut p = m::build_with(&mut dev, &w, bucket, true, v, tiling.map(|(e, t)| r293::variant_retile(e, t))).unwrap();
+        let v = format!("{v:?} {tiling:?}");
         p.calibrate(&mut dev, m::SLICE_MS).unwrap();
         let (r, _) = p.run(&mut dev, &[Some(&feats)]).unwrap();
         let taps: Vec<Vec<f32>> = p.taps.clone().iter().map(|t| p.tap(&mut dev, &t.name, 0, t.h).unwrap()).collect();

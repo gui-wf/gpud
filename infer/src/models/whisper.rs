@@ -14,7 +14,7 @@
 
 use crate::backend::Backend;
 use crate::blob::{self, Blob, Format};
-use crate::ops::{self, GemmKernel};
+use crate::ops;
 use crate::plan::{Builder, Kind, Program, RunStats, T};
 use crate::vk::*;
 use crate::Error;
@@ -62,7 +62,9 @@ pub const TOPK: u32 = 10;
 /// of layer i, 32 = after the final LayerNorm).
 pub const ENC_TAPS: [usize; 9] = [0, 1, 2, 4, 8, 16, 24, 31, 32];
 
-/// Which kernel runs the decoder's row projections (one choice per Backend: never per bucket).
+/// Which family runs the decoder's row projections (one choice per Backend: never per bucket): the
+/// GEMV family (k3, one row of W per subgroup, sums of a row's K in a lane butterfly) or the GEMM family
+/// (k1blk on the 860M); each a different contract, so a different op, and the device schedules each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecKernel { Gemv, Blk }
 
@@ -330,15 +332,14 @@ fn u32b(v: &[u32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect()
 fn as_f32(b: &[u8]) -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() }
 fn as_u32(b: &[u8]) -> Vec<u32> { b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() }
 
-/// The encoder GEMM: K1 blocked, 2x2 tiles per subgroup, 4x2 subgroups (MEASURED best at encoder
-/// shapes on the 860M, core bench5: 2.28 TFLOP/s at 1500x1280x1280).
-fn enc_gemm(act: u32, bias: bool, res: bool, out32: bool, res32: bool) -> GemmKernel {
-    GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * 4 * 2, SG: 32, WM: 2, WN: 2, SGM: 4, SGN: 2, ACT: act, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: out32, RES_F32: res32, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: false, A_CONV: false })
+/// An f16 GEMM (the encoder's, and the decoder's row projections under `DecKernel::Blk`); the device's
+/// schedule picks the kernel and tile.
+fn f16_gemm(act: u32, bias: bool, res: bool, out32: bool, res32: bool) -> ops::Gemm {
+    ops::Gemm { act, bias, res, out_f32: out32, res_f32: res32, ..Default::default() }
 }
 
-fn f32_gemm() -> GemmKernel {
-    GemmKernel::Fma(GemmFmaSpec { TM: 4, TN: 4, PARTS: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: true, B_F32: true, GT: 0 })
-}
+/// The features' f32 products (DFT, mel filterbank).
+fn f32_gemm() -> ops::Gemm { ops::Gemm { out_f32: true, a_f32: true, b_f32: true, ..Default::default() } }
 
 fn push(m: usize, n: usize, k: usize) -> GemmFmaPush {
     GemmFmaPush { M: m as u32, N: n as u32, K: k as u32, lda: k as u32, ldb: k as u32, ldc: n as u32, ldr: n as u32, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 }
@@ -347,7 +348,7 @@ fn push(m: usize, n: usize, k: usize) -> GemmFmaPush {
 struct Ctx<'a> { b: Builder, w: &'a Weights, ext: HashMap<String, T> }
 
 impl<'a> Ctx<'a> {
-    fn new(w: &'a Weights) -> Ctx<'a> { Ctx { b: Builder::new(), w, ext: HashMap::new() } }
+    fn new(dev: &Device, w: &'a Weights) -> Ctx<'a> { Ctx { b: Builder::for_device(dev), w, ext: HashMap::new() } }
     fn w(&mut self, name: &str) -> Result<T, Error> {
         if let Some(t) = self.ext.get(name) { return Ok(*t); }
         let t = self.b.external(name, Kind::Weight, self.w.get(name)?);
@@ -358,7 +359,7 @@ impl<'a> Ctx<'a> {
     fn norm(&mut self, label: &str, x: T, rows: usize, ln: &str, in32: bool) -> Result<T, Error> {
         let (g, bt) = (self.w(&format!("{ln}.g"))?, self.w(&format!("{ln}.b"))?);
         let y = self.inter(&format!("{label}.y"), rows * D * 2);
-        ops::norm(&mut self.b, label, NormSpec { WG_X: 256, MODE: 0, IN_F32: in32, OUT_F32: false },
+        ops::norm(&mut self.b, label, NormContract { MODE: 0, IN_F32: in32, OUT_F32: false },
             NormPush { rows: rows as u32, W: D as u32, ldi: D as u32, ldo: D as u32, gridx: 0, eps: 1e-5 }, x, y, Some(g), Some(bt))?;
         Ok(y)
     }
@@ -368,7 +369,7 @@ impl<'a> Ctx<'a> {
         let wt = self.w(&format!("{wname}.w"))?;
         let bt = if bias { Some(self.w(&format!("{wname}.b"))?) } else { None };
         let c = match out { Some(c) => c, None => self.inter(&format!("{label}.c"), m * n * if out32 { 4 } else { 2 }) };
-        let kern = enc_gemm(act, bias, res.is_some(), out32, res.map(|r| r.1).unwrap_or(false));
+        let kern = f16_gemm(act, bias, res.is_some(), out32, res.map(|r| r.1).unwrap_or(false));
         ops::gemm(&mut self.b, label, kern, push(m, n, k), 1, a, wt, c, bt, res.map(|r| r.0))?;
         Ok(c)
     }
@@ -429,7 +430,7 @@ pub fn build_encoder(dev: &mut Device, w: &Weights, cross: &CrossCache, nb: usiz
 /// those of `build_encoder`.
 pub fn build_encoder_at(dev: &mut Device, w: &Weights, cross: &CrossCache, nb: usize, slot0: usize, taps: bool) -> Result<EncProg, Error> {
     if nb == 0 || slot0 + nb > MAX_WINDOWS { return Err(Error::Plan(format!("encoder bucket {nb} at slot {slot0}"))); }
-    let mut c = Ctx::new(w);
+    let mut c = Ctx::new(dev, w);
     let pcm = c.b.tensor("pcm", Kind::Input, (nb * N_SAMPLES * 4) as u64);
     let th = c.b.tensor("hann", Kind::Weight, (N_FFT * 4) as u64);
     let tdft = c.b.tensor("dft", Kind::Weight, (2 * N_BINS * N_FFT * 4) as u64);
@@ -439,36 +440,36 @@ pub fn build_encoder_at(dev: &mut Device, w: &Weights, cross: &CrossCache, nb: u
     for wi in 0..nb {
         let x = c.b.view(&format!("pcm{wi}"), pcm, (wi * N_SAMPLES * 4) as u64, (N_SAMPLES * 4) as u64)?;
         let fr = c.inter(&format!("frames{wi}"), N_FRAMES * N_FFT * 4);
-        ops::features(&mut c.b, &format!("w{wi}.frame"), FeaturesSpec { MODE: 0, PAD: 1, REMOVE_DC: false, KIND: 0 },
+        ops::features(&mut c.b, &format!("w{wi}.frame"), FeaturesContract { MODE: 0, PAD: 1, REMOVE_DC: false, KIND: 0 },
             FeaturesPush { n: N_SAMPLES as u32, F: N_FRAMES as u32, NFFT: N_FFT as u32, L: N_FFT as u32, HOP: HOP as u32, off: (N_FFT / 2) as i32, scale: 1.0, ..Default::default() }, x, Some(th), fr)?;
         let sp = c.inter(&format!("spec{wi}"), N_FRAMES * 2 * N_BINS * 4);
         ops::gemm(&mut c.b, &format!("w{wi}.dft"), f32_gemm(), push(N_FRAMES, 2 * N_BINS, N_FFT), 1, fr, tdft, sp, None, None)?;
         let pw = c.inter(&format!("pow{wi}"), N_FRAMES * N_BINS * 4);
-        ops::features(&mut c.b, &format!("w{wi}.power"), FeaturesSpec { MODE: 1, ..Default::default() }, FeaturesPush { F: N_FRAMES as u32, NB: N_BINS as u32, ld: (2 * N_BINS) as u32, ..Default::default() }, sp, None, pw)?;
+        ops::features(&mut c.b, &format!("w{wi}.power"), FeaturesContract { MODE: 1, ..Default::default() }, FeaturesPush { F: N_FRAMES as u32, NB: N_BINS as u32, ld: (2 * N_BINS) as u32, ..Default::default() }, sp, None, pw)?;
         let ml = c.inter(&format!("mellin{wi}"), N_FRAMES * N_MELS * 4);
         ops::gemm(&mut c.b, &format!("w{wi}.mel"), f32_gemm(), push(N_FRAMES, N_MELS, N_BINS), 1, pw, tmel, ml, None, None)?;
         let n = (N_FRAMES * N_MELS) as u32;
         let lg = c.inter(&format!("log{wi}"), N_FRAMES * N_MELS * 4);
-        ops::features(&mut c.b, &format!("w{wi}.log"), FeaturesSpec { MODE: 2, ..Default::default() }, FeaturesPush { n, guard: 0.0, floor_: 1e-10, mul: std::f32::consts::LOG10_E, ..Default::default() }, ml, None, lg)?;
+        ops::features(&mut c.b, &format!("w{wi}.log"), FeaturesContract { MODE: 2, ..Default::default() }, FeaturesPush { n, guard: 0.0, floor_: 1e-10, mul: std::f32::consts::LOG10_E, ..Default::default() }, ml, None, lg)?;
         let gm = c.inter(&format!("gmax{wi}"), 4);
-        ops::features(&mut c.b, &format!("w{wi}.gmax"), FeaturesSpec { MODE: 3, ..Default::default() }, FeaturesPush { n, ..Default::default() }, lg, None, gm)?;
+        ops::features(&mut c.b, &format!("w{wi}.gmax"), FeaturesContract { MODE: 3, ..Default::default() }, FeaturesPush { n, ..Default::default() }, lg, None, gm)?;
         let mw = c.b.view(&format!("mel{wi}"), mel, (wi * N_FRAMES * N_MELS * 4) as u64, (N_FRAMES * N_MELS * 4) as u64)?;
-        ops::features(&mut c.b, &format!("w{wi}.wnorm"), FeaturesSpec { MODE: 4, ..Default::default() }, FeaturesPush { n, ..Default::default() }, lg, Some(gm), mw)?;
+        ops::features(&mut c.b, &format!("w{wi}.wnorm"), FeaturesContract { MODE: 4, ..Default::default() }, FeaturesPush { n, ..Default::default() }, lg, Some(gm), mw)?;
     }
     let mut tap_list = Vec::new();
     let mel_tap = if taps {
         let t = c.b.tensor("tap.mel", Kind::Output, (nb * N_FRAMES * N_MELS * 4) as u64);
         let n = (nb * N_FRAMES * N_MELS) as u32;
-        ops::eltwise(&mut c.b, "tap.mel", EltwiseSpec { OP: 11, IN_F32: true, OUT_F32: true }, EltwisePush { n, ..Default::default() }, mel, None, t)?;
+        ops::eltwise(&mut c.b, "tap.mel", EltwiseContract { OP: 11, IN_F32: true, OUT_F32: true }, EltwisePush { n, ..Default::default() }, mel, None, t)?;
         Some(t)
     } else { None };
     // conv stem: im2col (K6) + K1, GELU; conv2 adds the positions per window
     let col1 = c.inter("col1", nb * N_FRAMES * 128 * 3 * 2);
-    ops::conv1d(&mut c.b, "conv1.im2col", Conv1dSpec { MODE: 1, IN_F32: true, ..Default::default() },
+    ops::conv1d(&mut c.b, "conv1.im2col", Conv1dContract { MODE: 1, IN_F32: true, ..Default::default() },
         Conv1dPush { B: nb as u32, Cin: 128, T: N_FRAMES as u32, Cout: D as u32, Tout: N_FRAMES as u32, KS: 3, S: 1, P: 1, DIL: 1, G: 1, i_sc: 1, i_st: N_MELS as u32, i_sb: (N_FRAMES * N_MELS) as u32, ..Default::default() }, mel, None, col1, None, None)?;
     let h1 = c.mm("conv1", col1, nb * N_FRAMES, 384, "enc.conv1", D, true, 1, None, false, None)?;
     let col2 = c.inter("col2", nb * ENC_T * D * 3 * 2);
-    ops::conv1d(&mut c.b, "conv2.im2col", Conv1dSpec { MODE: 1, IN_F32: false, ..Default::default() },
+    ops::conv1d(&mut c.b, "conv2.im2col", Conv1dContract { MODE: 1, IN_F32: false, ..Default::default() },
         Conv1dPush { B: nb as u32, Cin: D as u32, T: N_FRAMES as u32, Cout: D as u32, Tout: ENC_T as u32, KS: 3, S: 2, P: 1, DIL: 1, G: 1, i_sc: 1, i_st: D as u32, i_sb: (N_FRAMES * D) as u32, ..Default::default() }, h1, None, col2, None, None)?;
     let m = nb * ENC_T;
     let mut x = c.inter("x0", m * D * 4);
@@ -481,7 +482,7 @@ pub fn build_encoder_at(dev: &mut Device, w: &Weights, cross: &CrossCache, nb: u
     let mut tap = |c: &mut Ctx, idx: usize, x: T, in32: bool| -> Result<(), Error> {
         if !taps || !ENC_TAPS.contains(&idx) { return Ok(()); }
         let t = c.b.tensor(&format!("tap.enc.{idx}"), Kind::Output, (m * D * 4) as u64);
-        ops::eltwise(&mut c.b, &format!("tap.enc.{idx}"), EltwiseSpec { OP: 11, IN_F32: in32, OUT_F32: true }, EltwisePush { n: (m * D) as u32, ..Default::default() }, x, None, t)?;
+        ops::eltwise(&mut c.b, &format!("tap.enc.{idx}"), EltwiseContract { OP: 11, IN_F32: in32, OUT_F32: true }, EltwisePush { n: (m * D) as u32, ..Default::default() }, x, None, t)?;
         tap_list.push((idx, t));
         Ok(())
     };
@@ -495,7 +496,7 @@ pub fn build_encoder_at(dev: &mut Device, w: &Weights, cross: &CrossCache, nb: u
         let vq = c.b.view(&format!("{p}.v"), qkv, (2 * D * 2) as u64, kb - (2 * D * 2) as u64)?;
         let att = c.inter(&format!("{p}.att"), m * D * 2);
         let (s3, s1) = ((3 * D) as u32, D as u32);
-        ops::attn_bidir(&mut c.b, &format!("{p}.attn"), AttnBidirSpec { WG_X: 64, D: HD as u32, KC: 32, OUT_F32: false, HAS_KLEN: false, QKV_F32: false, CHUNK_ACC: false },
+        ops::attn_bidir(&mut c.b, &format!("{p}.attn"), AttnBidirContract { D: HD as u32, OUT_F32: false, HAS_KLEN: false, QKV_F32: false },
             AttnBidirPush { Tq: ENC_T as u32, Tk: ENC_T as u32, q_st: s3, q_sh: HD as u32, q_sb: ENC_T as u32 * s3, k_st: s3, k_sh: HD as u32, k_sb: ENC_T as u32 * s3,
                 v_st: s3, v_sh: HD as u32, v_sb: ENC_T as u32 * s3, o_st: s1, o_sh: HD as u32, o_sb: ENC_T as u32 * s1, scale: 0.125 },
             nb as u32, HEADS as u32, qkv, kq, vq, att, None)?;
@@ -536,7 +537,7 @@ pub struct DecProg {
 pub fn build_decoder(dev: &mut Device, w: &Weights, cross: &CrossCache, selfc: &SelfCache, rows: u32, kern: DecKernel, full: bool, sup: &[u32]) -> Result<DecProg, Error> {
     if rows == 0 || rows > RMAX { return Err(Error::Plan(format!("decoder bucket {rows}"))); }
     let r = rows as usize;
-    let mut c = Ctx::new(w);
+    let mut c = Ctx::new(dev, w);
     let ti = |c: &mut Ctx, n: &str, b: usize| c.b.tensor(n, Kind::Input, b as u64);
     let ids = ti(&mut c, "ids", r * 4);
     let pos = ti(&mut c, "pos", r * 4);
@@ -551,16 +552,16 @@ pub fn build_decoder(dev: &mut Device, w: &Weights, cross: &CrossCache, selfc: &
         let bt = if bias { Some(c.w(&format!("{wname}.b"))?) } else { None };
         let y = c.inter(&format!("{label}.y"), r * n * if out32 { 4 } else { 2 });
         match kern {
-            DecKernel::Gemv => ops::gemv(&mut c.b, label, GemvRowsSpec { WG_X: 256, SG: 64, RMAX, ACT: act, HAS_BIAS: bias, HAS_RES: res.is_some(), RES_FIRST: false, OUT_F32: out32, RES_F32: true, X_F32: false, W_I8: false, W_F32: false },
+            DecKernel::Gemv => ops::gemv(&mut c.b, label, GemvRowsContract { RMAX, ACT: act, HAS_BIAS: bias, HAS_RES: res.is_some(), RES_FIRST: false, OUT_F32: out32, RES_F32: true, X_F32: false, W_I8: false, W_F32: false },
                 GemvRowsPush { R: rows, N: n as u32, K: k as u32, ldx: k as u32, ldy: n as u32, ldr: n as u32, alpha: 1.0 }, x, wt, y, bt, res, None)?,
-            DecKernel::Blk => ops::gemm(&mut c.b, label, GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * 4, SG: 32, WM: 1, WN: 2, SGM: 1, SGN: 4, ACT: act, HAS_BIAS: bias, HAS_RES: res.is_some(), RES_FIRST: false, OUT_F32: out32, RES_F32: true, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: false, A_CONV: false }),
+            DecKernel::Blk => ops::gemm(&mut c.b, label, f16_gemm(act, bias, res.is_some(), out32, true),
                 push(r, n, k), 1, x, wt, y, bt, res)?,
         }
         Ok(y)
     };
     let mut x = c.inter("x", r * D * 4);
     let (tok, ptab) = (c.w("dec.tok.w").or_else(|_| c.w("dec.tok"))?, c.w("dec.pos")?);
-    ops::gather(&mut c.b, "embed", GatherSpec { MODE: 0, HAS_POS: true, OUT_F32: true }, GatherPush { R: rows, W: D as u32, CTX: CTX as u32, lds: 0, ldd: D as u32 }, tok, x, ids, Some(pos), None, Some(ptab), VOCAB as u64, 0)?;
+    ops::gather(&mut c.b, "embed", GatherContract { MODE: 0, HAS_POS: true, OUT_F32: true }, GatherPush { R: rows, W: D as u32, CTX: CTX as u32, lds: 0, ldd: D as u32 }, tok, x, ids, Some(pos), None, Some(ptab), VOCAB as u64, 0)?;
     for l in 0..DEC_LAYERS {
         let p = format!("dec.{l}");
         let kc = c.b.external(&format!("kc{l}"), Kind::Cache, Device::handle(&selfc.k[l]));
@@ -573,16 +574,16 @@ pub fn build_decoder(dev: &mut Device, w: &Weights, cross: &CrossCache, selfc: &
         let ks = c.b.view(&format!("{p}.k"), qkv, (D * 2) as u64, qb - (D * 2) as u64)?;
         let vs = c.b.view(&format!("{p}.v"), qkv, (2 * D * 2) as u64, qb - (2 * D * 2) as u64)?;
         let gp = GatherPush { R: rows, W: D as u32, CTX: CTX as u32, lds: (3 * D) as u32, ldd: 0 };
-        ops::gather(&mut c.b, &format!("{p}.kw"), GatherSpec { MODE: 1, ..Default::default() }, gp, ks, kc, slot, Some(pos), None, None, 0, SLOTS as u64)?;
-        ops::gather(&mut c.b, &format!("{p}.vw"), GatherSpec { MODE: 1, ..Default::default() }, gp, vs, vc, slot, Some(pos), None, None, 0, SLOTS as u64)?;
+        ops::gather(&mut c.b, &format!("{p}.kw"), GatherContract { MODE: 1, ..Default::default() }, gp, ks, kc, slot, Some(pos), None, None, 0, SLOTS as u64)?;
+        ops::gather(&mut c.b, &format!("{p}.vw"), GatherContract { MODE: 1, ..Default::default() }, gp, vs, vc, slot, Some(pos), None, None, 0, SLOTS as u64)?;
         let att = c.inter(&format!("{p}.att"), r * D * 2);
-        ops::attn_cached(&mut c.b, &format!("{p}.self"), AttnCachedSpec { WG_X: 64, D: HD as u32, CH: 32, MAXCH: (CTX as u32).div_ceil(32), OUT_F32: false },
+        ops::attn_cached(&mut c.b, &format!("{p}.self"), AttnCachedContract { D: HD as u32, MAXCH: (CTX as u32).div_ceil(32), OUT_F32: false },
             AttnCachedPush { H: HEADS as u32, CTX: CTX as u32, q_st: (3 * D) as u32, o_st: D as u32, scale: 0.125 }, rows, SLOTS as u32, qkv, kc, vc, att, rowlen, ind)?;
         let x2 = lin(&mut c, &format!("{p}.out"), att, D, &format!("{p}.sa.out"), D, true, 0, Some(x), true)?;
         let h2 = c.norm(&format!("{p}.ln2"), x2, r, &format!("{p}.ln2"), true)?;
         let q2 = lin(&mut c, &format!("{p}.xq"), h2, D, &format!("{p}.xa.q"), D, true, 0, None, false)?;
         let ca = c.inter(&format!("{p}.catt"), r * D * 2);
-        ops::attn_cross(&mut c.b, &format!("{p}.cross"), AttnCrossSpec { WG_X: 64, D: HD as u32, CH: 32, MAXCH: (ENC_T as u32).div_ceil(32), OUT_F32: false },
+        ops::attn_cross(&mut c.b, &format!("{p}.cross"), AttnCrossContract { D: HD as u32, MAXCH: (ENC_T as u32).div_ceil(32), OUT_F32: false },
             AttnCrossPush { H: HEADS as u32, Tk: ENC_T as u32, q_st: D as u32, o_st: D as u32, scale: 0.125 }, rows, MAX_WINDOWS as u32, q2, xk, xv, ca, win)?;
         let x3 = lin(&mut c, &format!("{p}.xout"), ca, D, &format!("{p}.xa.out"), D, true, 0, Some(x2), true)?;
         let h3 = c.norm(&format!("{p}.ln3"), x3, r, &format!("{p}.ln3"), true)?;
@@ -593,16 +594,16 @@ pub fn build_decoder(dev: &mut Device, w: &Weights, cross: &CrossCache, selfc: &
     // logits against the tied embedding table [V, 1280]
     let logits = c.inter("logits", r * VOCAB * 4);
     match kern {
-        DecKernel::Gemv => ops::gemv(&mut c.b, "logits", GemvRowsSpec { WG_X: 256, SG: 64, RMAX, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: false, W_F32: false },
+        DecKernel::Gemv => ops::gemv(&mut c.b, "logits", GemvRowsContract { RMAX, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: false, W_F32: false },
             GemvRowsPush { R: rows, N: VOCAB as u32, K: D as u32, ldx: D as u32, ldy: VOCAB as u32, ldr: 0, alpha: 1.0 }, hf, tok, logits, None, None, None)?,
-        DecKernel::Blk => ops::gemm(&mut c.b, "logits", GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * 4, SG: 32, WM: 1, WN: 2, SGM: 1, SGN: 4, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: false, A_CONV: false }),
+        DecKernel::Blk => ops::gemm(&mut c.b, "logits", f16_gemm(0, false, false, true, false),
             push(r, VOCAB, D), 1, hf, tok, logits, None, None)?,
     }
     let out_ids = c.b.tensor("top.ids", Kind::Output, (r * TOPK as usize * 4) as u64);
     let out_lp = c.b.tensor("top.lp", Kind::Output, (r * TOPK as usize * 4) as u64);
     let out_stat = c.b.tensor("stat", Kind::Output, (r * 8) as u64);
     let out_full = if full { Some(c.b.tensor("full", Kind::Output, (r * VOCAB * 4) as u64)) } else { None };
-    ops::vocab(&mut c.b, "vocab", VocabSpec { KMAX: TOPK, LOGIT_F32: true, WRITE_FULL: full, TS_RULE: false, BLANK_ROW: true },
+    ops::vocab(&mut c.b, "vocab", VocabContract { KMAX: TOPK, LOGIT_F32: true, WRITE_FULL: full, TS_RULE: false, BLANK_ROW: true },
         VocabPush { V: VOCAB as u32, ld: VOCAB as u32, off: 0, K: TOPK, nsup: sup.len() as u32, TS: VOCAB as u32, blank0: 220, blank1: EOT, use_blank: 0 },
         rows, logits, tsup, rowp, out_ids, out_lp, out_full, out_stat)?;
     let prog = c.b.finish(dev)?;

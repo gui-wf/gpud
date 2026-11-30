@@ -20,7 +20,7 @@
 //! text's length, so a text's embedding does not depend on the bucket, its slot or its neighbours (T4).
 
 use crate::blob::{self, Blob, Format};
-use crate::ops::{self, GemmKernel};
+use crate::ops;
 use crate::plan::{Bucket, Builder, Kind, Program, RunStats, T};
 use crate::vk::*;
 use crate::{Backend, Error};
@@ -193,14 +193,11 @@ pub struct GraniteProgram {
 const ACT_NONE: u32 = 0;
 const ACT_GELU: u32 = 1;
 
-/// The K1 variant: blocked WMMA 2x2 tiles, 2x2 subgroups, 2 k-steps per stage (MEASURED fastest at
-/// encoder shapes in the core bench).
-/// The F32 plan's GEMM: K2 scalar FMA on f32 A and B, 4x4 outputs per thread, sequential k.
-fn k1(pr: Precision, act: u32, res: bool, out32: bool) -> GemmKernel {
-    if pr == Precision::F32 {
-        return GemmKernel::Fma(GemmFmaSpec { TM: 4, TN: 4, PARTS: fma_parts(), ACT: act, HAS_BIAS: true, HAS_RES: res, RES_FIRST: false, OUT_F32: true, RES_F32: true, A_F32: true, B_F32: true, GT: 0 });
-    }
-    GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: act, HAS_BIAS: true, HAS_RES: res, RES_FIRST: false, OUT_F32: out32, RES_F32: true, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: false, A_CONV: false })
+/// The GEMM contract: f16 A and weights (f32 C or not), or the F32 plan's f32 A and B. The device's
+/// schedule picks the kernel, its order and its tile.
+fn k1(pr: Precision, act: u32, res: bool, out32: bool) -> ops::Gemm {
+    let f32p = pr == Precision::F32;
+    ops::Gemm { act, bias: true, res, out_f32: out32 || f32p, res_f32: true, a_f32: f32p, b_f32: f32p, ..Default::default() }
 }
 
 fn gp(m: u32, n: u32, k: u32) -> GemmFmaPush { GemmFmaPush { M: m, N: n, K: k, lda: k, ldb: k, ldc: n, ldr: n, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 } }
@@ -217,9 +214,9 @@ impl Ctx<'_> {
     /// LayerNorm of f32 rows into f32 (the residual stream) and its f16 copy (the next GEMM's input).
     fn ln(&mut self, label: &str, rows: u32, x: T, y32: T, y16: Option<T>, g: &str) -> Result<(), Error> {
         let (gm, bt) = (self.wt(&format!("{g}.g"))?, self.wt(&format!("{g}.beta"))?);
-        ops::norm(&mut self.b, label, NormSpec { WG_X: 128, MODE: 0, IN_F32: true, OUT_F32: true }, NormPush { rows, W: D, ldi: D, ldo: D, gridx: 0, eps: EPS }, x, y32, Some(gm), Some(bt))?;
+        ops::norm(&mut self.b, label, NormContract { MODE: 0, IN_F32: true, OUT_F32: true }, NormPush { rows, W: D, ldi: D, ldo: D, gridx: 0, eps: EPS }, x, y32, Some(gm), Some(bt))?;
         let Some(y16) = y16 else { return Ok(()) };
-        ops::eltwise(&mut self.b, &format!("{label}.f16"), EltwiseSpec { OP: 11, IN_F32: true, OUT_F32: false }, EltwisePush { n: rows * D, rows: 0, cols: 0, is0: 0, is1: 0, os0: 0, os1: 0 }, y32, None, y16)
+        ops::eltwise(&mut self.b, &format!("{label}.f16"), EltwiseContract { OP: 11, IN_F32: true, OUT_F32: false }, EltwisePush { n: rows * D, rows: 0, cols: 0, is0: 0, is1: 0, os0: 0, os1: 0 }, y32, None, y16)
     }
 }
 
@@ -230,7 +227,7 @@ pub fn build(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool) -> Resul
     let (bsz, l) = (bucket.rows, bucket.len);
     if l > MAX_TOKENS { return Err(Error::Plan(format!("bucket length {l} > {MAX_TOKENS}"))); }
     let rows = bsz * l;
-    let mut cx = Ctx { b: Builder::new(), w, pr };
+    let mut cx = Ctx { b: Builder::for_device(dev), w, pr };
     let mut tap_list = Vec::new();
     let mut res32 = |b: &mut Builder, name: &str, rpb: u32, tap: bool| -> T {
         let bytes = (bsz * rpb * D) as u64 * 4;
@@ -253,18 +250,18 @@ pub fn build(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool) -> Resul
         let (word, pos) = (cx.wt("word32")?, cx.wt("pos32")?);
         let xw = cx.b.tensor("emb.word", Kind::Intermediate, rows as u64 * D as u64 * 4);
         let xp = cx.b.tensor("emb.pos", Kind::Intermediate, rows as u64 * D as u64 * 4);
-        let rg = GatherSpec { MODE: 3, HAS_POS: false, OUT_F32: true };
+        let rg = GatherContract { MODE: 3, HAS_POS: false, OUT_F32: true };
         ops::gather(&mut cx.b, "emb.word", rg, GatherPush { R: rows, W: D, CTX: 0, lds: D, ldd: D }, word, xw, ids, None, None, None, VOCAB as u64, 0)?;
         ops::gather(&mut cx.b, "emb.pos", rg, GatherPush { R: rows, W: D, CTX: 0, lds: D, ldd: D }, pos, xp, posn, None, None, None, NPOS as u64, 0)?;
-        ops::eltwise(&mut cx.b, "emb.add", EltwiseSpec { OP: 20, IN_F32: true, OUT_F32: true }, EltwisePush { n: rows * D, rows: 0, cols: 0, is0: 0, is1: 0, os0: 0, os1: 0 }, xw, Some(xp), x0)?;
+        ops::eltwise(&mut cx.b, "emb.add", EltwiseContract { OP: 20, IN_F32: true, OUT_F32: true }, EltwisePush { n: rows * D, rows: 0, cols: 0, is0: 0, is1: 0, os0: 0, os1: 0 }, xw, Some(xp), x0)?;
     } else {
         let (word, pos) = (cx.wt("word")?, cx.wt("pos")?);
-        ops::gather(&mut cx.b, "emb.gather", GatherSpec { MODE: 0, HAS_POS: true, OUT_F32: true }, GatherPush { R: rows, W: D, CTX: NPOS, lds: D, ldd: D }, word, x0, ids, Some(posn), None, Some(pos), VOCAB as u64, 0)?;
+        ops::gather(&mut cx.b, "emb.gather", GatherContract { MODE: 0, HAS_POS: true, OUT_F32: true }, GatherPush { R: rows, W: D, CTX: NPOS, lds: D, ldd: D }, word, x0, ids, Some(posn), None, Some(pos), VOCAB as u64, 0)?;
     }
     let mut h = res32(&mut cx.b, "emb", l, true);
     let mut h16 = if f32p { h } else { a16(&mut cx.b, "emb.h16", rows, D) };
     cx.ln("emb.ln", rows, x0, h, (!f32p).then_some(h16), "emb")?;
-    let attn = AttnBidirSpec { WG_X: 64, D: HD, KC: 32, OUT_F32: f32p, HAS_KLEN: true, QKV_F32: f32p, CHUNK_ACC: false };
+    let attn = AttnBidirContract { D: HD, OUT_F32: f32p, HAS_KLEN: true, QKV_F32: f32p };
     let scale = 1.0 / (HD as f32).sqrt();
     let q3 = 3 * D;
     for i in 0..LAYERS {
@@ -280,7 +277,7 @@ pub fn build(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool) -> Resul
             bsz, HEADS, (qkv, 0), (qkv, D as u64), (qkv, 2 * D as u64), (ao, 0), Some(klen))?;
         let hres = if last {
             let hc = cx.b.tensor(&p("cls.res"), Kind::Intermediate, bsz as u64 * D as u64 * 4);
-            ops::gather(&mut cx.b, &p("cls.gather"), GatherSpec { MODE: 3, HAS_POS: false, OUT_F32: true }, GatherPush { R: bsz, W: D, CTX: 0, lds: D, ldd: D }, h, hc, cls, None, None, None, rows as u64, 0)?;
+            ops::gather(&mut cx.b, &p("cls.gather"), GatherContract { MODE: 3, HAS_POS: false, OUT_F32: true }, GatherPush { R: bsz, W: D, CTX: 0, lds: D, ldd: D }, h, hc, cls, None, None, None, rows as u64, 0)?;
             hc
         } else { h };
         let hm = cx.b.tensor(&p("o.x"), Kind::Intermediate, r2 as u64 * D as u64 * 4);
@@ -298,7 +295,7 @@ pub fn build(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool) -> Resul
     }
     let mut b = cx.b;
     let out = b.tensor("embedding", Kind::Output, bsz as u64 * D as u64 * 4);
-    ops::pool(&mut b, "l2", PoolSpec { MODE: 2, IN_F32: true, OUT_F32: true, UNBIASED: 0 }, PoolPush { B: bsz, C: D, T: 1, sc: 1, st: 0, sb: D, n: 0, eps: 1e-12, lsh: 0, nb2: 0, sb2: 0 }, h, out, None)?;
+    ops::pool(&mut b, "l2", PoolContract { MODE: 2, IN_F32: true, OUT_F32: true, UNBIASED: 0 }, PoolPush { B: bsz, C: D, T: 1, sc: 1, st: 0, sb: D, n: 0, eps: 1e-12, lsh: 0, nb2: 0, sb2: 0 }, h, out, None)?;
     let prog = b.finish(dev)?;
     Ok(GraniteProgram { prog, bucket, ids, posn, klen, cls, out, taps: tap_list })
 }
@@ -465,7 +462,3 @@ impl Granite {
         self.weights.free(dev);
     }
 }
-
-/// K-runs of the F32 plan's K2 GEMMs, added in order (GRANITE_FMA_PARTS overrides, for the A/B measure).
-/// 24 MEASURED: T1 taps over 1.25x the f32 emulation 72 (1 part) -> 16 (8) -> 14 (24), GPU-s +10%; CPU-s equal.
-fn fma_parts() -> u32 { std::env::var("GRANITE_FMA_PARTS").ok().and_then(|s| s.parse().ok()).unwrap_or(24) }

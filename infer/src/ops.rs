@@ -1,43 +1,277 @@
 //! The kernel manifest. Models call the contract-level constructors at the top of this module: they
-//! state the math (the generated `<Kernel>Contract`, the push geometry, the tensors) and the device's
-//! schedule supplies every device choice (src/schedule.rs). `forced` holds the spec-level constructors
-//! the schedules realize through; only the tuner, T0 tests and the bench name specs (T7 checks models
-//! never do).
+//! state the math (the generated `<Kernel>Contract`, or `Gemm` for the GEMM family, the push geometry,
+//! the tensors) and the device's schedule supplies every device choice (src/schedule.rs). Kernels with
+//! no device choice (`Kernel::axes()` empty) take their contract too and run at once. `forced` holds the
+//! spec-level constructors the schedules realize through; only the tuner, T0 tests, the probe battery
+//! and the bench name specs (T7 checks models never do).
 //!
 //! Spec level: one typed constructor per kernel (family and mode). Each takes the kernel's own
 //! spec and push structs, derives the grid, checks that every tensor holds the furthest element the
 //! kernel will touch (the kernels never check bounds), estimates the op's time for the pre-flight cap
-//! and adds it to the `Builder`. Programs (and the T0 tests, and the probe battery) go through these.
+//! and adds it to the `Builder`.
 
 use crate::Error;
-use crate::plan::{Bind, Builder, Kind, T};
-use crate::vk::*;
-
-
+use crate::caps::Caps;
+use crate::plan::{Bind, Builder, Candidates, Kind, Realize, T};
 use crate::schedule::{Key, Schedule};
+use crate::vk::*;
 use std::rc::Rc;
 
 pub use forced::{grid1d, ConvA, GemmKernel, Offs, SHARED_MAX, blk_shared_bytes, wmma_shared_bytes};
 
-fn pow2_upto(lo: u32, hi: u32) -> Vec<u32> { let mut v = vec![]; let mut x = lo; while x <= hi { v.push(x); x *= 2; } v }
+// ------------------------------------------------------------------------------------ shared helpers
+
+/// The contract entries and dims a key was made from (`Key::new`).
+pub fn key_parts(k: &Key) -> (Vec<(u32, u32)>, Vec<u32>) {
+    let mut it = k.0.split('|');
+    it.next();
+    let c = it.next().unwrap_or("").split(',').filter_map(|kv| { let (a, b) = kv.split_once('=')?; Some((a.parse().ok()?, b.parse().ok()?)) }).collect();
+    let d = it.next().unwrap_or("").split(',').filter_map(|x| x.parse().ok()).collect();
+    (c, d)
+}
+fn cv(c: &[(u32, u32)], id: u32) -> u32 { c.iter().find(|x| x.0 == id).map(|x| x.1).unwrap_or(0) }
+fn dim(d: &[u32], i: usize) -> u32 { d.get(i).copied().unwrap_or(0) }
+
+/// A candidate survives a fixed order (another row bucket already decided it).
+fn keeps(fixed: Option<&(Kernel, Vec<(u32, u32)>)>, kernel: Kernel, order: &[(u32, u32)]) -> bool {
+    fixed.map(|(k, o)| *k == kernel && o.as_slice() == order).unwrap_or(true)
+}
+
+/// Hardware subgroup sizes a kernel that requires one may run at: what the device can require, else
+/// the one it runs at by default.
+fn sg_options(caps: &Caps) -> Vec<u32> {
+    let v = caps.subgroup_sizes();
+    if v.is_empty() { vec![caps.sg_default] } else { v }
+}
+
+/// Workgroup widths up to the device's limit, preferred first.
+fn widths(caps: &Caps, pref: &[u32]) -> Vec<u32> { pref.iter().copied().filter(|&w| w <= caps.max_invocations).collect() }
+
+fn schedule(kernel: Kernel, order: Vec<(u32, u32)>, tile: Vec<(u32, u32)>) -> Schedule { Schedule { kernel, order, tile } }
+
+/// The candidates function of a family (the tuner's and the T6 test's view).
+pub fn candidates(family: &str) -> Option<Candidates> {
+    Some(match family {
+        "gemm" => gemm_candidates,
+        "gemv_rows" => gemv_candidates,
+        "norm" => norm_candidates,
+        "attn_bidir" => attn_bidir_candidates,
+        "attn_relpos" => attn_relpos_candidates,
+        "attn_cached" | "attn_cross" => attn_split_candidates,
+        "lstm_seq" => lstm_seq_candidates,
+        _ => return None,
+    })
+}
+
+// ------------------------------------------------------------------------------------ K1/K2 (contract)
+
+/// How a GEMM's sums must be ordered, when the model's numerics name it (a precision that promises
+/// an accumulation, e.g. parakeet's `f32fma-tree`). `Device`: the schedule picks the kernel and order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Acc {
+    #[default]
+    Device,
+    /// K2, every 16-wide k tile summed from zero and the tiles added in order (PARTS = K / 16)
+    Tiles16,
+    /// K2 in three levels: tiles of 16, groups of 16 tiles, groups in order (GT = 16 when K > 256)
+    Tree16,
+}
+
+/// The math of one GEMM, C = epilogue(alpha * A B^T + bias, res): everything but the kernel (K1
+/// blocked, K1 or K2) and its tile, which the device's schedule picks. The kernel is part of the order
+/// (the three accumulate differently); flags only one kernel has restrict the candidates (f32 A or B:
+/// K2; hi/lo splits and implicit conv: K1 blocked; tiled B: K1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Gemm {
+    pub act: u32,
+    pub bias: bool,
+    pub res: bool,
+    pub res_first: bool,
+    pub out_f32: bool,
+    pub res_f32: bool,
+    pub a_f32: bool,
+    pub b_f32: bool,
+    pub a_split: bool,
+    pub b_split: bool,
+    pub b_tiled: bool,
+    pub a_conv: bool,
+    pub acc: Acc,
+}
+
+impl Gemm {
+    /// Key entries (the family's own ids, kernel-independent).
+    pub fn entries(&self) -> Vec<(u32, u32)> {
+        let f = [self.bias, self.res, self.res_first, self.out_f32, self.res_f32, self.a_f32, self.b_f32, self.a_split, self.b_split, self.b_tiled, self.a_conv];
+        let mut e = vec![(0, self.act)];
+        e.extend(f.iter().enumerate().map(|(i, &b)| (i as u32 + 1, b as u32)));
+        e.push((12, self.acc as u32));
+        e
+    }
+    pub fn from_entries(e: &[(u32, u32)]) -> Gemm {
+        let b = |i| cv(e, i) != 0;
+        Gemm { act: cv(e, 0), bias: b(1), res: b(2), res_first: b(3), out_f32: b(4), res_f32: b(5), a_f32: b(6), b_f32: b(7), a_split: b(8), b_split: b(9), b_tiled: b(10), a_conv: b(11),
+            acc: match cv(e, 12) { 1 => Acc::Tiles16, 2 => Acc::Tree16, _ => Acc::Device } }
+    }
+    fn fma_ok(&self) -> bool { !self.a_split && !self.b_split && !self.b_tiled && !self.a_conv }
+    fn wmma_ok(&self) -> bool { self.acc == Acc::Device && !self.a_f32 && !self.b_f32 && !self.a_split && !self.b_split && !self.a_conv }
+    fn blk_ok(&self) -> bool { self.acc == Acc::Device && !self.a_f32 && !self.b_f32 && !self.b_tiled }
+
+    /// The spec-level kernel under a schedule. Tile flags whose preconditions this op's geometry does
+    /// not meet (direct C on partial tiles, the 8-wide epilogue on unaligned strides) are dropped: a
+    /// tile never changes bits, so a schedule tuned at one geometry stays valid at another.
+    pub fn kernel(&self, s: &Schedule, p: &GemmFmaPush) -> Result<GemmKernel, Error> {
+        let e: Vec<(u32, u32)> = s.order.iter().chain(&s.tile).copied().collect();
+        Ok(match s.kernel {
+            Kernel::GemmFma => {
+                let mut x = GemmFmaSpec::from_entries(&e);
+                (x.ACT, x.HAS_BIAS, x.HAS_RES, x.RES_FIRST, x.OUT_F32, x.RES_F32, x.A_F32, x.B_F32) = (self.act, self.bias, self.res, self.res_first, self.out_f32, self.res_f32, self.a_f32, self.b_f32);
+                GemmKernel::Fma(x)
+            }
+            Kernel::GemmWmma => {
+                let mut x = GemmWmmaSpec::from_entries(&e);
+                (x.ACT, x.HAS_BIAS, x.HAS_RES, x.RES_FIRST, x.OUT_F32, x.RES_F32, x.B_TILED) = (self.act, self.bias, self.res, self.res_first, self.out_f32, self.res_f32, self.b_tiled);
+                GemmKernel::Wmma(x)
+            }
+            Kernel::GemmWmmaBlk => {
+                let mut x = GemmWmmaBlkSpec::from_entries(&e);
+                (x.ACT, x.HAS_BIAS, x.HAS_RES, x.RES_FIRST, x.OUT_F32, x.RES_F32, x.A_SPLIT, x.B_SPLIT, x.A_CONV) = (self.act, self.bias, self.res, self.res_first, self.out_f32, self.res_f32, self.a_split, self.b_split, self.a_conv);
+                let (bm, bn) = (x.SGM * x.WM * 16, x.SGN * x.WN * 16);
+                if x.DIRECT_C && !(x.OUT_F32 && !x.EPI8 && p.M % bm == 0 && p.N % bn == 0) { x.DIRECT_C = false; }
+                if x.EPI8 && (x.OUT_F32 || x.RES_F32 || p.N % 8 != 0 || p.ldc % 8 != 0 || (x.HAS_RES && p.ldr % 8 != 0) || p.sc % 8 != 0 || p.sr % 8 != 0) { x.EPI8 = false; }
+                GemmKernel::WmmaBlk(x)
+            }
+            k => return Err(Error::Plan(format!("{k:?} is not a GEMM kernel"))),
+        })
+    }
+}
+
+/// K2 orders for a contract: (PARTS, GT).
+fn fma_orders(acc: Acc, k: u32) -> Vec<(u32, u32)> {
+    let kt = k.div_ceil(16).max(1);
+    match acc {
+        Acc::Tiles16 => vec![(kt, 0)],
+        Acc::Tree16 => vec![(kt, if k > 256 { 16 } else { 0 })],
+        Acc::Device => {
+            let mut v = vec![(1, 0)];
+            for p in [2u32, 4, 8, 16, 24, 32] { if p < kt { v.push((p, 0)); } }
+            if kt > 1 { v.push((kt, 0)); }
+            if kt > 16 { v.push((kt, 16)); }
+            v
+        }
+    }
+}
+
+/// The K1 kernels run at the subgroup the 16x16x16 matrices are written for.
+fn k1_sgs(caps: &Caps) -> Vec<u32> { sg_options(caps).into_iter().filter(|&s| s == 32 || s == 64).collect() }
+
+/// Candidates for the GEMM family: every kernel the contract and the device allow, its orders, and its
+/// tiles inside the device's shared memory and workgroup limits. `rows` is M.
+pub fn gemm_candidates(caps: &Caps, k: &Key, rows: u32, fixed: Option<&(Kernel, Vec<(u32, u32)>)>) -> Vec<Schedule> {
+    let (c, d) = key_parts(k);
+    let g = Gemm::from_entries(&c);
+    let (n, kk) = (dim(&d, 0), dim(&d, 1));
+    let mut out = Vec::new();
+    if caps.has_k1() && g.blk_ok() {
+        for sg in k1_sgs(caps) {
+            for (sgm, sgn) in [(2u32, 2u32), (4, 2), (1, 4), (4, 1), (2, 1), (1, 2), (2, 4), (1, 1), (4, 4)] {
+                let wg = sg * sgm * sgn;
+                if wg > caps.max_invocations { continue; }
+                for (wm, wn) in [(2u32, 2u32), (1, 2), (2, 1), (1, 1), (4, 2), (2, 4), (4, 1), (1, 4), (4, 4)] {
+                    for ks in [2u32, 1] {
+                        let (bm, bn) = (sgm * wm * 16, sgn * wn * 16);
+                        let directs: &[bool] = if g.out_f32 && rows % bm == 0 && n % bn == 0 { &[false, true] } else { &[false] };
+                        let epis: &[bool] = if !g.out_f32 && !g.res_f32 && n % 8 == 0 { &[false, true] } else { &[false] };
+                        for &dc in directs {
+                            for &e8 in epis {
+                                if dc && e8 { continue; }
+                                let spec = GemmWmmaBlkSpec { WG_X: wg, SG: sg, WM: wm, WN: wn, SGM: sgm, SGN: sgn, KSTEPS: ks, DIRECT_C: dc, EPI8: e8, A_SPLIT: g.a_split, B_SPLIT: g.b_split, ..Default::default() };
+                                if blk_shared_bytes(&spec) > caps.shared_bytes.min(SHARED_MAX) || !keeps(fixed, Kernel::GemmWmmaBlk, &[]) { continue; }
+                                out.push(schedule(Kernel::GemmWmmaBlk, vec![], vec![(0, wg), (1, sg), (2, wm), (3, wn), (4, sgm), (5, sgn), (12, ks), (15, dc as u32), (16, e8 as u32)]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if caps.has_k1() && g.wmma_ok() {
+        for sg in k1_sgs(caps) {
+            for parts in [1u32, 2, 4] {
+                let wg = sg * parts;
+                if wg > caps.max_invocations || !keeps(fixed, Kernel::GemmWmma, &[(4, parts)]) { continue; }
+                for (wm, wn) in [(2u32, 2u32), (1, 2), (2, 1), (1, 1), (4, 2), (2, 4), (4, 4)] {
+                    let spec = GemmWmmaSpec { WG_X: wg, SG: sg, WM: wm, WN: wn, PARTS: parts, ..Default::default() };
+                    if wmma_shared_bytes(&spec) > caps.shared_bytes.min(SHARED_MAX) { continue; }
+                    out.push(schedule(Kernel::GemmWmma, vec![(4, parts)], vec![(0, wg), (1, sg), (2, wm), (3, wn)]));
+                }
+            }
+        }
+    }
+    if g.fma_ok() && caps.max_invocations >= 256 {
+        for (parts, gt) in fma_orders(g.acc, kk) {
+            let order = vec![(2, parts), (11, gt)];
+            if !keeps(fixed, Kernel::GemmFma, &order) { continue; }
+            for (tm, tn) in [(4u32, 4u32), (8, 4), (4, 8), (2, 2), (2, 4), (4, 2), (8, 8)] {
+                if (16 * 16 * (tm + tn)) as u64 * 4 > caps.shared_bytes { continue; }
+                out.push(schedule(Kernel::GemmFma, order.clone(), vec![(0, tm), (1, tn)]));
+            }
+        }
+    }
+    out
+}
+
+fn gemm_key(c: &Gemm, p: &GemmFmaPush, batch: u32) -> Key { Key::new("gemm", &c.entries(), &[p.N, p.K, batch]) }
+
+/// C[z] = epilogue(alpha * A[z] B[z]^T + bias, res) (see `forced::gemm`); the device picks the kernel,
+/// its order and its tile.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm(b: &mut Builder, label: &str, c: Gemm, p: GemmFmaPush, batch: u32, a: T, w: T, cc: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
+    gemm_split(b, label, c, p, batch, a, w, None, cc, bias, res, Offs::default())
+}
+
+/// `gemm` on views: operand X starts `off.X` bytes into its tensor.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_at(b: &mut Builder, label: &str, c: Gemm, p: GemmFmaPush, batch: u32, a: T, w: T, cc: T, bias: Option<T>, res: Option<T>, off: Offs) -> Result<(), Error> {
+    gemm_split(b, label, c, p, batch, a, w, None, cc, bias, res, off)
+}
+
+/// `gemm_at` with the weights' low halves (`c.b_split`).
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_split(b: &mut Builder, label: &str, c: Gemm, p: GemmFmaPush, batch: u32, a: T, w: T, wlo: Option<T>, cc: T, bias: Option<T>, res: Option<T>, off: Offs) -> Result<(), Error> {
+    if c.a_conv { return Err(Error::Plan(format!("{label}: an implicit-conv GEMM goes through gemm_conv"))); }
+    let lab = label.to_string();
+    let realize: Realize = Rc::new(move |b, s| forced::gemm_split(b, &lab, c.kernel(s, &p)?, p, batch, a, w, wlo, cc, bias, res, off));
+    b.scheduled(label, gemm_key(&c, &p, batch), p.M, gemm_candidates, realize);
+    Ok(())
+}
+
+/// Implicit-GEMM conv (`c.a_conv`, see `forced::gemm_conv`).
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_conv(b: &mut Builder, label: &str, c: Gemm, p: GemmFmaPush, conv: ConvA, x: T, w: T, cc: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
+    if !c.a_conv { return Err(Error::Plan(format!("{label}: gemm_conv states a_conv"))); }
+    let lab = label.to_string();
+    let realize: Realize = Rc::new(move |b, s| forced::gemm_conv(b, &lab, c.kernel(s, &p)?, p, conv, x, w, cc, bias, res));
+    b.scheduled(label, gemm_key(&c, &p, 1), p.M, gemm_candidates, realize);
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------------------- K3 (contract)
 
 /// Candidates for gemv_rows: orders are the logical lane counts; tiles the rows of W per workgroup and
 /// the hardware subgroup (equal to the lanes, any narrower size the device can require, or 0: no
 /// subgroup operations at all).
-pub(crate) fn gemv_candidates(caps: &crate::caps::Caps, _k: &Key, _rows: u32, fixed: Option<&(Kernel, Vec<(u32, u32)>)>) -> Vec<Schedule> {
+pub fn gemv_candidates(caps: &Caps, _k: &Key, _rows: u32, fixed: Option<&(Kernel, Vec<(u32, u32)>)>) -> Vec<Schedule> {
     let mut out = Vec::new();
     for lanes in [64u32, 32, 16] {
         let order = vec![(1, lanes)];
-        if let Some((_, o)) = fixed { if *o != order { continue; } }
+        if !keeps(fixed, Kernel::GemvRows, &order) { continue; }
         let mut hws: Vec<u32> = caps.subgroup_sizes().into_iter().filter(|&s| s <= lanes).rev().collect();
         hws.push(0);
         for hw in hws {
             for npw in [4u32, 2, 1, 8] {
                 let wg = lanes * npw;
                 if wg > caps.max_invocations.min(1024) || wg as u64 * 4 > caps.shared_bytes { continue; }
-                out.push(Schedule { kernel: Kernel::GemvRows, order: order.clone(), tile: vec![(0, wg), (12, hw)] });
+                out.push(schedule(Kernel::GemvRows, order.clone(), vec![(0, wg), (12, hw)]));
             }
         }
     }
@@ -50,10 +284,216 @@ pub fn gemv(b: &mut Builder, label: &str, c: GemvRowsContract, p: GemvRowsPush, 
     let ce = c.entries();
     let key = Key::new("gemv_rows", &ce, &[p.N, p.K]);
     let lab = label.to_string();
-    let realize: crate::plan::Realize = Rc::new(move |b, s| forced::gemv(b, &lab, GemvRowsSpec::from_entries(&s.entries(&ce)), p, x, w, y, bias, res, scale));
+    let realize: Realize = Rc::new(move |b, s| forced::gemv(b, &lab, GemvRowsSpec::from_entries(&s.entries(&ce)), p, x, w, y, bias, res, scale));
     b.scheduled(label, key, p.R, gemv_candidates, realize);
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------- K4 (contract)
+
+/// Candidates for norm: the reduction tree's width (an order).
+pub fn norm_candidates(caps: &Caps, _k: &Key, _rows: u32, fixed: Option<&(Kernel, Vec<(u32, u32)>)>) -> Vec<Schedule> {
+    widths(caps, &[256, 128, 64, 512, 32, 1024]).into_iter()
+        .filter(|&w| w as u64 * 4 <= caps.shared_bytes && keeps(fixed, Kernel::Norm, &[(0, w)]))
+        .map(|w| schedule(Kernel::Norm, vec![(0, w)], vec![])).collect()
+}
+
+/// Row-wise layer norm (see `forced::norm`); the device picks the reduction width.
+pub fn norm(b: &mut Builder, label: &str, c: NormContract, p: NormPush, x: T, y: T, gamma: Option<T>, beta: Option<T>) -> Result<(), Error> {
+    let ce = c.entries();
+    let lab = label.to_string();
+    let realize: Realize = Rc::new(move |b, s| forced::norm(b, &lab, NormSpec::from_entries(&s.entries(&ce)), p, x, y, gamma, beta));
+    b.scheduled(label, Key::new("norm", &c.entries(), &[p.W]), p.rows, norm_candidates, realize);
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------- K5 (contract)
+
+/// Candidates for attn_bidir: key chunk and chunked accumulation (orders), workgroup width (tile).
+pub fn attn_bidir_candidates(caps: &Caps, k: &Key, _rows: u32, fixed: Option<&(Kernel, Vec<(u32, u32)>)>) -> Vec<Schedule> {
+    let (c, _) = key_parts(k);
+    let d = cv(&c, 1);
+    let mut out = Vec::new();
+    for kc in [32u32, 16, 64] {
+        if 2 * (kc * d) as u64 * 4 > caps.shared_bytes { continue; }
+        for ca in [false, true] {
+            let order = vec![(2, kc), (6, ca as u32)];
+            if !keeps(fixed, Kernel::AttnBidir, &order) { continue; }
+            for wg in widths(caps, &[64, 128, 32, 256]) { out.push(schedule(Kernel::AttnBidir, order.clone(), vec![(0, wg)])); }
+        }
+    }
+    out
+}
+
+/// Bidirectional attention (see `forced::attn_bidir`).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_bidir(b: &mut Builder, label: &str, c: AttnBidirContract, p: AttnBidirPush, batch: u32, heads: u32, q: T, k: T, v: T, o: T, klen: Option<T>) -> Result<(), Error> {
+    attn_bidir_at(b, label, c, p, batch, heads, (q, 0), (k, 0), (v, 0), (o, 0), klen)
+}
+
+/// `attn_bidir` on views (see `forced::attn_bidir_at`).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_bidir_at(b: &mut Builder, label: &str, c: AttnBidirContract, p: AttnBidirPush, batch: u32, heads: u32, q: (T, u64), k: (T, u64), v: (T, u64), o: (T, u64), klen: Option<T>) -> Result<(), Error> {
+    let ce = c.entries();
+    let lab = label.to_string();
+    let realize: Realize = Rc::new(move |b, s| forced::attn_bidir_at(b, &lab, AttnBidirSpec::from_entries(&s.entries(&ce)), p, batch, heads, q, k, v, o, klen));
+    b.scheduled(label, Key::new("attn_bidir", &c.entries(), &[p.Tk]), p.Tq, attn_bidir_candidates, realize);
+    Ok(())
+}
+
+/// Candidates for attn_relpos: thread per query, or SGQ (LPQ lanes of a required subgroup per query,
+/// offered only at subgroup sizes the device can require) with or without chunked accumulation.
+pub fn attn_relpos_candidates(caps: &Caps, k: &Key, _rows: u32, fixed: Option<&(Kernel, Vec<(u32, u32)>)>) -> Vec<Schedule> {
+    let (c, _) = key_parts(k);
+    let d = cv(&c, 1);
+    let mut out = Vec::new();
+    let mut push = |order: Vec<(u32, u32)>, sgq: Option<u32>| {
+        if !keeps(fixed, Kernel::AttnRelpos, &order) { return; }
+        for wg in widths(caps, &[64, 128, 32, 256]) {
+            if let Some(sg) = sgq { if wg % sg != 0 { continue; } }
+            out.push(schedule(Kernel::AttnRelpos, order.clone(), vec![(0, wg)]));
+        }
+    };
+    for sg in caps.subgroup_sizes().into_iter().rev() {
+        let mut lpqs = vec![];
+        let mut lp = 4u32;
+        while lp < sg { if d % lp == 0 { lpqs.push(lp); } lp *= 2; }
+        if d % sg == 0 { lpqs.push(0); }
+        for lpq in lpqs {
+            for kc in [32u32, 16, 64] {
+                for ca in [true, false] { push(vec![(2, kc), (5, 1), (7, ca as u32), (8, sg), (9, lpq)], Some(sg)); }
+            }
+        }
+    }
+    let sg = if caps.can_require(64) { 64 } else { caps.sg_default };
+    for kc in [32u32, 16, 64] { push(vec![(2, kc), (5, 0), (7, 0), (8, sg), (9, 0)], None); }
+    out
+}
+
+/// Relative-position attention (see `forced::attn_relpos`).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_relpos(b: &mut Builder, label: &str, c: AttnRelposContract, p: AttnRelposPush, batch: u32, heads: u32, npos: u32, q: T, k: T, v: T, pe: T, o: T, u: T, vb: T, klen: Option<T>) -> Result<(), Error> {
+    let ce = c.entries();
+    let lab = label.to_string();
+    let realize: Realize = Rc::new(move |b, s| forced::attn_relpos(b, &lab, AttnRelposSpec::from_entries(&s.entries(&ce)), p, batch, heads, npos, q, k, v, pe, o, u, vb, klen));
+    b.scheduled(label, Key::new("attn_relpos", &c.entries(), &[p.T, p.WIN]), p.T, attn_relpos_candidates, realize);
+    Ok(())
+}
+
+/// Candidates for attn_cached and attn_cross: the key chunk (an order: the chunks' partial results
+/// merge in order) such that MAXCH chunks cover the keys, and the workgroup width.
+pub fn attn_split_candidates(caps: &Caps, k: &Key, _rows: u32, fixed: Option<&(Kernel, Vec<(u32, u32)>)>) -> Vec<Schedule> {
+    let kernel = if k.family() == "attn_cached" { Kernel::AttnCached } else { Kernel::AttnCross };
+    let (c, d) = key_parts(k);
+    let (dd, maxch, keys) = (cv(&c, 1), cv(&c, 3), dim(&d, 0));
+    let mut out = Vec::new();
+    if (maxch as u64) * (dd as u64 + 2) * 4 > caps.shared_bytes { return out; }
+    for ch in [32u32, 16, 64] {
+        if maxch * ch < keys || !keeps(fixed, kernel, &[(2, ch)]) { continue; }
+        for wg in widths(caps, &[64, 128, 32, 256]) { out.push(schedule(kernel, vec![(2, ch)], vec![(0, wg)])); }
+    }
+    out
+}
+
+/// Decoder self-attention over a cache (see `forced::attn_cached`).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_cached(b: &mut Builder, label: &str, c: AttnCachedContract, p: AttnCachedPush, rows: u32, slots: u32, q: T, kc: T, vc: T, o: T, rowlen: T, ind: T) -> Result<(), Error> {
+    let ce = c.entries();
+    let lab = label.to_string();
+    let realize: Realize = Rc::new(move |b, s| forced::attn_cached(b, &lab, AttnCachedSpec::from_entries(&s.entries(&ce)), p, rows, slots, q, kc, vc, o, rowlen, ind));
+    b.scheduled(label, Key::new("attn_cached", &c.entries(), &[p.CTX, p.H]), rows, attn_split_candidates, realize);
+    Ok(())
+}
+
+/// Cross-attention against per-window encoder K/V (see `forced::attn_cross`).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_cross(b: &mut Builder, label: &str, c: AttnCrossContract, p: AttnCrossPush, rows: u32, windows: u32, q: T, kc: T, vc: T, o: T, win: T) -> Result<(), Error> {
+    let ce = c.entries();
+    let lab = label.to_string();
+    let realize: Realize = Rc::new(move |b, s| forced::attn_cross(b, &lab, AttnCrossSpec::from_entries(&s.entries(&ce)), p, rows, windows, q, kc, vc, o, win));
+    b.scheduled(label, Key::new("attn_cross", &c.entries(), &[p.Tk, p.H]), rows, attn_split_candidates, realize);
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------ K17 (contract)
+
+/// Candidates for lstm_seq: sequences per workgroup (a tile) inside shared memory.
+pub fn lstm_seq_candidates(caps: &Caps, k: &Key, _rows: u32, fixed: Option<&(Kernel, Vec<(u32, u32)>)>) -> Vec<Schedule> {
+    let (c, _) = key_parts(k);
+    let (h, wg) = (cv(&c, 0) as u64, cv(&c, 1));
+    if wg > caps.max_invocations || !keeps(fixed, Kernel::LstmSeq, &[]) { return vec![]; }
+    [8u32, 4, 16, 12].into_iter().filter(|&s| (s as u64 * h * 5) * 4 <= caps.shared_bytes)
+        .map(|s| schedule(Kernel::LstmSeq, vec![], vec![(2, s)])).collect()
+}
+
+/// A bidirectional LSTM layer's recurrence (see `forced::lstm_seq`).
+#[allow(clippy::too_many_arguments)]
+pub fn lstm_seq(b: &mut Builder, label: &str, c: LstmSeqContract, p: LstmSeqPush, z: T, whh: T, h: T, cs: T, out: T) -> Result<(), Error> {
+    let ce = c.entries();
+    let lab = label.to_string();
+    let realize: Realize = Rc::new(move |b, s| forced::lstm_seq(b, &lab, LstmSeqSpec::from_entries(&s.entries(&ce)), p, z, whh, h, cs, out));
+    b.scheduled(label, Key::new("lstm_seq", &c.entries(), &[p.T]), p.B, lstm_seq_candidates, realize);
+    Ok(())
+}
+
+// --------------------------------------------------------------------- kernels without device choices
+
+#[allow(clippy::too_many_arguments)]
+pub fn conv1d(b: &mut Builder, label: &str, c: Conv1dContract, p: Conv1dPush, x: T, w: Option<T>, o: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
+    forced::conv1d(b, label, Conv1dSpec::from_entries(&c.entries()), p, x, w, o, bias, res)
+}
+#[allow(clippy::too_many_arguments)]
+pub fn conv1d_at(b: &mut Builder, label: &str, c: Conv1dContract, p: Conv1dPush, x: T, xoff: u64, w: Option<T>, o: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
+    forced::conv1d_at(b, label, Conv1dSpec::from_entries(&c.entries()), p, x, xoff, w, o, bias, res)
+}
+#[allow(clippy::too_many_arguments)]
+pub fn conv2d(b: &mut Builder, label: &str, c: Conv2dContract, p: Conv2dPush, x: T, w: Option<T>, o: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
+    forced::conv2d(b, label, Conv2dSpec::from_entries(&c.entries()), p, x, w, o, bias, res)
+}
+pub fn conv2d_im2col_nhwc(b: &mut Builder, label: &str, p: Conv2dPush, x: T, o: T, len: T) -> Result<(), Error> { forced::conv2d_im2col_nhwc(b, label, p, x, o, len) }
+#[allow(clippy::too_many_arguments)]
+pub fn conv2d_split(b: &mut Builder, label: &str, c: Conv2dContract, p: Conv2dPush, x: T, w: T, o: T, bias: T) -> Result<(), Error> {
+    forced::conv2d_split(b, label, Conv2dSpec::from_entries(&c.entries()), p, x, w, o, bias)
+}
+pub fn features(b: &mut Builder, label: &str, c: FeaturesContract, p: FeaturesPush, x: T, aux: Option<T>, o: T) -> Result<(), Error> {
+    forced::features(b, label, FeaturesSpec::from_entries(&c.entries()), p, x, aux, o)
+}
+#[allow(clippy::too_many_arguments)]
+pub fn vocab(b: &mut Builder, label: &str, c: VocabContract, p: VocabPush, rows: u32, logits: T, sup: T, rowp: T, ids: T, lp: T, full: Option<T>, stat: T) -> Result<(), Error> {
+    forced::vocab(b, label, VocabSpec::from_entries(&c.entries()), p, rows, logits, sup, rowp, ids, lp, full, stat)
+}
+#[allow(clippy::too_many_arguments)]
+pub fn gather(b: &mut Builder, label: &str, c: GatherContract, p: GatherPush, src: T, dst: T, ia: T, ib: Option<T>, ic: Option<T>, pos: Option<T>, src_rows: u64, slots: u64) -> Result<(), Error> {
+    forced::gather(b, label, GatherSpec::from_entries(&c.entries()), p, src, dst, ia, ib, ic, pos, src_rows, slots)
+}
+pub fn lstm_cell(b: &mut Builder, label: &str, c: LstmCellContract, p: LstmCellPush, z: T, cs: T, h: T, cn: T) -> Result<(), Error> {
+    forced::lstm_cell(b, label, LstmCellSpec::from_entries(&c.entries()), p, z, cs, h, cn)
+}
+pub fn pool(b: &mut Builder, label: &str, c: PoolContract, p: PoolPush, x: T, o: T, len: Option<T>) -> Result<(), Error> {
+    forced::pool(b, label, PoolSpec::from_entries(&c.entries()), p, x, o, len)
+}
+#[allow(clippy::too_many_arguments)]
+pub fn eltwise_at(b: &mut Builder, label: &str, c: EltwiseContract, p: EltwisePush, a: T, aoff: u64, o: T, ooff: u64) -> Result<(), Error> {
+    forced::eltwise_at(b, label, EltwiseSpec::from_entries(&c.entries()), p, a, aoff, o, ooff)
+}
+pub fn eltwise(b: &mut Builder, label: &str, c: EltwiseContract, p: EltwisePush, a: T, bb: Option<T>, o: T) -> Result<(), Error> {
+    forced::eltwise(b, label, EltwiseSpec::from_entries(&c.entries()), p, a, bb, o)
+}
+#[allow(clippy::too_many_arguments)]
+pub fn tdt(b: &mut Builder, label: &str, c: TdtContract, p: TdtPush, state: T, a: T, bv: Option<T>, o: Option<T>, emit: Option<T>, ids: Option<T>, teach: Option<T>) -> Result<(), Error> {
+    forced::tdt(b, label, TdtSpec::from_entries(&c.entries()), p, state, a, bv, o, emit, ids, teach)
+}
+#[allow(clippy::too_many_arguments)]
+pub fn probe(b: &mut Builder, label: &str, c: ProbeContract, n4: u32, groups: u32, src: Option<T>, dst: T, value: u32) -> Result<(), Error> {
+    forced::probe(b, label, ProbeSpec::from_entries(&c.entries()), n4, groups, src, dst, value)
+}
+#[allow(clippy::too_many_arguments)]
+pub fn sincnet(b: &mut Builder, label: &str, c: SincnetContract, p: SincnetPush, x: T, o: T, stats: Option<T>, g: Option<T>, bt: Option<T>) -> Result<(), Error> {
+    forced::sincnet(b, label, SincnetSpec::from_entries(&c.entries()), p, x, o, stats, g, bt)
+}
+
+/// Kernels whose constructors above run at once, from their contract: they have no device choice.
+pub const PLAIN: &[Kernel] = &[Kernel::Conv1d, Kernel::Conv2d, Kernel::Features, Kernel::Vocab, Kernel::Gather, Kernel::LstmCell, Kernel::Pool, Kernel::Eltwise, Kernel::Tdt, Kernel::Probe, Kernel::Sincnet];
 
 /// Spec-level constructors: the realizations schedules run through. Tuner, T0 and bench only.
 pub mod forced {
@@ -104,7 +544,6 @@ pub enum GemmKernel { Wmma(GemmWmmaSpec), WmmaBlk(GemmWmmaBlkSpec), Fma(GemmFmaS
 /// Large problems are split along M into several dispatches (bits of a row unchanged).
 #[allow(clippy::too_many_arguments)]
 pub fn gemm(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: u32, a: T, w: T, c: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
-    let r = b.rates;
     gemm_at(b, label, k, p, batch, a, w, c, bias, res, Offs::default())
 }
 
@@ -116,7 +555,6 @@ pub struct Offs { pub a: u64, pub w: u64, pub c: u64, pub bias: u64, pub res: u6
 /// `gemm` on views: operand X starts `off.X` bytes into its tensor.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_at(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: u32, a: T, w: T, c: T, bias: Option<T>, res: Option<T>, off: Offs) -> Result<(), Error> {
-    let r = b.rates;
     gemm_split(b, label, k, p, batch, a, w, None, c, bias, res, off)
 }
 
@@ -124,7 +562,6 @@ pub fn gemm_at(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batc
 /// variant: required exactly when the spec has B_SPLIT.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_split(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: u32, a: T, w: T, wlo: Option<T>, c: T, bias: Option<T>, res: Option<T>, off: Offs) -> Result<(), Error> {
-    let r = b.rates;
     gemm_impl(b, label, k, p, batch, a, w, wlo, c, bias, res, off, None)
 }
 
@@ -137,7 +574,6 @@ pub struct ConvA { pub bsz: u32, pub h: u32, pub w: u32, pub cin: u32, pub ho: u
 /// im2col buffer. M must be bsz * ho * wo.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_conv(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, conv: ConvA, x: T, w: T, c: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
-    let r = b.rates;
     match k {
         GemmKernel::WmmaBlk(s) if s.A_CONV => {}
         _ => return Err(Error::Plan(format!("{label}: gemm_conv needs K1 blocked with A_CONV"))),
@@ -152,7 +588,7 @@ pub fn gemm_conv(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, co
 
 #[allow(clippy::too_many_arguments)]
 fn gemm_impl(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch: u32, a: T, w: T, wlo: Option<T>, c: T, bias: Option<T>, res: Option<T>, off: Offs, conv: Option<ConvA>) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     if let GemmKernel::WmmaBlk(s) = k {
         if s.A_CONV != conv.is_some() { return Err(Error::Plan(format!("{label}: A_CONV goes through gemm_conv"))); }
         if s.A_CONV && s.A_SPLIT { return Err(Error::Plan(format!("{label}: A_CONV stages f16 A; A_SPLIT does not apply"))); }
@@ -207,12 +643,12 @@ fn gemm_impl(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch:
     // A row's (and a column's) bits do not depend on which dispatch computed it.
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let blocked = matches!(k, GemmKernel::WmmaBlk(_));
-    let est_gemm = |f: f64, by: f64| if blocked { f / r.blk_flops + by / r.bytes_per_s } else { r.est_gemm(f, by) };
+    let est_gemm = |f: f64, by: f64| if blocked { f / rt.blk_flops + by / rt.bytes_per_s } else { rt.est_gemm(f, by) };
     let (bm, bn) = (bm as u64, bn as u64);
     let mut rows = m.div_ceil(bm) * bm;
     let mut cols = n.div_ceil(bn) * bn;
-    while rows > bm && r.est_gemm(flops(rows, cols), bytes(rows, cols)) > cap { rows = (rows / 2).div_ceil(bm) * bm; }
-    while cols > bn && r.est_gemm(flops(rows, cols), bytes(rows, cols)) > cap { cols = (cols / 2).div_ceil(bn) * bn; }
+    while rows > bm && est_gemm(flops(rows, cols), bytes(rows, cols)) > cap { rows = (rows / 2).div_ceil(bm) * bm; }
+    while cols > bn && est_gemm(flops(rows, cols), bytes(rows, cols)) > cap { cols = (cols / 2).div_ceil(bn) * bn; }
     if tiled && cols < n && cols % 16 != 0 { return Err(Error::Plan(format!("{label}: tiled B splits on 16-column tiles"))); }
     if z > 1 && (rows < m || cols < n) { return Err(Error::Plan(format!("{label}: batched GEMM too large for one dispatch; split the batch"))); }
     let split = rows < m || cols < n;
@@ -237,7 +673,7 @@ fn gemm_impl(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch:
             if let Some(cv) = conv { binds.push(Bind::r(6, cv.len)); }
             let groups = [mr.div_ceil(bm) as u32, nc.div_ceil(bn) as u32, batch];
             let lab = if split { format!("{label}#{part}") } else { label.to_string() };
-            let t = r.est_gemm(flops(mr, nc), bytes(mr, nc));
+            let t = est_gemm(flops(mr, nc), bytes(mr, nc));
             match k {
                 GemmKernel::Wmma(s) => {
                     let wp = GemmWmmaPush { M: pp.M, N: pp.N, K: pp.K, lda: pp.lda, ldb: pp.ldb, ldc: pp.ldc, ldr: pp.ldr, sa: pp.sa, sb: pp.sb, sc: pp.sc, sr: pp.sr, alpha: pp.alpha };
@@ -267,8 +703,9 @@ fn gemm_impl(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch:
 /// or int8 (K % 16 == 0) with per-row f32 scales.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv(b: &mut Builder, label: &str, s: GemvRowsSpec, p: GemvRowsPush, x: T, w: T, y: T, bias: Option<T>, res: Option<T>, scale: Option<T>) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     if s.WG_X % s.SG != 0 { return Err(Error::Plan(format!("{label}: WG_X must be a multiple of SG"))); }
+    if !s.SG.is_power_of_two() || !(s.HW == 0 || (s.HW.is_power_of_two() && s.HW <= s.SG)) { return Err(Error::Plan(format!("{label}: lanes SG {} and hardware subgroup HW {} (0, or a power of two up to SG)", s.SG, s.HW))); }
     if p.R == 0 || p.R > s.RMAX { return Err(Error::Plan(format!("{label}: R {} outside 1..=RMAX {}", p.R, s.RMAX))); }
     if s.W_F32 && (s.W_I8 || p.K % 4 != 0) { return Err(Error::Plan(format!("{label}: f32 weights need K % 4 == 0 (and not int8)"))); }
     if s.W_I8 && (p.K % 16 != 0 || scale.is_none()) { return Err(Error::Plan(format!("{label}: int8 weights need K % 16 == 0 and scales"))); }
@@ -282,7 +719,7 @@ pub fn gemv(b: &mut Builder, label: &str, s: GemvRowsSpec, p: GemvRowsPush, x: T
     if let Some(t) = scale { need(b, label, t, n * 4)?; }
     let npw = (s.WG_X / s.SG) as u64;
     let wsz = if s.W_I8 { 1 } else if s.W_F32 { 4 } else { 2 };
-    let t_of = |cols: u64| r.est(2.0 * (r * cols * k) as f64, (cols * k * wsz) as f64);
+    let t_of = |cols: u64| rt.est(2.0 * (r * cols * k) as f64, (cols * k * wsz) as f64);
     // split along N (output columns) so each dispatch stays under half the pre-flight cap; a column's
     // bits do not depend on which dispatch computed it
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
@@ -310,7 +747,7 @@ pub fn gemv(b: &mut Builder, label: &str, s: GemvRowsSpec, p: GemvRowsPush, x: T
 // ------------------------------------------------------------------------------------------------ K4
 
 pub fn norm(b: &mut Builder, label: &str, s: NormSpec, mut p: NormPush, x: T, y: T, gamma: Option<T>, beta: Option<T>) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     if !s.WG_X.is_power_of_two() { return Err(Error::Plan(format!("{label}: WG_X must be a power of two (fixed tree)"))); }
     let (rows, w) = (p.rows as u64, p.W as u64);
     need(b, label, x, extent(&[(rows, p.ldi as u64)], w) * e(s.IN_F32))?;
@@ -323,7 +760,7 @@ pub fn norm(b: &mut Builder, label: &str, s: NormSpec, mut p: NormPush, x: T, y:
     }
     // split along rows so each dispatch stays under half the pre-flight cap; a row's bits do not depend
     // on which dispatch normalised it
-    let t_of = |r: u64| r.est((r * w * 8) as f64, (r * w * (e(s.IN_F32) * 3 + e(s.OUT_F32))) as f64);
+    let t_of = |r: u64| rt.est((r * w * 8) as f64, (r * w * (e(s.IN_F32) * 3 + e(s.OUT_F32))) as f64);
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let mut chunk = rows;
     while chunk > 1 && t_of(chunk) > cap { chunk = chunk.div_ceil(2); }
@@ -351,7 +788,6 @@ pub fn norm(b: &mut Builder, label: &str, s: NormSpec, mut p: NormPush, x: T, y:
 /// Bidirectional attention over B batches x H heads; klen (u32 per batch) when HAS_KLEN.
 #[allow(clippy::too_many_arguments)]
 pub fn attn_bidir(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidirPush, batch: u32, heads: u32, q: T, k: T, v: T, o: T, klen: Option<T>) -> Result<(), Error> {
-    let r = b.rates;
     attn_bidir_at(b, label, s, p, batch, heads, (q, 0), (k, 0), (v, 0), (o, 0), klen)
 }
 
@@ -359,7 +795,7 @@ pub fn attn_bidir(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidirPu
 /// ranges of one fused projection; the offset is a binding offset, so the kernel is unchanged).
 #[allow(clippy::too_many_arguments)]
 pub fn attn_bidir_at(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidirPush, batch: u32, heads: u32, (q, qo): (T, u64), (k, ko): (T, u64), (v, vo): (T, u64), (o, oo): (T, u64), klen: Option<T>) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     if s.HAS_KLEN != klen.is_some() { return Err(Error::Plan(format!("{label}: klen binding disagrees with spec"))); }
     let (bb, h, d) = (batch as u64, heads as u64, s.D as u64);
     let (tq, tk) = (p.Tq as u64, p.Tk as u64);
@@ -371,7 +807,7 @@ pub fn attn_bidir_at(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidi
     // Split along batch, then heads, then query rows so each dispatch stays under half the pre-flight
     // cap. A query row's result depends only on its own q row and its batch's keys (visited in the same
     // order from key 0), never on which dispatch computed it, so the split changes no bits.
-    let t_of = |nb: u64, nh: u64, nq: u64| r.est((nb * nh * nq * tk * (4 * d + 30)) as f64, (nb * nh * (nq + 2 * tk) * d * e(s.QKV_F32)) as f64);
+    let t_of = |nb: u64, nh: u64, nq: u64| rt.est((nb * nh * nq * tk * (4 * d + 30)) as f64, (nb * nh * (nq + 2 * tk) * d * e(s.QKV_F32)) as f64);
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let (mut nb, mut nh, mut nq) = (bb, h, tq);
     while nb > 1 && t_of(nb, nh, nq) > cap { nb = nb.div_ceil(2); }
@@ -414,7 +850,7 @@ pub fn attn_bidir_at(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidi
 
 #[allow(clippy::too_many_arguments)]
 pub fn attn_relpos(b: &mut Builder, label: &str, s: AttnRelposSpec, p: AttnRelposPush, batch: u32, heads: u32, npos: u32, q: T, k: T, v: T, pe: T, o: T, u: T, vb: T, klen: Option<T>) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     if s.HAS_KLEN != klen.is_some() { return Err(Error::Plan(format!("{label}: klen binding disagrees with spec"))); }
     let lp = if s.LPQ == 0 { s.SG } else { s.LPQ };
     if s.SGQ && (s.WG_X % s.SG != 0 || s.D % lp != 0 || s.SG % lp != 0 || !lp.is_power_of_two()) { return Err(Error::Plan(format!("{label}: SGQ needs WG_X a multiple of SG, LPQ a power of two dividing SG and D"))); }
@@ -447,7 +883,7 @@ pub fn attn_relpos(b: &mut Builder, label: &str, s: AttnRelposSpec, p: AttnRelpo
     // split along query rows (Q0 moves; one query's bits depend only on its row, its head and its keys),
     // then (SGQ with CHUNK_ACC) along key spans of whole KC chunks, the running state through a scratch
     // buffer (bit-identical to one op), else along heads (H0 moves)
-    let t_of = |nq: u64, nh: u64, nk: u64| r.est((bb * nh * nq * nk * (6 * d + 30)) as f64, (bb * nh * (nq * 3 + nk * nq) * d * ei + if nk < keys { bb * nh * nq * (d + 2) * 8 } else { 0 }) as f64);
+    let t_of = |nq: u64, nh: u64, nk: u64| rt.est((bb * nh * nq * nk * (6 * d + 30)) as f64, (bb * nh * (nq * 3 + nk * nq) * d * ei + if nk < keys { bb * nh * nq * (d + 2) * 8 } else { 0 }) as f64);
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let per_group = if s.SGQ { (s.WG_X / lp) as u64 } else { s.WG_X as u64 };
     let spans = s.SGQ && s.CHUNK_ACC;
@@ -498,7 +934,7 @@ pub fn attn_relpos(b: &mut Builder, label: &str, s: AttnRelposSpec, p: AttnRelpo
 /// Decoder self-attention over a cache [slots, CTX, H, D]; rowlen and the indirection table [R, CTX].
 #[allow(clippy::too_many_arguments)]
 pub fn attn_cached(b: &mut Builder, label: &str, s: AttnCachedSpec, p: AttnCachedPush, rows: u32, slots: u32, q: T, kc: T, vc: T, o: T, rowlen: T, ind: T) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     if s.MAXCH * s.CH < p.CTX { return Err(Error::Plan(format!("{label}: MAXCH * CH < CTX"))); }
     let (r, h, d, ctx) = (rows as u64, p.H as u64, s.D as u64, p.CTX as u64);
     need(b, label, q, extent(&[(r, p.q_st as u64), (h, d)], d) * 2)?;
@@ -508,14 +944,14 @@ pub fn attn_cached(b: &mut Builder, label: &str, s: AttnCachedSpec, p: AttnCache
     need(b, label, rowlen, r * 4)?;
     need(b, label, ind, r * ctx * 4)?;
     let binds = [Bind::r(0, q), Bind::r(1, kc), Bind::r(2, vc), Bind::w(3, o), Bind::r(4, rowlen), Bind::r(5, ind)];
-    let t = r.est((r * h * ctx * (4 * d + 30)) as f64, (r * h * ctx * d * 4) as f64);
+    let t = rt.est((r * h * ctx * (4 * d + 30)) as f64, (r * h * ctx * d * 4) as f64);
     b.op(label, &s, &p, [rows, p.H, 1], &binds, t)
 }
 
 /// Cross-attention of R rows against their own window's encoder K/V [windows, Tk, H, D].
 #[allow(clippy::too_many_arguments)]
 pub fn attn_cross(b: &mut Builder, label: &str, s: AttnCrossSpec, p: AttnCrossPush, rows: u32, windows: u32, q: T, kc: T, vc: T, o: T, win: T) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     if s.MAXCH * s.CH < p.Tk { return Err(Error::Plan(format!("{label}: MAXCH * CH < Tk"))); }
     let (r, h, d, tk) = (rows as u64, p.H as u64, s.D as u64, p.Tk as u64);
     need(b, label, q, extent(&[(r, p.q_st as u64), (h, d)], d) * 2)?;
@@ -525,7 +961,7 @@ pub fn attn_cross(b: &mut Builder, label: &str, s: AttnCrossSpec, p: AttnCrossPu
     need(b, label, win, r * 4)?;
     // one workgroup per (row, head), each independent: split along rows so every dispatch stays under
     // half the pre-flight cap (row r0 of a chunk is q/o/win at row r0's offset)
-    let t_of = |n: u64| r.est((n * h * tk * (4 * d + 30)) as f64, (n * h * tk * d * 4) as f64);
+    let t_of = |n: u64| rt.est((n * h * tk * (4 * d + 30)) as f64, (n * h * tk * d * 4) as f64);
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let per = (1..=r).rev().find(|&n| t_of(n) <= cap).unwrap_or(1);
     let mut r0 = 0u64;
@@ -544,14 +980,13 @@ pub fn attn_cross(b: &mut Builder, label: &str, s: AttnCrossSpec, p: AttnCrossPu
 
 #[allow(clippy::too_many_arguments)]
 pub fn conv1d(b: &mut Builder, label: &str, s: Conv1dSpec, p: Conv1dPush, x: T, w: Option<T>, o: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
-    let r = b.rates;
     conv1d_at(b, label, s, p, x, 0, w, o, bias, res)
 }
 
 /// `conv1d` reading its input from `xoff` bytes into `x` (one channel group of a wider tensor).
 #[allow(clippy::too_many_arguments)]
 pub fn conv1d_at(b: &mut Builder, label: &str, s: Conv1dSpec, mut p: Conv1dPush, x: T, xoff: u64, w: Option<T>, o: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     let (bb, cin, t) = (p.B as u64, p.Cin as u64, p.T as u64);
     if xoff % 4 != 0 { return Err(Error::Plan(format!("{label}: input offset {xoff} not 4-byte aligned"))); }
     need(b, label, x, xoff + extent(&[(bb, p.i_sb as u64), (cin, p.i_sc as u64), (t, p.i_st as u64)], 1) * e(s.IN_F32))?;
@@ -610,7 +1045,7 @@ pub fn conv1d_at(b: &mut Builder, label: &str, s: Conv1dSpec, mut p: Conv1dPush,
     if let Some(r) = res { binds.push(Bind::r(4, r)); }
     let taps = (cin / p.G as u64) * p.KS as u64;
     // x4: MEASURED 2.7x slower than the generic estimate on the 860M (Cin 1, K 10, 4 M outputs: 6.1 ms)
-    let t_of = |nt: u64| { let n = bb * cout * nt; 4.0 * r.est((n * taps * 2) as f64, (n * taps * 2) as f64 * 0.1) };
+    let t_of = |nt: u64| { let n = bb * cout * nt; 4.0 * rt.est((n * taps * 2) as f64, (n * taps * 2) as f64 * 0.1) };
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     if t_of(tout) <= cap { return b.op(label, &s, &p, grid1d(bb * cout * tout), &binds, t_of(tout)); }
     // split along output time: frames [t0, t0 + nt) read input from t0 * S - P on (the first chunk
@@ -646,7 +1081,7 @@ pub fn conv1d_at(b: &mut Builder, label: &str, s: Conv1dSpec, mut p: Conv1dPush,
 
 #[allow(clippy::too_many_arguments)]
 pub fn conv2d(b: &mut Builder, label: &str, s: Conv2dSpec, p: Conv2dPush, x: T, w: Option<T>, o: T, bias: Option<T>, res: Option<T>) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     if s.MODE == 2 { return Err(Error::Plan(format!("{label}: channels-last im2col goes through conv2d_im2col_nhwc"))); }
     let (bb, cin, h, wd) = (p.B as u64, p.Cin as u64, p.H as u64, p.W as u64);
     need(b, label, x, bb * cin * h * wd * e(s.IN_F32))?;
@@ -654,7 +1089,7 @@ pub fn conv2d(b: &mut Builder, label: &str, s: Conv2dSpec, p: Conv2dPush, x: T, 
     if s.MODE == 1 {
         let n = bb * ho * wo * cin * p.KH as u64 * p.KW as u64;
         need(b, label, o, n * 2)?;
-        return b.op(label, &s, &p, grid1d(n), &[Bind::r(0, x), Bind::w(2, o)], r.est(n as f64, (n * 4) as f64));
+        return b.op(label, &s, &p, grid1d(n), &[Bind::r(0, x), Bind::w(2, o)], rt.est(n as f64, (n * 4) as f64));
     }
     if p.G == 0 || p.Cin % p.G != 0 || p.Cout % p.G != 0 { return Err(Error::Plan(format!("{label}: groups must divide Cin and Cout"))); }
     if s.HAS_BIAS != bias.is_some() || s.HAS_RES != res.is_some() { return Err(Error::Plan(format!("{label}: bias/res bindings disagree with spec"))); }
@@ -669,14 +1104,14 @@ pub fn conv2d(b: &mut Builder, label: &str, s: Conv2dSpec, p: Conv2dPush, x: T, 
     let mut binds = vec![Bind::r(0, x), Bind::r(1, w), Bind::w(2, o)];
     if let Some(bi) = bias { binds.push(Bind::r(3, bi)); }
     if let Some(r) = res { binds.push(Bind::r(4, r)); }
-    b.op(label, &s, &p, grid1d(n), &binds, r.est((n * taps * 2) as f64, (n * taps) as f64 * 0.2))
+    b.op(label, &s, &p, grid1d(n), &binds, rt.est((n * taps * 2) as f64, (n * taps) as f64 * 0.2))
 }
 
 /// K7 MODE 2: channels-last im2col with per-batch valid heights (`len[b]` input rows at full resolution,
 /// valid height ceil(len / 2^lsh)). Output rows of K = KH * KW * Cin f16 for K1 against [Cout, KH, KW, Cin]
 /// weights. Large maps are split by output rows (whole rows per dispatch, bits unchanged).
 pub fn conv2d_im2col_nhwc(b: &mut Builder, label: &str, p: Conv2dPush, x: T, o: T, len: T) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     let (bb, cin, h, wd, ho, wo) = (p.B as u64, p.Cin as u64, p.H as u64, p.W as u64, p.Ho as u64, p.Wo as u64);
     if p.lsh >= 31 { return Err(Error::Plan(format!("{label}: lsh {} too large", p.lsh))); }
     if ho == 0 || wo == 0 || cin == 0 { return Err(Error::Plan(format!("{label}: empty im2col"))); }
@@ -688,7 +1123,7 @@ pub fn conv2d_im2col_nhwc(b: &mut Builder, label: &str, p: Conv2dPush, x: T, o: 
     let s = Conv2dSpec { MODE: 2, VEC8: vec8, ..Default::default() };
     let threads = bb * ho * wo * kk / if vec8 { 8 } else { 1 };
     let bytes = (bb * ho * wo * kk * 4) as f64;
-    b.op(label, &s, &p, grid1d(threads), &[Bind::r(0, x), Bind::w(2, o), Bind::r(5, len)], r.est(threads as f64, bytes))
+    b.op(label, &s, &p, grid1d(threads), &[Bind::r(0, x), Bind::w(2, o), Bind::r(5, len)], rt.est(threads as f64, bytes))
 }
 
 /// Direct conv2d (MODE 0) split under the pre-flight cap: by batch, then by output channels (G == 1:
@@ -696,7 +1131,7 @@ pub fn conv2d_im2col_nhwc(b: &mut Builder, label: &str, p: Conv2dPush, x: T, o: 
 /// channel's outputs do not depend on which dispatch computed them.
 #[allow(clippy::too_many_arguments)]
 pub fn conv2d_split(b: &mut Builder, label: &str, s: Conv2dSpec, p: Conv2dPush, x: T, w: T, o: T, bias: T) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     if s.MODE != 0 || !s.HAS_BIAS || s.HAS_RES { return Err(Error::Plan(format!("{label}: conv2d_split is direct, with bias, no residual"))); }
     let dw = p.G == p.Cin && p.G == p.Cout && p.G > 1;
     if !(p.G == 1 || dw) { return Err(Error::Plan(format!("{label}: conv2d_split takes G == 1 or depthwise"))); }
@@ -707,7 +1142,7 @@ pub fn conv2d_split(b: &mut Builder, label: &str, s: Conv2dSpec, p: Conv2dPush, 
     need(b, label, w, cout * taps * ew)?;
     need(b, label, o, p.B as u64 * cout * ho * wo * eo)?;
     need(b, label, bias, cout * 4)?;
-    let t_of = |nc: u64| { let n = nc * ho * wo; r.est((n * taps * 2) as f64, (n * taps) as f64 * 0.2) };
+    let t_of = |nc: u64| { let n = nc * ho * wo; rt.est((n * taps * 2) as f64, (n * taps) as f64 * 0.2) };
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let mut chunk = cout;
     while chunk > 1 && t_of(chunk) > cap { chunk = chunk.div_ceil(2); }
@@ -735,7 +1170,7 @@ pub fn conv2d_split(b: &mut Builder, label: &str, s: Conv2dSpec, p: Conv2dPush, 
 
 /// Features (all f32). `aux` is the window (FRAME) or the global max (WNORM); unused modes bind none.
 pub fn features(b: &mut Builder, label: &str, s: FeaturesSpec, p: FeaturesPush, x: T, aux: Option<T>, o: T) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     let (f, nfft, nb, ld) = (p.F as u64, p.NFFT as u64, p.NB as u64, p.ld as u64);
     let (groups, nin, nout, naux) = match s.MODE {
         0 => {
@@ -759,7 +1194,7 @@ pub fn features(b: &mut Builder, label: &str, s: FeaturesSpec, p: FeaturesPush, 
     if naux > 0 { need(b, label, aux.ok_or_else(|| Error::Plan(format!("{label}: mode needs aux")))?, naux * 4)?; }
     let mut binds = vec![Bind::r(0, x), Bind::w(2, o)];
     if let Some(a) = aux { binds.push(Bind::r(1, a)); }
-    b.op(label, &s, &p, groups, &binds, r.est((nout * 40) as f64, ((nin + nout) * 4) as f64))
+    b.op(label, &s, &p, groups, &binds, rt.est((nout * 40) as f64, ((nin + nout) * 4) as f64))
 }
 
 // ------------------------------------------------------------------------------------------------ K9
@@ -768,7 +1203,7 @@ pub fn features(b: &mut Builder, label: &str, s: FeaturesSpec, p: FeaturesPush, 
 /// full logprob row, row stats (lse, max logit).
 #[allow(clippy::too_many_arguments)]
 pub fn vocab(b: &mut Builder, label: &str, s: VocabSpec, p: VocabPush, rows: u32, logits: T, sup: T, rowp: T, ids: T, lp: T, full: Option<T>, stat: T) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     if p.V > 65536 { return Err(Error::Plan(format!("{label}: V {} > 65536", p.V))); }
     if p.K == 0 || p.K > s.KMAX { return Err(Error::Plan(format!("{label}: K outside 1..=KMAX"))); }
     if s.WRITE_FULL != full.is_some() { return Err(Error::Plan(format!("{label}: full binding disagrees with spec"))); }
@@ -782,7 +1217,7 @@ pub fn vocab(b: &mut Builder, label: &str, s: VocabSpec, p: VocabPush, rows: u32
     if let Some(f) = full { need(b, label, f, r * p.V as u64 * 4)?; }
     let mut binds = vec![Bind::r(0, logits), Bind::r(1, sup), Bind::r(2, rowp), Bind::w(3, ids), Bind::w(4, lp), Bind::w(6, stat)];
     if let Some(f) = full { binds.push(Bind::w(5, f)); }
-    b.op(label, &s, &p, [rows, 1, 1], &binds, r.est((r * p.V as u64 * 120) as f64, (r * p.V as u64 * 8) as f64))
+    b.op(label, &s, &p, [rows, 1, 1], &binds, rt.est((r * p.V as u64 * 120) as f64, (r * p.V as u64 * 8) as f64))
 }
 
 // ----------------------------------------------------------------------------------------------- K10
@@ -790,7 +1225,7 @@ pub fn vocab(b: &mut Builder, label: &str, s: VocabSpec, p: VocabPush, rows: u32
 /// Gather modes. Bindings: 0 src, 1 dst, 2 ia (ids/slot/idx), 3 ib (positions), 4 ic (parent), 5 pos table.
 #[allow(clippy::too_many_arguments)]
 pub fn gather(b: &mut Builder, label: &str, s: GatherSpec, p: GatherPush, src: T, dst: T, ia: T, ib: Option<T>, ic: Option<T>, pos: Option<T>, src_rows: u64, slots: u64) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     let (r, w, ctx) = (p.R as u64, p.W as u64, p.CTX as u64);
     let n;
     match s.MODE {
@@ -825,13 +1260,13 @@ pub fn gather(b: &mut Builder, label: &str, s: GatherSpec, p: GatherPush, src: T
     if let Some(t) = ib { binds.push(Bind::r(3, t)); }
     if let Some(t) = ic { binds.push(Bind::r(4, t)); }
     if let Some(t) = pos { binds.push(Bind::r(5, t)); }
-    b.op(label, &s, &p, grid1d(n), &binds, r.est(n as f64, (n * 8) as f64))
+    b.op(label, &s, &p, grid1d(n), &binds, rt.est(n as f64, (n * 8) as f64))
 }
 
 // ----------------------------------------------------------------------------------------------- K11
 
 pub fn lstm_cell(b: &mut Builder, label: &str, s: LstmCellSpec, p: LstmCellPush, z: T, c: T, h: T, cn: T) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     let (r, hh) = (p.R as u64, p.H as u64);
     if p.ldz < 4 * p.H { return Err(Error::Plan(format!("{label}: ldz < 4H"))); }
     need(b, label, z, extent(&[(r, p.ldz as u64)], 4 * hh) * 4)?;
@@ -840,13 +1275,13 @@ pub fn lstm_cell(b: &mut Builder, label: &str, s: LstmCellSpec, p: LstmCellPush,
     need(b, label, cn, r * hh * 4)?;
     let n = r * hh;
     if n.div_ceil(256) > 65535 { return Err(Error::Plan(format!("{label}: too many cells"))); }
-    b.op(label, &s, &p, [n.div_ceil(256) as u32, 1, 1], &[Bind::r(0, z), Bind::r(1, c), Bind::w(2, h), Bind::w(3, cn)], r.est((n * 200) as f64, (n * 28) as f64))
+    b.op(label, &s, &p, [n.div_ceil(256) as u32, 1, 1], &[Bind::r(0, z), Bind::r(1, c), Bind::w(2, h), Bind::w(3, cn)], rt.est((n * 200) as f64, (n * 28) as f64))
 }
 
 // ----------------------------------------------------------------------------------------------- K12
 
 pub fn pool(b: &mut Builder, label: &str, s: PoolSpec, p: PoolPush, x: T, o: T, len: Option<T>) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     let (bb, c, t) = (p.B as u64, p.C as u64, p.T as u64);
     let (groups, nin, nout) = match s.MODE {
         0 => { if p.T <= s.UNBIASED { return Err(Error::Plan(format!("{label}: T must exceed UNBIASED"))); } ([p.C, p.B, 1], extent(&[(bb, p.sb as u64), (c, p.sc as u64), (t, p.st as u64)], 1), bb * 2 * c) }
@@ -869,7 +1304,7 @@ pub fn pool(b: &mut Builder, label: &str, s: PoolSpec, p: PoolPush, x: T, o: T, 
         need(b, label, l, if s.MODE == 4 { bb / p.nb2 as u64 } else { bb } * 4)?;
         binds.push(Bind::r(2, l));
     }
-    b.op(label, &s, &p, groups, &binds, r.est((nin * 6) as f64, (nin * 2 * e(s.IN_F32)) as f64))
+    b.op(label, &s, &p, groups, &binds, rt.est((nin * 6) as f64, (nin * 2 * e(s.IN_F32)) as f64))
 }
 
 // ------------------------------------------------------------------------------------- eltwise, K13
@@ -878,14 +1313,14 @@ pub fn pool(b: &mut Builder, label: &str, s: PoolSpec, p: PoolPush, x: T, o: T, 
 /// along i under the pre-flight cap.
 #[allow(clippy::too_many_arguments)]
 pub fn eltwise_at(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: T, aoff: u64, o: T, ooff: u64) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     if s.OP != 30 { return Err(Error::Plan(format!("{label}: eltwise_at is the 2-D copy"))); }
     let (ea, eo) = (e(s.IN_F32), e(s.OUT_F32));
     let n_in = extent(&[(p.rows as u64, p.is0 as u64), (p.cols as u64, p.is1 as u64)], 1);
     let n_out = extent(&[(p.rows as u64, p.os0 as u64), (p.cols as u64, p.os1 as u64)], 1);
     need(b, label, a, aoff + n_in * ea)?;
     need(b, label, o, ooff + n_out * eo)?;
-    let t_of = |n: u64| r.est((n * 60) as f64, (n * 12) as f64);
+    let t_of = |n: u64| rt.est((n * 60) as f64, (n * 12) as f64);
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let cols = p.cols as u64;
     let mut chunk = p.rows as u64;
@@ -905,7 +1340,7 @@ pub fn eltwise_at(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, 
 }
 
 pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: T, bb: Option<T>, o: T) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     let (n_in, n_out, n) = match s.OP {
         22 => (p.rows as u64 * 2 * p.cols as u64, p.rows as u64 * p.cols as u64, p.rows as u64 * p.cols as u64),
         30 => (extent(&[(p.rows as u64, p.is0 as u64), (p.cols as u64, p.is1 as u64)], 1), extent(&[(p.rows as u64, p.os0 as u64), (p.cols as u64, p.os1 as u64)], 1), p.rows as u64 * p.cols as u64),
@@ -938,7 +1373,7 @@ pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: 
     if s.OP == 32 { let t = bb.ok_or_else(|| Error::Plan(format!("{label}: rotary needs its table")))?; need(b, label, t, (p.rows.min(p.is1) as u64) * p.is0 as u64 * 4)?; binds.push(Bind::r(1, t)); }
     if s.OP == 35 { let t = bb.ok_or_else(|| Error::Plan(format!("{label}: range mask needs bounds")))?; need(b, label, t, (p.rows / p.is0) as u64 * 8)?; binds.push(Bind::r(1, t)); }
     if s.OP == 31 { let t = bb.ok_or_else(|| Error::Plan(format!("{label}: row mask needs lengths")))?; need(b, label, t, (p.rows / p.is0) as u64 * 4)?; binds.push(Bind::r(1, t)); }
-    let t_of = |n: u64| r.est((n * 60) as f64, (n * 12) as f64);
+    let t_of = |n: u64| rt.est((n * 60) as f64, (n * 12) as f64);
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let elementwise = s.OP < 22;
     if s.OP == 30 && t_of(n) > cap {
@@ -1023,7 +1458,7 @@ pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: 
 /// ADVANCE: a = logits [R, ld], emit ring [R, CAP, 3], ids [R]. COMMIT: a = src, o = dst (p.n elements).
 #[allow(clippy::too_many_arguments)]
 pub fn tdt(b: &mut Builder, label: &str, s: TdtSpec, p: TdtPush, state: T, a: T, bv: Option<T>, o: Option<T>, emit: Option<T>, ids: Option<T>, forced: Option<T>) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     if (s.TEACH && s.MODE == 1) != forced.is_some() { return Err(Error::Plan(format!("{label}: forced trace given iff TEACH ADVANCE"))); }
     let (r, w) = (p.R as u64, p.W as u64);
     need(b, label, state, r * 64)?;
@@ -1033,7 +1468,7 @@ pub fn tdt(b: &mut Builder, label: &str, s: TdtSpec, p: TdtPush, state: T, a: T,
             let (bt, ot) = (bv.ok_or_else(|| Error::Plan(format!("{label}: needs g")))?, o.ok_or_else(|| Error::Plan(format!("{label}: needs out")))?);
             need(b, label, a, r * p.Tb as u64 * w * 4)?; need(b, label, bt, r * w * 4)?; need(b, label, ot, r * w * 4)?;
             binds.push(Bind::r(2, bt)); binds.push(Bind::w(3, ot));
-            (grid1d(r * w), r.est((r * w * 4) as f64, (r * w * 12) as f64))
+            (grid1d(r * w), rt.est((r * w * 4) as f64, (r * w * 12) as f64))
         }
         1 => {
             let (et, it) = (emit.ok_or_else(|| Error::Plan(format!("{label}: needs emit")))?, ids.ok_or_else(|| Error::Plan(format!("{label}: needs ids")))?);
@@ -1041,7 +1476,7 @@ pub fn tdt(b: &mut Builder, label: &str, s: TdtSpec, p: TdtPush, state: T, a: T,
             need(b, label, a, extent(&[(r, p.ld as u64)], (p.V + s.NDUR) as u64) * 4)?; need(b, label, et, r * p.CAP as u64 * 12)?; need(b, label, it, r * 4)?;
             binds.push(Bind::w(4, et)); binds.push(Bind::w(5, it));
             if let Some(f) = forced { need(b, label, f, r * p.ldf as u64 * 4)?; binds.push(Bind::r(6, f)); }
-            ([p.R, 1, 1], r.est((r * p.V as u64 * 4) as f64, (r * p.V as u64 * 4) as f64))
+            ([p.R, 1, 1], rt.est((r * p.V as u64 * 4) as f64, (r * p.V as u64 * 4) as f64))
         }
         2 => {
             let ot = o.ok_or_else(|| Error::Plan(format!("{label}: needs dst")))?;
@@ -1049,7 +1484,7 @@ pub fn tdt(b: &mut Builder, label: &str, s: TdtSpec, p: TdtPush, state: T, a: T,
             need(b, label, a, p.n as u64 * 4)?; need(b, label, ot, p.n as u64 * 4)?;
             binds[1] = Bind::r(1, a);
             binds.push(Bind::rw(3, ot));
-            (grid1d(p.n as u64), r.est(p.n as f64, (p.n * 8) as f64))
+            (grid1d(p.n as u64), rt.est(p.n as f64, (p.n * 8) as f64))
         }
         m => return Err(Error::Plan(format!("{label}: tdt mode {m}"))),
     };
@@ -1057,7 +1492,7 @@ pub fn tdt(b: &mut Builder, label: &str, s: TdtSpec, p: TdtPush, state: T, a: T,
 }
 
 pub fn probe(b: &mut Builder, label: &str, s: ProbeSpec, n4: u32, groups: u32, src: Option<T>, dst: T, value: u32) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     let iters = (n4 as u64).div_ceil(groups as u64 * 256) as u32;
     let p = ProbePush { n4, iters, value };
     let mut binds = vec![Bind::w(1, dst)];
@@ -1066,7 +1501,7 @@ pub fn probe(b: &mut Builder, label: &str, s: ProbeSpec, n4: u32, groups: u32, s
         1 => { let t = src.ok_or_else(|| Error::Plan(format!("{label}: copy needs src")))?; need(b, label, t, n4 as u64 * 16)?; need(b, label, dst, n4 as u64 * 16)?; binds.push(Bind::r(0, t)); }
         _ => need(b, label, dst, n4 as u64 * 16)?,
     }
-    b.op(label, &s, &p, [groups, 1, 1], &binds, r.est(0.0, n4 as f64 * 16.0 * if s.MODE == 1 { 2.0 } else { 1.0 }))
+    b.op(label, &s, &p, [groups, 1, 1], &binds, rt.est(0.0, n4 as f64 * 16.0 * if s.MODE == 1 { 2.0 } else { 1.0 }))
 }
 
 // ----------------------------------------------------------------------------------------------- K16
@@ -1076,7 +1511,7 @@ pub fn probe(b: &mut Builder, label: &str, s: ProbeSpec, n4: u32, groups: u32, s
 /// (+ leaky relu; g, bt = gamma, beta [C]), 3 LRELU (n elements).
 #[allow(clippy::too_many_arguments)]
 pub fn sincnet(b: &mut Builder, label: &str, s: SincnetSpec, p: SincnetPush, x: T, o: T, stats: Option<T>, g: Option<T>, bt: Option<T>) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     let (bb, c) = (p.B as u64, p.C as u64);
     let mut binds = vec![Bind::r(0, x), Bind::w(1, o)];
     let miss = |w: &str| Error::Plan(format!("{label}: sincnet mode {} needs {w}", s.MODE));
@@ -1108,7 +1543,7 @@ pub fn sincnet(b: &mut Builder, label: &str, s: SincnetSpec, p: SincnetPush, x: 
     // bits do not depend on which dispatch computed it
     let per = match s.MODE { 3 => 1, 2 => c * tout * 2, _ => c * tout * 3 };
     let rows = if s.MODE == 3 { p.n as u64 } else { bb };
-    let t_of = |r: u64| r.est((r * per * 12) as f64, (r * per * 8) as f64);
+    let t_of = |r: u64| rt.est((r * per * 12) as f64, (r * per * 8) as f64);
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let mut chunk = rows;
     while chunk > 1 && t_of(chunk) > cap { chunk = chunk.div_ceil(2); }
@@ -1143,7 +1578,7 @@ pub fn sincnet(b: &mut Builder, label: &str, s: SincnetSpec, p: SincnetPush, x: 
 /// dispatches of consecutive steps under the pre-flight cap (h and c carried in their state tensors).
 #[allow(clippy::too_many_arguments)]
 pub fn lstm_seq(b: &mut Builder, label: &str, s: LstmSeqSpec, p: LstmSeqPush, z: T, whh: T, h: T, c: T, out: T) -> Result<(), Error> {
-    let r = b.rates;
+    let rt = b.rates;
     let (hh, bb, t) = (s.H as u64, p.B as u64, p.T as u64);
     if s.WG_X != 4 * s.H || !s.H.is_multiple_of(4) || s.SEQ == 0 || !s.SEQ.is_multiple_of(4) { return Err(Error::Plan(format!("{label}: WG_X must be 4H, H and SEQ multiples of 4"))); }
     if (p.ldz as u64) < 8 * hh || (p.ldo as u64) < 2 * hh { return Err(Error::Plan(format!("{label}: ldz < 8H or ldo < 2H"))); }
@@ -1153,7 +1588,7 @@ pub fn lstm_seq(b: &mut Builder, label: &str, s: LstmSeqSpec, p: LstmSeqPush, z:
     need(b, label, h, 2 * bb * hh * 4)?;
     need(b, label, c, 2 * bb * hh * 4)?;
     need(b, label, out, extent(&[(bb * t, p.ldo as u64)], 2 * hh) * 4)?;
-    let step = |ns: u64| r.est((bb * 2 * 4 * hh * hh * 2 * ns) as f64, (bb * 2 * ns * 5 * hh * 4) as f64);
+    let step = |ns: u64| rt.est((bb * 2 * 4 * hh * hh * 2 * ns) as f64, (bb * 2 * ns * 5 * hh * 4) as f64);
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let mut ns = t;
     while ns > 1 && step(ns) > cap { ns = ns.div_ceil(2); }

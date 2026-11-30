@@ -19,9 +19,9 @@ fn device_facts_and_probe_copy() {
     let mid = b.tensor("mid", Kind::Intermediate, n4 as u64 * 16);
     let dst = b.tensor("dst", Kind::Output, n4 as u64 * 16);
     let fill = b.tensor("fill", Kind::Output, n4 as u64 * 16);
-    ops::probe(&mut b, "copy1", ProbeSpec { MODE: 1 }, n4, 4, Some(src), mid, 0).unwrap();
-    ops::probe(&mut b, "copy2", ProbeSpec { MODE: 1 }, n4, 4, Some(mid), dst, 0).unwrap();
-    ops::probe(&mut b, "fill", ProbeSpec { MODE: 2 }, n4, 4, None, fill, 0xdeadbeef).unwrap();
+    ops::forced::probe(&mut b, "copy1", ProbeSpec { MODE: 1 }, n4, 4, Some(src), mid, 0).unwrap();
+    ops::forced::probe(&mut b, "copy2", ProbeSpec { MODE: 1 }, n4, 4, Some(mid), dst, 0).unwrap();
+    ops::forced::probe(&mut b, "fill", ProbeSpec { MODE: 2 }, n4, 4, None, fill, 0xdeadbeef).unwrap();
     let data: Vec<u32> = (0..n4 * 4).map(|i| i.wrapping_mul(2654435761)).collect();
     let (p, _) = build_run(&mut dev, b, |d, p| p.write(d, src, 0, &u32s(&data)).unwrap());
     assert_eq!(p.barriers, 1, "one barrier: copy2 reads what copy1 wrote");
@@ -42,8 +42,8 @@ fn sync_validation_catches_a_missing_barrier() {
     let src = b.tensor("src", Kind::Input, n4 as u64 * 16);
     let mid = b.tensor("mid", Kind::Intermediate, n4 as u64 * 16);
     let dst = b.tensor("dst", Kind::Output, n4 as u64 * 16);
-    ops::probe(&mut b, "copy1", ProbeSpec { MODE: 1 }, n4, 4, Some(src), mid, 0).unwrap();
-    ops::probe(&mut b, "copy2", ProbeSpec { MODE: 1 }, n4, 4, Some(mid), dst, 0).unwrap();
+    ops::forced::probe(&mut b, "copy1", ProbeSpec { MODE: 1 }, n4, 4, Some(src), mid, 0).unwrap();
+    ops::forced::probe(&mut b, "copy2", ProbeSpec { MODE: 1 }, n4, 4, Some(mid), dst, 0).unwrap();
     let mut prog = b.finish(&mut dev).unwrap();
     // calibration packs both small ops into one slice: the hazard is then inside one command buffer
     prog.calibrate(&mut dev, 50.0).unwrap();

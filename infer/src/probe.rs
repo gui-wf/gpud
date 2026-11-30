@@ -50,7 +50,7 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     let tx = s.inp("x", xs.iter().flat_map(|v| v.to_le_bytes()).collect());
     for op in 0u32..=10 {
         let to = s.out(&format!("eltwise.op{op}"), n as u64 * 4);
-        ops::eltwise(&mut s.b, "elt", EltwiseSpec { OP: op, IN_F32: true, OUT_F32: true }, EltwisePush { n, ..Default::default() }, tx, None, to)?;
+        ops::forced::eltwise(&mut s.b, "elt", EltwiseSpec { OP: op, IN_F32: true, OUT_F32: true }, EltwisePush { n, ..Default::default() }, tx, None, to)?;
     }
     // K1 / K2 / K3
     let (m, nn, k) = (40u32, 48u32, 96u32);
@@ -59,87 +59,87 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     let tb = s.in32("bias", nn as usize, 0.2);
     let gp = GemmFmaPush { M: m, N: nn, K: k, lda: k, ldb: k, ldc: nn, ldr: nn, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 };
     let to = s.out("gemm_fma", (m * nn * 4) as u64);
-    ops::gemm(&mut s.b, "k2", GemmKernel::Fma(GemmFmaSpec { GT: 0, TM: 2, TN: 2, PARTS: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: false, B_F32: false }), gp, 1, ta, tw, to, Some(tb), None)?;
+    ops::forced::gemm(&mut s.b, "k2", GemmKernel::Fma(GemmFmaSpec { GT: 0, TM: 2, TN: 2, PARTS: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: false, B_F32: false }), gp, 1, ta, tw, to, Some(tb), None)?;
     if coopmat {
         let to = s.out("gemm_wmma", (m * nn * 4) as u64);
-        ops::gemm(&mut s.b, "k1", GemmKernel::Wmma(GemmWmmaSpec { WG_X: 64, SG: 32, WM: 2, WN: 2, PARTS: 2, ACT: 2, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, B_TILED: false }), gp, 1, ta, tw, to, Some(tb), None)?;
+        ops::forced::gemm(&mut s.b, "k1", GemmKernel::Wmma(GemmWmmaSpec { WG_X: 64, SG: 32, WM: 2, WN: 2, PARTS: 2, ACT: 2, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, B_TILED: false }), gp, 1, ta, tw, to, Some(tb), None)?;
     }
     if coopmat {
         let to = s.out("gemm_wmma_blk", (m * nn * 4) as u64);
-        ops::gemm(&mut s.b, "k1blk", GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 1, WN: 1, SGM: 2, SGN: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: false, A_CONV: false }), gp, 1, ta, tw, to, Some(tb), None)?;
+        ops::forced::gemm(&mut s.b, "k1blk", GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 1, WN: 1, SGM: 2, SGN: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: false, A_CONV: false }), gp, 1, ta, tw, to, Some(tb), None)?;
     }
     let to = s.out("gemv_rows", (4 * nn * 4) as u64);
-    ops::gemv(&mut s.b, "k3", GemvRowsSpec { W_F32: false, WG_X: 128, SG: 64, RMAX: 8, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: false },
+    ops::forced::gemv(&mut s.b, "k3", GemvRowsSpec { W_F32: false, WG_X: 128, SG: 64, HW: 64, RMAX: 8, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: false },
         GemvRowsPush { R: 4, N: nn, K: k, ldx: k, ldy: nn, ldr: 0, alpha: 1.0 }, ta, tw, to, None, None, None)?;
     // K4
     let tg = s.in32("gamma", k as usize, 1.0);
     let tbeta = s.in32("beta", k as usize, 0.2);
     let to = s.out("norm", (m * k * 4) as u64);
-    ops::norm(&mut s.b, "k4", NormSpec { WG_X: 256, MODE: 0, IN_F32: false, OUT_F32: true }, NormPush { rows: m, W: k, ldi: k, ldo: k, gridx: 0, eps: 1e-5 }, ta, to, Some(tg), Some(tbeta))?;
+    ops::forced::norm(&mut s.b, "k4", NormSpec { WG_X: 256, MODE: 0, IN_F32: false, OUT_F32: true }, NormPush { rows: m, W: k, ldi: k, ldo: k, gridx: 0, eps: 1e-5 }, ta, to, Some(tg), Some(tbeta))?;
     // K5a/b/c/d on one q/k/v set: [t, h=1, d=64]
     let (t, d) = (24u32, 64u32);
     let tq = s.in16("q", (t * d) as usize, 1.0);
     let tk = s.in16("k", (t * d) as usize, 1.0);
     let tv = s.in16("v", (t * d) as usize, 1.0);
     let to = s.out("attn_bidir", (t * d * 4) as u64);
-    ops::attn_bidir(&mut s.b, "k5a", AttnBidirSpec { WG_X: 64, D: d, KC: 32, OUT_F32: true, HAS_KLEN: false, QKV_F32: false, CHUNK_ACC: false },
+    ops::forced::attn_bidir(&mut s.b, "k5a", AttnBidirSpec { WG_X: 64, D: d, KC: 32, OUT_F32: true, HAS_KLEN: false, QKV_F32: false, CHUNK_ACC: false },
         AttnBidirPush { Tq: t, Tk: t, q_st: d, q_sh: 0, q_sb: 0, k_st: d, k_sh: 0, k_sb: 0, v_st: d, v_sh: 0, v_sb: 0, o_st: d, o_sh: 0, o_sb: 0, scale: 0.125 }, 1, 1, tq, tk, tv, to, None)?;
     let tp = s.in16("pe", ((2 * t - 1) * d) as usize, 1.0);
     let tu = s.in32("u", d as usize, 0.3);
     let to = s.out("attn_relpos", (t * d * 4) as u64);
-    ops::attn_relpos(&mut s.b, "k5b", AttnRelposSpec { WG_X: 64, D: d, KC: 32, OUT_F32: true, HAS_KLEN: false, ..Default::default() },
+    ops::forced::attn_relpos(&mut s.b, "k5b", AttnRelposSpec { WG_X: 64, D: d, KC: 32, OUT_F32: true, HAS_KLEN: false, ..Default::default() },
         AttnRelposPush { T: t, q_st: d, q_sh: 0, q_sb: 0, k_st: d, k_sh: 0, k_sb: 0, v_st: d, v_sh: 0, v_sb: 0, o_st: d, o_sh: 0, o_sb: 0, p_st: d, p_sh: 0, P0: t as i32 - 1, PI: -1, PJ: 1, WIN: 4, scale: 0.125, Q0: 0, H0: 0, C0: 0, CN: 0, NH: 0 },
         1, 1, 2 * t - 1, tq, tk, tv, tp, to, tu, tu, None)?;
     let tl = s.inp("rowlen", u32b(&[24, 9]));
     let ti = s.inp("ind", u32b(&(0..2 * t).map(|i| (i % 3 == 0) as u32 * 0).collect::<Vec<_>>()));
     let to = s.out("attn_cached", (2 * d * 4) as u64);
-    ops::attn_cached(&mut s.b, "k5c", AttnCachedSpec { WG_X: 64, D: d, CH: 8, MAXCH: 4, OUT_F32: true }, AttnCachedPush { H: 1, CTX: t, q_st: d, o_st: d, scale: 0.125 }, 2, 1, tq, tk, tv, to, tl, ti)?;
+    ops::forced::attn_cached(&mut s.b, "k5c", AttnCachedSpec { WG_X: 64, D: d, CH: 8, MAXCH: 4, OUT_F32: true }, AttnCachedPush { H: 1, CTX: t, q_st: d, o_st: d, scale: 0.125 }, 2, 1, tq, tk, tv, to, tl, ti)?;
     let twin = s.inp("win", u32b(&[0, 0]));
     let to = s.out("attn_cross", (2 * d * 4) as u64);
-    ops::attn_cross(&mut s.b, "k5d", AttnCrossSpec { WG_X: 64, D: d, CH: 8, MAXCH: 4, OUT_F32: true }, AttnCrossPush { H: 1, Tk: t, q_st: d, o_st: d, scale: 0.125 }, 2, 1, tq, tk, tv, to, twin)?;
+    ops::forced::attn_cross(&mut s.b, "k5d", AttnCrossSpec { WG_X: 64, D: d, CH: 8, MAXCH: 4, OUT_F32: true }, AttnCrossPush { H: 1, Tk: t, q_st: d, o_st: d, scale: 0.125 }, 2, 1, tq, tk, tv, to, twin)?;
     // K6 direct (dw k9) and K7 direct (3x3 s2, residual relu)
     let tc = s.in16("cx", 4 * 40, 1.0);
     let tcw = s.in16("cw", 4 * 9, 0.3);
     let to = s.out("conv1d", (4 * 40 * 4) as u64);
-    ops::conv1d(&mut s.b, "k6", Conv1dSpec { W_F32: false, CO_FAST: false, MODE: 0, ACT: 2, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: false, OUT_F32: true },
+    ops::forced::conv1d(&mut s.b, "k6", Conv1dSpec { W_F32: false, CO_FAST: false, MODE: 0, ACT: 2, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: false, OUT_F32: true },
         Conv1dPush { B: 1, Cin: 4, T: 40, Cout: 4, Tout: 40, KS: 9, S: 1, P: 4, DIL: 1, G: 4, i_sc: 40, i_st: 1, i_sb: 160, o_sc: 40, o_st: 1, o_sb: 160, alpha: 1.0 }, tc, Some(tcw), to, None, None)?;
     let t2 = s.in16("c2x", 2 * 8 * 8, 1.0);
     let t2w = s.in16("c2w", 3 * 2 * 9, 0.3);
     let t2b = s.in32("c2b", 3, 0.1);
     let to = s.out("conv2d", (3 * 4 * 4 * 4) as u64);
-    ops::conv2d(&mut s.b, "k7", Conv2dSpec { W_F32: false, MODE: 0, ACT: 3, HAS_BIAS: true, HAS_RES: false, RES_FIRST: true, IN_F32: false, OUT_F32: true, VEC8: false },
+    ops::forced::conv2d(&mut s.b, "k7", Conv2dSpec { W_F32: false, MODE: 0, ACT: 3, HAS_BIAS: true, HAS_RES: false, RES_FIRST: true, IN_F32: false, OUT_F32: true, VEC8: false },
         Conv2dPush { B: 1, Cin: 2, H: 8, W: 8, Cout: 3, Ho: 4, Wo: 4, KH: 3, KW: 3, SY: 2, SX: 2, PY: 1, PX: 1, G: 1, alpha: 1.0, lsh: 0 }, t2, Some(t2w), to, Some(t2b), None)?;
     // K8: framing (Kaldi path: DC, preemph) and log
     let ts = s.in32("samples", 1200, 0.5);
     let twnd = s.in32("window", 400, 1.0);
     let to = s.out("features.frame", (5 * 512 * 4) as u64);
-    ops::features(&mut s.b, "k8", FeaturesSpec { MODE: 0, PAD: 0, REMOVE_DC: true, KIND: 0 }, FeaturesPush { n: 1200, F: 5, NFFT: 512, L: 400, HOP: 160, off: 0, scale: 32768.0, c: 0.97, ..Default::default() }, ts, Some(twnd), to)?;
+    ops::forced::features(&mut s.b, "k8", FeaturesSpec { MODE: 0, PAD: 0, REMOVE_DC: true, KIND: 0 }, FeaturesPush { n: 1200, F: 5, NFFT: 512, L: 400, HOP: 160, off: 0, scale: 32768.0, c: 0.97, ..Default::default() }, ts, Some(twnd), to)?;
     let to = s.out("features.log", 1200 * 4);
-    ops::features(&mut s.b, "k8log", FeaturesSpec { MODE: 2, ..Default::default() }, FeaturesPush { n: 1200, guard: 0.0, floor_: 1e-10, mul: 0.4342945, ..Default::default() }, ts, None, to)?;
+    ops::forced::features(&mut s.b, "k8log", FeaturesSpec { MODE: 2, ..Default::default() }, FeaturesPush { n: 1200, guard: 0.0, floor_: 1e-10, mul: 0.4342945, ..Default::default() }, ts, None, to)?;
     // K9 (with the timestamp rule)
     let v = 600u32;
     let tlg = s.in32("logits", 2 * v as usize, 6.0);
     let tsup = s.inp("sup", u32b(&[1, 2, 3]));
     let trp = s.inp("rowp", u32b(&[0, 0, 500, 599, 0, 0, 500, 550]));
     let (oi, ol, ost) = (s.out("vocab.ids", 2 * 5 * 4), s.out("vocab.lp", 2 * 5 * 4), s.out("vocab.stat", 2 * 8));
-    ops::vocab(&mut s.b, "k9", VocabSpec { KMAX: 8, LOGIT_F32: true, WRITE_FULL: false, TS_RULE: true, BLANK_ROW: false }, VocabPush { V: v, ld: v, off: 0, K: 5, nsup: 3, TS: 500, blank0: 7, blank1: 8, use_blank: 1 }, 2, tlg, tsup, trp, oi, ol, None, ost)?;
+    ops::forced::vocab(&mut s.b, "k9", VocabSpec { KMAX: 8, LOGIT_F32: true, WRITE_FULL: false, TS_RULE: true, BLANK_ROW: false }, VocabPush { V: v, ld: v, off: 0, K: 5, nsup: 3, TS: 500, blank0: 7, blank1: 8, use_blank: 1 }, 2, tlg, tsup, trp, oi, ol, None, ost)?;
     // K10 embed + pos
     let tids = s.inp("ids", u32b(&[3, 1, 4, 1]));
     let to = s.out("gather.embed", (4 * k * 2) as u64);
-    ops::gather(&mut s.b, "k10", GatherSpec { MODE: 0, HAS_POS: true, OUT_F32: false }, GatherPush { R: 4, W: k, CTX: 8, lds: 0, ldd: k }, tw, to, tids, Some(tids), None, Some(tw), nn as u64, 0)?;
+    ops::forced::gather(&mut s.b, "k10", GatherSpec { MODE: 0, HAS_POS: true, OUT_F32: false }, GatherPush { R: 4, W: k, CTX: 8, lds: 0, ldd: k }, tw, to, tids, Some(tids), None, Some(tw), nn as u64, 0)?;
     // K11
     let tz = s.in32("z", 2 * 4 * 64, 3.0);
     let tcp = s.in32("cprev", 2 * 64, 1.0);
     let (oh, oc) = (s.out("lstm.h", 2 * 64 * 4), s.out("lstm.c", 2 * 64 * 4));
-    ops::lstm_cell(&mut s.b, "k11", LstmCellSpec { H_F32: true }, LstmCellPush { R: 2, H: 64, ldz: 256 }, tz, tcp, oh, oc)?;
+    ops::forced::lstm_cell(&mut s.b, "k11", LstmCellSpec { H_F32: true }, LstmCellPush { R: 2, H: 64, ldz: 256 }, tz, tcp, oh, oc)?;
     // K12 stats + l2
     let to = s.out("pool.stats", (2 * 4) as u64 * 4);
-    ops::pool(&mut s.b, "k12", PoolSpec { MODE: 0, IN_F32: false, OUT_F32: true, UNBIASED: 1 }, PoolPush { B: 1, C: 4, T: 40, sc: 40, st: 1, sb: 160, n: 0, eps: 1e-5, ..Default::default() }, tc, to, None)?;
+    ops::forced::pool(&mut s.b, "k12", PoolSpec { MODE: 0, IN_F32: false, OUT_F32: true, UNBIASED: 1 }, PoolPush { B: 1, C: 4, T: 40, sc: 40, st: 1, sb: 160, n: 0, eps: 1e-5, ..Default::default() }, tc, to, None)?;
     let to = s.out("pool.l2", (m * k * 4) as u64);
-    ops::pool(&mut s.b, "k12l2", PoolSpec { MODE: 2, IN_F32: false, OUT_F32: true, UNBIASED: 0 }, PoolPush { B: m, C: k, eps: 1e-12, ..Default::default() }, ta, to, None)?;
+    ops::forced::pool(&mut s.b, "k12l2", PoolSpec { MODE: 2, IN_F32: false, OUT_F32: true, UNBIASED: 0 }, PoolPush { B: m, C: k, eps: 1e-12, ..Default::default() }, ta, to, None)?;
     // K13 copy
     let to = s.out("probe.copy", 1024);
-    ops::probe(&mut s.b, "k13", ProbeSpec { MODE: 1 }, 64, 1, Some(tw), to, 0)?;
+    ops::forced::probe(&mut s.b, "k13", ProbeSpec { MODE: 1 }, 64, 1, Some(tw), to, 0)?;
     // K16 sincnet: SINCPOOL (time-major), POOL3, INORM, LRELU
     let (bb, c, t) = (2u32, 8u32, 30u32);
     let tg = s.in32("sinc.g", ((bb - 1) * 20 + 3 * t) as usize * c as usize, 2.0);
@@ -147,17 +147,17 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     let twn = s.inp("sinc.wn", [1.1f32, 0.05].iter().flat_map(|v| v.to_le_bytes()).collect());
     let tsum = s.in32("sinc.s", c as usize, 1.0);
     let to = s.out("sincnet.pool", (bb * c * t) as u64 * 4);
-    ops::sincnet(&mut s.b, "k16a", SincnetSpec { MODE: 0 }, SincnetPush { B: bb, C: c, Tout: t, i_sc: 1, i_st: c, o_sb: t * c, o_sc: 1, o_st: c, cs: 20, ..Default::default() }, tg, to, Some(tst), Some(twn), Some(tsum))?;
+    ops::forced::sincnet(&mut s.b, "k16a", SincnetSpec { MODE: 0 }, SincnetPush { B: bb, C: c, Tout: t, i_sc: 1, i_st: c, o_sb: t * c, o_sc: 1, o_st: c, cs: 20, ..Default::default() }, tg, to, Some(tst), Some(twn), Some(tsum))?;
     let tx = s.in32("sinc.x", (bb * 3 * t * c) as usize, 2.0);
     let tgm = s.in32("sinc.gamma", c as usize, 1.0);
     let tbt = s.in32("sinc.beta", c as usize, 0.5);
     let tmj = SincnetPush { B: bb, C: c, Tin: 3 * t, Tout: t, i_sb: 3 * t * c, i_sc: 1, i_st: c, o_sb: t * c, o_sc: 1, o_st: c, eps: 1e-5, slope: 0.01, ..Default::default() };
     let to = s.out("sincnet.pool3", (bb * c * t) as u64 * 4);
-    ops::sincnet(&mut s.b, "k16b", SincnetSpec { MODE: 1 }, tmj, tx, to, None, None, None)?;
+    ops::forced::sincnet(&mut s.b, "k16b", SincnetSpec { MODE: 1 }, tmj, tx, to, None, None, None)?;
     let to = s.out("sincnet.inorm", (bb * 3 * t * c) as u64 * 4);
-    ops::sincnet(&mut s.b, "k16c", SincnetSpec { MODE: 2 }, SincnetPush { o_sb: 3 * t * c, ..tmj }, tx, to, None, Some(tgm), Some(tbt))?;
+    ops::forced::sincnet(&mut s.b, "k16c", SincnetSpec { MODE: 2 }, SincnetPush { o_sb: 3 * t * c, ..tmj }, tx, to, None, Some(tgm), Some(tbt))?;
     let to = s.out("sincnet.lrelu", (bb * 3 * t * c) as u64 * 4);
-    ops::sincnet(&mut s.b, "k16d", SincnetSpec { MODE: 3 }, SincnetPush { n: bb * 3 * t * c, slope: 0.01, ..Default::default() }, tx, to, None, None, None)?;
+    ops::forced::sincnet(&mut s.b, "k16d", SincnetSpec { MODE: 3 }, SincnetPush { n: bb * 3 * t * c, slope: 0.01, ..Default::default() }, tx, to, None, None, None)?;
     // K17 lstm_seq: 5 sequences (a partial group) of 6 steps, H 16
     let (h, nb, st) = (16u32, 5u32, 6u32);
     let tz = s.in32("lstmseq.z", (nb * st * 8 * h) as usize, 1.5);
@@ -165,9 +165,12 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     let th = s.in32("lstmseq.h", (2 * nb * h) as usize, 0.0);
     let tc = s.in32("lstmseq.c", (2 * nb * h) as usize, 0.0);
     let to = s.out("lstmseq.out", (nb * st * 2 * h) as u64 * 4);
-    ops::lstm_seq(&mut s.b, "k17", LstmSeqSpec { H: h, WG_X: 4 * h, SEQ: 4 }, LstmSeqPush { B: nb, T: st, ldz: 8 * h, ldo: 2 * h, s0: 0, ns: 0, init: 1 }, tz, tw, th, tc, to)?;
+    ops::forced::lstm_seq(&mut s.b, "k17", LstmSeqSpec { H: h, WG_X: 4 * h, SEQ: 4 }, LstmSeqPush { B: nb, T: st, ldz: 8 * h, ldo: 2 * h, s0: 0, ns: 0, init: 1 }, tz, tw, th, tc, to)?;
     Ok(s)
 }
+
+/// The battery's program, built only (nothing written, calibrated or run): the op dumps cover it.
+pub fn program(dev: &mut Device) -> Result<crate::plan::Program, Error> { build(dev.facts().coopmat_f16)?.b.finish(dev) }
 
 /// Run the battery once on this device.
 pub fn run(dev: &mut Device) -> Result<Report, Error> {
