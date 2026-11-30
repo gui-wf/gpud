@@ -34,10 +34,8 @@ fn time_candidate(dev: &mut Device, b: &Builder, realize: &Realize, s: &Schedule
     r.map_err(|e| e.to_string())
 }
 
-/// Measure and store this device's rates (pessimised x4).
-pub fn measure_rates(dev: &mut Device) -> Result<Rates, crate::Error> {
-    let gbs = dev.probe_read(Residence::Gtt, 16 << 20, 3)?;
-    let (m, n, k) = (256u32, 256u32, 256u32);
+fn gemm_once(dev: &mut Device, size: u32) -> Result<f64, crate::Error> {
+    let (m, n, k) = (size, size, size);
     let mut b = Builder::new();
     let a = b.tensor("a", crate::plan::Kind::Input, (m * k * 2) as u64);
     let w = b.tensor("w", crate::plan::Kind::Input, (n * k * 2) as u64);
@@ -45,10 +43,36 @@ pub fn measure_rates(dev: &mut Device) -> Result<Rates, crate::Error> {
     let p = GemmFmaPush { M: m, N: n, K: k, lda: k, ldb: k, ldc: n, ldr: n, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 };
     crate::ops::forced::gemm(&mut b, "rates", crate::ops::GemmKernel::Fma(GemmFmaSpec::default()), p, 1, a, w, c, None, None)?;
     let mut prog = b.finish(dev)?;
-    prog.calibrate(dev, crate::plan::DEFAULT_SLICE_MS)?;
-    let mut best = f64::MAX;
-    for _ in 0..3 { best = best.min(prog.run(dev)?.gpu_s); }
+    let r = (|| {
+        prog.calibrate(dev, crate::plan::DEFAULT_SLICE_MS)?;
+        let mut best = f64::MAX;
+        for _ in 0..3 { best = best.min(prog.run(dev)?.gpu_s); }
+        Ok(best)
+    })();
     prog.free(dev);
+    r
+}
+
+/// Measure and store this device's rates (pessimised x4).
+pub fn measure_rates(dev: &mut Device) -> Result<Rates, crate::Error> {
+    // stream read grown from 1 MiB the same way (lavapipe reads 16 MiB in about 50 ms)
+    let mut mb = 1u64;
+    let gbs = loop {
+        let g = dev.probe_read(Residence::Gtt, mb << 20, 3)?;
+        let ms = (mb << 20) as f64 / (g * 1e9) * 1e3;
+        if mb >= 16 || ms * 2.0 > crate::plan::OP_EST_CAP_MS { break g; }
+        mb *= 2;
+    };
+    // GEMM size grown from small: a CPU device (lavapipe) runs 256^3 in hundreds of ms, so stop once
+    // the next size (8x the work) could pass the per-op cap
+    let mut size = 32u32;
+    let (mut best, mut m, mut n, mut k);
+    loop {
+        (m, n, k) = (size, size, size);
+        best = gemm_once(dev, m)?;
+        if size >= 256 || best * 8.0 * 1e3 > crate::plan::OP_EST_CAP_MS { break; }
+        size *= 2;
+    }
     let flops = 2.0 * (m as f64) * (n as f64) * (k as f64) / best.max(1e-9) / 4.0;
     let r = Rates { flops, gemm_flops: flops, blk_flops: flops, bytes_per_s: gbs * 1e9 / 4.0 };
     dev.schedules.set_rates(r)?;

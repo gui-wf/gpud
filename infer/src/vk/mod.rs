@@ -217,7 +217,6 @@ impl Device {
         let phys_all = unsafe { instance.enumerate_physical_devices() }.map_err(vkerr("enumerate"))?;
         let need = [
             ash::khr::push_descriptor::NAME,
-            ash::khr::pipeline_executable_properties::NAME,
             ash::khr::maintenance5::NAME,
         ];
         let mut chosen = None;
@@ -347,7 +346,11 @@ impl Device {
         let amd = M::DEVICE_COHERENT_AMD | M::DEVICE_UNCACHED_AMD;
         let find = |want: M, avoid: M| mtypes.iter().position(|&(f, _)| { let f = M::from_raw(f); f.contains(want) && !f.intersects(avoid) }).map(|i| i as u32);
         let mut types = HashMap::new();
-        let gtt = find(M::HOST_VISIBLE | M::HOST_COHERENT, M::HOST_CACHED | M::DEVICE_LOCAL | amd).ok_or_else(|| Error::NoDevice("no GTT memory type".into()))?;
+        // unified-memory devices (lavapipe, most mobile GPUs) expose no host-visible type outside the
+        // device-local heap: any host-visible coherent type stands in for GTT there
+        let gtt = find(M::HOST_VISIBLE | M::HOST_COHERENT, M::HOST_CACHED | M::DEVICE_LOCAL | amd)
+            .or_else(|| find(M::HOST_VISIBLE | M::HOST_COHERENT, amd))
+            .ok_or_else(|| Error::NoDevice("no host-visible coherent memory type".into()))?;
         types.insert(Residence::Gtt, gtt);
         types.insert(Residence::Upload, gtt);
         if let Some(c) = mtypes.iter().position(|&(f, _)| M::from_raw(f) == M::DEVICE_LOCAL) { types.insert(Residence::Carveout, c as u32); }
