@@ -5,9 +5,9 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-layout(local_size_x_id = 0) in;
+layout(local_size_x_id = 0) in; //@tile
 layout(constant_id = 1) const uint D = 64;
-layout(constant_id = 2) const uint CH = 32;
+layout(constant_id = 2) const uint CH = 32; //@order
 layout(constant_id = 3) const uint MAXCH = 48;
 layout(constant_id = 4) const bool OUT_F32 = false;
 

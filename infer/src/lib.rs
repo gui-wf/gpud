@@ -8,6 +8,9 @@
 
 pub mod backend;
 pub mod blob;
+pub mod schedule;
+pub mod tune;
+pub mod caps;
 pub mod models;
 pub mod onnx;
 pub mod oracle;

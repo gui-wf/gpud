@@ -50,6 +50,8 @@ pub struct DeviceFacts {
     pub timestamp_bits: u32,
     pub memory_types: Vec<(u32, u32)>, // (flags, heap)
     pub residence_types: Vec<(Residence, u32)>,
+    /// The capability tiers (src/caps.rs), after `SPIRIVIA_CAPS_MASK`.
+    pub caps: crate::caps::Caps,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -85,6 +87,8 @@ pub struct Pipeline {
     /// Subgroup size read back from the executable properties.
     pub subgroup: u32,
     pub from_cache: bool,
+    /// blake3 of the SPIR-V flavor it was built from.
+    pub spirv_hash: [u8; 32],
     /// The specialization constants it was built with.
     pub spec: Vec<(u32, u32)>,
 }
@@ -120,8 +124,8 @@ pub struct Device {
     queue: vk::Queue,
     pool: vk::CommandPool,
     push_desc: ash::khr::push_descriptor::Device,
-    exec_props: ash::khr::pipeline_executable_properties::Device,
-    binfns: binary::Fns,
+    exec_props: Option<ash::khr::pipeline_executable_properties::Device>,
+    binfns: Option<binary::Fns>,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     messages: Arc<Mutex<Vec<String>>>,
     facts: DeviceFacts,
@@ -134,6 +138,8 @@ pub struct Device {
     next_id: u64,
     live: HashMap<u64, (vk::Buffer, vk::DeviceMemory)>,
     live_queries: Vec<vk::QueryPool>,
+    /// This device's schedules (shipped table, stored records, tuned in-process).
+    pub(crate) schedules: crate::schedule::Schedules,
 }
 
 unsafe extern "system" fn debug_cb(
@@ -213,15 +219,14 @@ impl Device {
             ash::khr::push_descriptor::NAME,
             ash::khr::pipeline_executable_properties::NAME,
             ash::khr::maintenance5::NAME,
-            c"VK_KHR_pipeline_binary",
-            c"VK_KHR_shader_float_controls2",
         ];
         let mut chosen = None;
         let mut why = Vec::new();
         for p in phys_all {
             let props = unsafe { instance.get_physical_device_properties(p) };
             let name = props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
-            if props.device_type == vk::PhysicalDeviceType::CPU { why.push(format!("{name}: CPU device refused")); continue; }
+            // lavapipe and other CPU devices open only as a reference device (tests: SPIRIVIA_VK_REFERENCE=1)
+            if props.device_type == vk::PhysicalDeviceType::CPU && std::env::var_os("SPIRIVIA_VK_REFERENCE").is_none() { why.push(format!("{name}: CPU device refused (SPIRIVIA_VK_REFERENCE=1 opens it as a reference device)")); continue; }
             if props.api_version < vk::API_VERSION_1_3 { why.push(format!("{name}: below Vulkan 1.3")); continue; }
             let exts = unsafe { instance.enumerate_device_extension_properties(p) }.map_err(vkerr("exts"))?;
             if let Some(m) = need.iter().find(|n| !has_ext(&exts, n)) { why.push(format!("{name}: missing {m:?}")); continue; }
@@ -237,9 +242,15 @@ impl Device {
         let mut idp = vk::PhysicalDeviceIDProperties::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut fc).push_next(&mut sg).push_next(&mut drv).push_next(&mut idp);
         unsafe { instance.get_physical_device_properties2(phys, &mut p2) };
-        let fc_ok = fc.shader_rounding_mode_rte_float16 == vk::TRUE && fc.shader_rounding_mode_rte_float32 == vk::TRUE
-            && fc.shader_denorm_preserve_float16 == vk::TRUE && fc.shader_denorm_preserve_float32 == vk::TRUE;
-        if !fc_ok { return Err(Error::NoDevice("float controls (RTE, denorm preserve) not all supported".into())); }
+        if !(fc.shader_rounding_mode_rte_float16 == vk::TRUE && fc.shader_rounding_mode_rte_float32 == vk::TRUE) {
+            return Err(Error::NoDevice("float controls: RTE for f16 and f32 not supported".into()));
+        }
+        let denorm = fc.shader_denorm_preserve_float16 == vk::TRUE && fc.shader_denorm_preserve_float32 == vk::TRUE;
+        let has_binary = has_ext(&exts, c"VK_KHR_pipeline_binary");
+        let has_fc2 = has_ext(&exts, c"VK_KHR_shader_float_controls2");
+        let has_exec = has_ext(&exts, ash::khr::pipeline_executable_properties::NAME);
+        use crate::caps::{Flavor, Isa};
+        let flavor = if !has_fc2 { Flavor::Portable } else if !denorm { Flavor::NoDenorm } else { Flavor::Strict };
         // FPFastMathDefault (no fast math at all) comes from VK_KHR_shader_float_controls2
         let driver_info = drv.driver_info_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
         let device_uuid = idp.device_uuid;
@@ -263,18 +274,35 @@ impl Device {
         }
 
         let coop_ext = has_ext(&exts, ash::khr::cooperative_matrix::NAME);
-        let mut coopmat_f16 = false;
+        let mut mma = Vec::new();
         if coop_ext {
             let cm = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
             if let Ok(list) = unsafe { cm.get_physical_device_cooperative_matrix_properties(phys) } {
-                coopmat_f16 = list.iter().any(|c| c.m_size == 16 && c.n_size == 16 && c.k_size == 16
-                    && c.a_type == vk::ComponentTypeKHR::FLOAT16 && c.b_type == vk::ComponentTypeKHR::FLOAT16
-                    && c.c_type == vk::ComponentTypeKHR::FLOAT32 && c.result_type == vk::ComponentTypeKHR::FLOAT32
-                    && c.scope == vk::ScopeKHR::SUBGROUP);
+                for c in list.iter().filter(|c| c.scope == vk::ScopeKHR::SUBGROUP) {
+                    mma.push(crate::caps::MmaShape { m: c.m_size, n: c.n_size, k: c.k_size, a: c.a_type.as_raw(), b: c.b_type.as_raw(), c: c.c_type.as_raw(), r: c.result_type.as_raw() });
+                }
+                mma.sort();
+                mma.dedup();
             }
         }
+        let mut caps = crate::caps::Caps {
+            vendor: crate::caps::Vendor::from_pci(props.vendor_id, props.device_type == vk::PhysicalDeviceType::CPU),
+            pci: (props.vendor_id, props.device_id), driver_id: drv.driver_id.as_raw() as u32, driver_version: props.driver_version,
+            driver_info: driver_info.clone(), pipeline_cache_uuid: props.pipeline_cache_uuid, flavor,
+            isa: if has_binary { Isa::Binary } else { Isa::DriverBuild },
+            sg_min: sg.min_subgroup_size, sg_max: sg.max_subgroup_size, sg_default: sg.max_subgroup_size.min(sg.min_subgroup_size.max(1)),
+            sg_can_require: sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE),
+            mma, dot8_accel: false, shared_bytes: props.limits.max_compute_shared_memory_size as u64,
+            max_invocations: props.limits.max_compute_work_group_invocations, exec_props: has_exec,
+        };
+        if let Ok(m) = std::env::var("SPIRIVIA_CAPS_MASK") { caps = caps.masked(&m).map_err(Error::NoDevice)?; }
+        let coopmat_f16 = caps.has_k1();
+        let (has_binary, has_exec) = (caps.isa == Isa::Binary, has_exec);
 
         let mut dexts: Vec<*const i8> = need.iter().map(|n| n.as_ptr()).collect();
+        if has_binary { dexts.push(c"VK_KHR_pipeline_binary".as_ptr()); }
+        if has_fc2 { dexts.push(c"VK_KHR_shader_float_controls2".as_ptr()); }
+        if has_exec { dexts.push(ash::khr::pipeline_executable_properties::NAME.as_ptr()); }
         if coopmat_f16 { dexts.push(ash::khr::cooperative_matrix::NAME.as_ptr()); }
         if low_ok { dexts.push(ash::khr::global_priority::NAME.as_ptr()); }
         let budget_ext = has_ext(&exts, ash::ext::memory_budget::NAME);
@@ -296,17 +324,21 @@ impl Device {
         let mut ffc2 = vk::PhysicalDeviceShaderFloatControls2FeaturesKHR::default().shader_float_controls2(true);
         let mut fpb = binary::FeaturesKHR { s_type: binary::STYPE_FEATURES, p_next: std::ptr::null_mut(), pipeline_binaries: 1 };
         let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qcis).enabled_extension_names(&dexts)
-            .push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut fex).push_next(&mut fm5).push_next(&mut ffc2);
+            .push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut fm5);
+        if has_exec { dci = dci.push_next(&mut fex); }
+        if has_fc2 { dci = dci.push_next(&mut ffc2); }
         if coopmat_f16 { dci = dci.push_next(&mut fcm); }
         // splice the pipeline-binary feature struct at the head of the chain
-        fpb.p_next = dci.p_next as *mut c_void;
-        dci.p_next = &fpb as *const _ as *const c_void;
+        if has_binary {
+            fpb.p_next = dci.p_next as *mut c_void;
+            dci.p_next = &fpb as *const _ as *const c_void;
+        }
         let dev = unsafe { instance.create_device(phys, &dci, None) }.map_err(vkerr("create_device"))?;
         let queue = unsafe { dev.get_device_queue(qi, 0) };
         let pool = unsafe { dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qi).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.map_err(vkerr("pool"))?;
         let push_desc = ash::khr::push_descriptor::Device::new(&instance, &dev);
-        let exec_props = ash::khr::pipeline_executable_properties::Device::new(&instance, &dev);
-        let binfns = unsafe { binary::Fns::load(&instance, dev.handle()) }.ok_or_else(|| Error::NoDevice("pipeline binary entry points".into()))?;
+        let exec_props = has_exec.then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &dev));
+        let binfns = if has_binary { Some(unsafe { binary::Fns::load(&instance, dev.handle()) }.ok_or_else(|| Error::NoDevice("pipeline binary entry points".into()))?) } else { None };
 
         // memory types per residence
         let mp = unsafe { instance.get_physical_device_memory_properties(phys) };
@@ -339,6 +371,7 @@ impl Device {
             timestamp_bits,
             memory_types: mtypes,
             residence_types,
+            caps,
         };
 
         // Persistence is the pipeline-binary files: VK_KHR_pipeline_binary capture forbids a
@@ -346,13 +379,17 @@ impl Device {
         let cache_dir = opts.cache_dir.clone();
         if let Some(d) = &cache_dir { let _ = std::fs::create_dir_all(d.join("binaries")); }
         let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(vkerr("fence"))?;
+        let schedules = crate::schedule::Schedules::open(&facts.caps, cache_dir.as_deref())?;
         Ok(Device {
             _entry: entry, instance, phys, dev, queue, pool, push_desc, exec_props, binfns, debug, messages, facts, types,
-            cache_dir, pipelines: HashMap::new(), layouts: HashMap::new(), modules: HashMap::new(), fence, next_id: 1, live: HashMap::new(), live_queries: Vec::new(),
+            cache_dir, pipelines: HashMap::new(), layouts: HashMap::new(), modules: HashMap::new(), fence, next_id: 1, live: HashMap::new(), live_queries: Vec::new(), schedules,
         })
     }
 
     pub fn facts(&self) -> &DeviceFacts { &self.facts }
+    pub fn caps(&self) -> &crate::caps::Caps { &self.facts.caps }
+    /// Rates the device's programs estimate with (shipped or measured).
+    pub fn rates(&self) -> crate::plan::Rates { self.schedules.rates }
 
     /// Validation messages (warnings and errors) collected since open or the last take.
     pub fn take_messages(&self) -> Vec<String> { std::mem::take(&mut *self.messages.lock().unwrap()) }
@@ -463,7 +500,7 @@ impl Device {
 
     fn module(&mut self, k: Kernel) -> Result<vk::ShaderModule, Error> {
         if let Some(m) = self.modules.get(&k) { return Ok(*m); }
-        let code = ash::util::read_spv(&mut std::io::Cursor::new(k.spirv())).map_err(|e| Error::Vulkan(format!("spv: {e}")))?;
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(k.spirv_of(self.facts.caps.flavor as usize))).map_err(|e| Error::Vulkan(format!("spv: {e}")))?;
         let m = unsafe { self.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(vkerr("module"))?;
         self.modules.insert(k, m);
         Ok(m)
@@ -494,6 +531,20 @@ impl Device {
         if subgroup.is_some() {
             stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS).push_next(&mut rss);
         }
+        if let Some(want) = subgroup {
+            if !self.facts.caps.can_require(want) { return Err(Error::NoDevice(format!("{kernel:?}: subgroup {want} cannot be required on this device"))); }
+        }
+        let spirv_hash = kernel.spirv_hash_of(self.facts.caps.flavor as usize);
+        if self.binfns.is_none() {
+            // no VK_KHR_pipeline_binary: plain create; the driver build stands in for the ISA (caps.rs)
+            let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+            let pipe = unsafe { self.dev.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) }.map_err(|(_, e)| vkerr("compute pipeline")(e))?[0];
+            let sg_read = self.read_subgroup(pipe)?.unwrap_or(subgroup.unwrap_or(0));
+            if let Some(want) = subgroup { if sg_read != want { return Err(Error::Vulkan(format!("{kernel:?}: required subgroup {want}, executable reports {sg_read}"))); } }
+            let p = Pipeline { kernel, pipe, layout, binary_hash: self.facts.caps.driver_build_witness(), subgroup: sg_read, from_cache: false, spec: entries.to_vec(), spirv_hash };
+            self.pipelines.insert(key, p.clone());
+            return Ok(p);
+        }
         let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(binary::CAPTURE_DATA_BIT));
         let base = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
         let cpci = base.push_next(&mut flags2);
@@ -501,7 +552,7 @@ impl Device {
             // the driver's key for this exact pipeline
             let pci = binary::PipelineCreateInfoKHR { s_type: binary::STYPE_PIPELINE_CREATE_INFO_KHR, p_next: &cpci as *const _ as *mut c_void };
             let mut pkey = binary::KeyKHR { s_type: binary::STYPE_KEY, p_next: std::ptr::null_mut(), key_size: 0, key: [0; 32] };
-            (self.binfns.get_key)(self.dev.handle(), &pci, &mut pkey).result().map_err(vkerr("pipeline key"))?;
+            (self.binfns.as_ref().unwrap().get_key)(self.dev.handle(), &pci, &mut pkey).result().map_err(vkerr("pipeline key"))?;
             let mut fh = blake3::Hasher::new();
             fh.update(&self.facts.device_uuid);
             fh.update(&self.facts.driver_version.to_le_bytes());
@@ -531,42 +582,46 @@ impl Device {
             let mut bh = blake3::Hasher::new();
             for (k, d) in &blobs { bh.update(&k.key[..k.key_size as usize]); bh.update(&(d.len() as u64).to_le_bytes()); bh.update(d); }
             let binary_hash = *bh.finalize().as_bytes();
-            let sg_read = {
-                let info = vk::PipelineInfoKHR::default().pipeline(pipe);
-                let ex = self.exec_props.get_pipeline_executable_properties(&info).map_err(vkerr("executable properties"))?;
-                ex.first().map(|e| e.subgroup_size).unwrap_or(0)
-            };
+            let sg_read = self.read_subgroup(pipe)?.unwrap_or(subgroup.unwrap_or(0));
             if let Some(want) = subgroup {
                 if sg_read != want { return Err(Error::Vulkan(format!("{kernel:?}: required subgroup {want}, executable reports {sg_read}"))); }
             }
-            let p = Pipeline { kernel, pipe, layout, binary_hash, subgroup: sg_read, from_cache, spec: entries.to_vec() };
+            let p = Pipeline { kernel, pipe, layout, binary_hash, subgroup: sg_read, from_cache, spec: entries.to_vec(), spirv_hash };
             self.pipelines.insert(key, p.clone());
             Ok(p)
         }
+    }
+
+    /// Subgroup size from the executable properties, when the device reports them.
+    fn read_subgroup(&self, pipe: vk::Pipeline) -> Result<Option<u32>, Error> {
+        let Some(ex) = &self.exec_props else { return Ok(None) };
+        let info = vk::PipelineInfoKHR::default().pipeline(pipe);
+        let props = unsafe { ex.get_pipeline_executable_properties(&info) }.map_err(vkerr("executable properties"))?;
+        Ok(props.first().map(|e| e.subgroup_size))
     }
 
     unsafe fn capture_binaries(&mut self, pipe: vk::Pipeline) -> Result<Vec<(binary::KeyKHR, Vec<u8>)>, Error> {
         unsafe {
             let ci = binary::CreateInfoKHR { s_type: binary::STYPE_CREATE_INFO, p_next: std::ptr::null(), p_keys_and_data: std::ptr::null(), pipeline: pipe, p_pipeline_create_info: std::ptr::null() };
             let mut h = binary::HandlesInfoKHR { s_type: binary::STYPE_HANDLES_INFO, p_next: std::ptr::null(), count: 0, p_binaries: std::ptr::null_mut() };
-            (self.binfns.create)(self.dev.handle(), &ci, std::ptr::null(), &mut h).result().map_err(vkerr("binaries count"))?;
+            (self.binfns.as_ref().unwrap().create)(self.dev.handle(), &ci, std::ptr::null(), &mut h).result().map_err(vkerr("binaries count"))?;
             let mut handles = vec![0u64; h.count as usize];
             h.p_binaries = handles.as_mut_ptr();
-            (self.binfns.create)(self.dev.handle(), &ci, std::ptr::null(), &mut h).result().map_err(vkerr("binaries"))?;
+            (self.binfns.as_ref().unwrap().create)(self.dev.handle(), &ci, std::ptr::null(), &mut h).result().map_err(vkerr("binaries"))?;
             let mut out = Vec::new();
             for &b in &handles {
                 let di = binary::DataInfoKHR { s_type: binary::STYPE_DATA_INFO, p_next: std::ptr::null_mut(), binary: b };
                 let mut k = binary::KeyKHR { s_type: binary::STYPE_KEY, p_next: std::ptr::null_mut(), key_size: 0, key: [0; 32] };
                 let mut n = 0usize;
-                (self.binfns.get_data)(self.dev.handle(), &di, &mut k, &mut n, std::ptr::null_mut()).result().map_err(vkerr("binary size"))?;
+                (self.binfns.as_ref().unwrap().get_data)(self.dev.handle(), &di, &mut k, &mut n, std::ptr::null_mut()).result().map_err(vkerr("binary size"))?;
                 let mut data = vec![0u8; n];
-                (self.binfns.get_data)(self.dev.handle(), &di, &mut k, &mut n, data.as_mut_ptr() as *mut c_void).result().map_err(vkerr("binary data"))?;
+                (self.binfns.as_ref().unwrap().get_data)(self.dev.handle(), &di, &mut k, &mut n, data.as_mut_ptr() as *mut c_void).result().map_err(vkerr("binary data"))?;
                 data.truncate(n);
                 out.push((k, data));
-                (self.binfns.destroy)(self.dev.handle(), b, std::ptr::null());
+                (self.binfns.as_ref().unwrap().destroy)(self.dev.handle(), b, std::ptr::null());
             }
             let rel = binary::ReleaseCapturedKHR { s_type: binary::STYPE_RELEASE_CAPTURED, p_next: std::ptr::null_mut(), pipeline: pipe };
-            (self.binfns.release)(self.dev.handle(), &rel, std::ptr::null()).result().map_err(vkerr("release captured"))?;
+            (self.binfns.as_ref().unwrap().release)(self.dev.handle(), &rel, std::ptr::null()).result().map_err(vkerr("release captured"))?;
             Ok(out)
         }
     }
@@ -579,13 +634,13 @@ impl Device {
             let ci = binary::CreateInfoKHR { s_type: binary::STYPE_CREATE_INFO, p_next: std::ptr::null(), p_keys_and_data: &kd, pipeline: vk::Pipeline::null(), p_pipeline_create_info: std::ptr::null() };
             let mut handles = vec![0u64; keys.len()];
             let mut h = binary::HandlesInfoKHR { s_type: binary::STYPE_HANDLES_INFO, p_next: std::ptr::null(), count: handles.len() as u32, p_binaries: handles.as_mut_ptr() };
-            (self.binfns.create)(self.dev.handle(), &ci, std::ptr::null(), &mut h).result().map_err(vkerr("binaries from data"))?;
+            (self.binfns.as_ref().unwrap().create)(self.dev.handle(), &ci, std::ptr::null(), &mut h).result().map_err(vkerr("binaries from data"))?;
             let bi = binary::BinaryInfoKHR { s_type: binary::STYPE_BINARY_INFO, p_next: std::ptr::null(), binary_count: handles.len() as u32, p_binaries: handles.as_ptr() };
             let mut cpci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
             cpci.p_next = &bi as *const _ as *const c_void;
             // with binaries the stage's module is ignored but must still be valid; flags2 not chained
             let r = self.dev.create_compute_pipelines(vk::PipelineCache::null(), &[cpci], None);
-            for &b in &handles { (self.binfns.destroy)(self.dev.handle(), b, std::ptr::null()); }
+            for &b in &handles { (self.binfns.as_ref().unwrap().destroy)(self.dev.handle(), b, std::ptr::null()); }
             r.map(|v| v[0]).map_err(|(_, e)| vkerr("pipeline from binaries")(e))
         }
     }

@@ -7,9 +7,9 @@
 #include "common.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;
-layout(constant_id = 0) const uint TM = 4;
-layout(constant_id = 1) const uint TN = 4;
-layout(constant_id = 2) const uint PARTS = 1;
+layout(constant_id = 0) const uint TM = 4; //@tile
+layout(constant_id = 1) const uint TN = 4; //@tile
+layout(constant_id = 2) const uint PARTS = 1; //@order
 layout(constant_id = 3) const uint ACT = 0;
 layout(constant_id = 4) const bool HAS_BIAS = false;
 layout(constant_id = 5) const bool HAS_RES = false;
@@ -20,7 +20,7 @@ layout(constant_id = 9) const bool A_F32 = false;
 layout(constant_id = 10) const bool B_F32 = false;
 // GT > 0 (with PARTS = K tiles): three levels, a tile summed from zero, GT consecutive tile sums added
 // in order into a group sum from zero, the group sums added in order (depth 16 + GT + K / 16 / GT).
-layout(constant_id = 11) const uint GT = 0;
+layout(constant_id = 11) const uint GT = 0; //@order
 
 layout(std430, binding = 0) readonly buffer BufA16 { float16_t a16[]; };
 layout(std430, binding = 0) readonly buffer BufA32 { float a32[]; };

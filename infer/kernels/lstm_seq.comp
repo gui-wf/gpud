@@ -12,7 +12,7 @@
 #include "common.glsl"
 
 layout(constant_id = 0) const uint H = 128;
-layout(constant_id = 2) const uint SEQ = 8;
+layout(constant_id = 2) const uint SEQ = 8; //@tile
 layout(local_size_x_id = 1) in;
 
 layout(std430, binding = 0) readonly buffer BufZ { float z[]; };

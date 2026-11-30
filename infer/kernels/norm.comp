@@ -6,7 +6,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-layout(local_size_x_id = 0) in;
+layout(local_size_x_id = 0) in; //@order
 layout(constant_id = 1) const uint MODE = 0;
 layout(constant_id = 2) const bool IN_F32 = false;
 layout(constant_id = 3) const bool OUT_F32 = false;

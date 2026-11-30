@@ -43,6 +43,19 @@ pub const EST_BLK_FLOPS: f64 = 0.3e12;
 
 pub type T = u32;
 
+/// Pessimistic device rates for the pre-flight estimate (ops split under `OP_EST_CAP_MS` at these). The
+/// 860M's shipped rates are the constants above (so its splits are today's); another device's are
+/// measured by the tuner and pessimised.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rates { pub flops: f64, pub gemm_flops: f64, pub blk_flops: f64, pub bytes_per_s: f64 }
+
+impl Rates {
+    pub const RADV_860M: Rates = Rates { flops: EST_FLOPS, gemm_flops: EST_GEMM_FLOPS, blk_flops: EST_BLK_FLOPS, bytes_per_s: EST_BYTES_PER_S };
+    pub fn est(&self, flops: f64, bytes: f64) -> f64 { flops / self.flops + bytes / self.bytes_per_s }
+    pub fn est_gemm(&self, flops: f64, bytes: f64) -> f64 { flops / self.gemm_flops + bytes / self.bytes_per_s }
+}
+impl Default for Rates { fn default() -> Rates { Rates::RADV_860M } }
+
 /// A shape bucket: the static shape a program is recorded for. Rows beyond the live ones are padding
 /// written as +0.0 and masked, so a row's bits do not depend on which bucket ran it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -86,6 +99,7 @@ pub fn residence(k: Kind) -> Residence {
     }
 }
 
+#[derive(Clone)]
 struct TensorDef { name: String, kind: Kind, bytes: u64, external: Option<BufRef>, residence: Option<Residence>, view: Option<(T, u64)> }
 
 /// One binding of an op: a byte range of a tensor and how the kernel uses it.
@@ -100,6 +114,7 @@ impl Bind {
     pub fn at(mut self, off: u64, len: u64) -> Bind { self.off = off; self.len = len; self }
 }
 
+#[derive(Clone)]
 pub struct OpDef {
     pub kernel: Kernel,
     pub entries: Vec<(u32, u32)>,
@@ -115,12 +130,64 @@ pub struct OpDef {
 pub struct Builder {
     tensors: Vec<TensorDef>,
     ops: Vec<OpDef>,
+    /// Rates the `ops` constructors estimate with (the device's, from `for_device`).
+    pub rates: Rates,
+    /// Contract-level ops, realized in `finish` once their schedules are resolved (tuned if missing).
+    deferred: Vec<Deferred>,
+    /// Tuner builders allocate only tensors some op binds.
+    prune_unbound: bool,
     /// Test-only mutation control for T7: record no barriers, so synchronization validation must fire.
     pub omit_barriers_for_test: bool,
 }
 
+/// Realizes one contract-level op under a schedule (it calls the spec-level `ops::forced` constructor).
+pub type Realize = std::rc::Rc<dyn Fn(&mut Builder, &crate::schedule::Schedule) -> Result<(), Error>>;
+/// Candidate schedules of a contract on a device; `order` fixed: only tilings under it.
+pub type Candidates = fn(&crate::caps::Caps, &crate::schedule::Key, u32, Option<&(Kernel, Vec<(u32, u32)>)>) -> Vec<crate::schedule::Schedule>;
+
+struct Deferred { at: usize, key: crate::schedule::Key, rows: u32, label: String, realize: Realize, candidates: Candidates }
+
 impl Builder {
     pub fn new() -> Builder { Builder::default() }
+
+    /// A builder estimating with this device's rates (models use this; `new` keeps the 860M's).
+    pub fn for_device(dev: &Device) -> Builder { Builder { rates: dev.schedules.rates, ..Builder::default() } }
+
+    /// Add a contract-level op: `realize` runs in `finish` under the schedule this device resolves for
+    /// (`key`, `rows`). The op keeps its place in program order.
+    pub fn scheduled(&mut self, label: &str, key: crate::schedule::Key, rows: u32, candidates: Candidates, realize: Realize) {
+        self.deferred.push(Deferred { at: self.ops.len(), key, rows, label: label.into(), realize, candidates });
+    }
+
+    /// Resolve every deferred op (shipped table, stored record, else tune now) and splice its ops in.
+    fn realize_deferred(&mut self, dev: &mut Device) -> Result<(), Error> {
+        if self.deferred.is_empty() { return Ok(()); }
+        let deferred = std::mem::take(&mut self.deferred);
+        let orig = std::mem::take(&mut self.ops);
+        let mut out = Vec::with_capacity(orig.len() + deferred.len());
+        let mut cursor = 0usize;
+        for d in deferred {
+            out.extend(orig[cursor..d.at].iter().cloned());
+            cursor = d.at;
+            let sched = match dev.schedules.get(&d.key, d.rows) {
+                Some((s, _)) => s,
+                None => crate::tune::tune(dev, self, &d.key, d.rows, d.candidates, &d.realize).map_err(|e| Error::Plan(format!("{}: tuning {}: {e}", d.label, d.key.0)))?,
+            };
+            sched.validate().map_err(Error::Plan)?;
+            (d.realize)(self, &sched)?;
+            out.append(&mut self.ops);
+        }
+        out.extend(orig[cursor..].iter().cloned());
+        self.ops = out;
+        Ok(())
+    }
+
+    /// A tuner builder: the same tensors (externals become owned, contents undefined), no ops, and
+    /// only tensors an op binds are allocated.
+    pub(crate) fn shadow(&self) -> Builder {
+        let tensors = self.tensors.iter().map(|t| TensorDef { external: None, kind: if t.kind == Kind::Weight || t.external.is_some() { Kind::Input } else { t.kind }, ..t.clone() }).collect();
+        Builder { tensors, rates: self.rates, prune_unbound: true, ..Builder::default() }
+    }
 
     pub fn tensor(&mut self, name: &str, kind: Kind, bytes: u64) -> T {
         self.tensors.push(TensorDef { name: name.into(), kind, bytes: bytes.max(4), external: None, residence: None, view: None });
@@ -204,7 +271,7 @@ impl Builder {
                 let t = &self.tensors[b.t as usize];
                 format!("{}:{}:{:?}:{}:{}:{}:{}{}", b.binding, t.name, t.kind, t.bytes, b.off, b.len, if b.read { "r" } else { "" }, if b.write { "w" } else { "" })
             }).collect();
-            let _ = writeln!(out, "O {}|{}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{}|{:016x}", op.label, op.kernel.name(), hex(&op.kernel.spirv_hash()), op.entries, op.subgroup,
+            let _ = writeln!(out, "O {}|{}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{}|{:016x}", op.label, op.kernel.name(), hex(&p.spirv_hash), op.entries, op.subgroup,
                 p.subgroup, hex(&p.binary_hash), hex(&op.push), op.groups, binds.join(","), op.est_s.to_bits());
         }
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
@@ -213,7 +280,8 @@ impl Builder {
     }
 
     /// Lay out, check, create pipelines, record (one op per slice until `calibrate`).
-    pub fn finish(self, dev: &mut Device) -> Result<Program, Error> {
+    pub fn finish(mut self, dev: &mut Device) -> Result<Program, Error> {
+        self.realize_deferred(dev)?;
         let n_ops = self.ops.len();
         // lifetimes of intermediates
         let mut first = vec![usize::MAX; self.tensors.len()];
@@ -249,6 +317,7 @@ impl Builder {
         let arena = if arena_bytes > 0 { Some(dev.alloc(Residence::Gtt, arena_bytes)?) } else { None };
         for (t, def) in self.tensors.iter().enumerate() {
             if def.view.is_some() { continue; }
+            if self.prune_unbound && def.kind != Kind::Intermediate && first[t] == usize::MAX { continue; }
             if let Some(e) = def.external { refs[t] = Some((e, 0)); continue; }
             if def.kind == Kind::Intermediate {
                 if let Some(a) = &arena { refs[t] = Some((Device::handle(a), offsets[t])); }
@@ -270,7 +339,7 @@ impl Builder {
         {
             let mut i = 0;
             for (t, def) in self.tensors.iter().enumerate() {
-                if def.view.is_none() && def.external.is_none() && def.kind != Kind::Intermediate { owned_index[t] = Some(i); i += 1; }
+                if def.view.is_none() && def.external.is_none() && def.kind != Kind::Intermediate && !(self.prune_unbound && first[t] == usize::MAX) { owned_index[t] = Some(i); i += 1; }
             }
             for t in 0..self.tensors.len() {
                 if let Some((r, _)) = self.tensors[t].view { owned_index[t] = owned_index[r as usize]; }

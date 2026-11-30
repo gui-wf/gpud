@@ -21,30 +21,30 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #include "common.glsl"
 
-layout(local_size_x_id = 0) in;               // = SG * SGM * SGN
-layout(constant_id = 1) const uint SG = 32;
-layout(constant_id = 2) const uint WM = 2;
-layout(constant_id = 3) const uint WN = 2;
-layout(constant_id = 4) const uint SGM = 2;
-layout(constant_id = 5) const uint SGN = 2;
+layout(local_size_x_id = 0) in;               // = SG * SGM * SGN //@tile
+layout(constant_id = 1) const uint SG = 32; //@tile
+layout(constant_id = 2) const uint WM = 2; //@tile
+layout(constant_id = 3) const uint WN = 2; //@tile
+layout(constant_id = 4) const uint SGM = 2; //@tile
+layout(constant_id = 5) const uint SGN = 2; //@tile
 layout(constant_id = 6) const uint ACT = 0;
 layout(constant_id = 7) const bool HAS_BIAS = false;
 layout(constant_id = 8) const bool HAS_RES = false;
 layout(constant_id = 9) const bool RES_FIRST = false;
 layout(constant_id = 10) const bool OUT_F32 = false;
 layout(constant_id = 11) const bool RES_F32 = false;
-layout(constant_id = 12) const uint KSTEPS = 2;   // 16-wide k tiles per shared-memory stage
+layout(constant_id = 12) const uint KSTEPS = 2;   // 16-wide k tiles per shared-memory stage //@tile
 layout(constant_id = 13) const bool A_SPLIT = false;
 layout(constant_id = 14) const bool B_SPLIT = false;
 // DIRECT_C: accumulators are stored straight into C (f32, full tiles only: M % BM == 0 and N % BN == 0,
 // checked by the manifest) and the epilogue reads them back in place, so the 16 KiB sC staging is gone
 // and more workgroups fit in shared memory. The epilogue's arithmetic is unchanged.
-layout(constant_id = 15) const bool DIRECT_C = false;
+layout(constant_id = 15) const bool DIRECT_C = false; //@tile
 const bool SPLIT = A_SPLIT || B_SPLIT;
 // EPI8: the epilogue moves 8 adjacent columns per thread with 16-byte residual loads and C stores (f16 C
 // and residual only; N, ldc, ldr and the bound offsets multiples of 8 elements). Each element's epilogue
 // is the same function of the same operands, so the bits equal the scalar epilogue's (T0 checks).
-layout(constant_id = 16) const bool EPI8 = false;
+layout(constant_id = 16) const bool EPI8 = false; //@tile
 // A_CONV: implicit-GEMM convolution. A is not a row-major matrix but a channels-last map x[B, cH, cW, cCin]
 // (f16, cCin % 8 == 0); row gm + arow0 is the output pixel (b, y, x) of a cK x cK conv with stride cS and
 // padding cP, column k is (ky * cK + kx) * cCin + ci, and input rows at or past the batch's valid height

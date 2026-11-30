@@ -3,13 +3,17 @@
 // One subgroup per weight row; lane l owns k-chunks l, l + SG, ... in order, one accumulator per row, and
 // the lanes combine through a fixed xor butterfly. A row's bits depend on K and SG, never on R or on the
 // other rows. W_I8: weights are int8 with an f32 scale per output row (a separate Precision).
+// SG is the logical lane count (the Order). HW is the hardware subgroup the pipeline requires: HW == SG is
+// one subgroup per row; HW < SG runs the butterfly levels at offsets >= HW through shared memory with the
+// same pairing and the same operand order (so the bits equal the HW == SG ones); HW == 0 uses no subgroup
+// operation at all (devices that cannot require a subgroup size).
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
 
-layout(local_size_x_id = 0) in;               // = SG * rows of W per workgroup
-layout(constant_id = 1) const uint SG = 64;
+layout(local_size_x_id = 0) in;               // = SG * rows of W per workgroup //@tile
+layout(constant_id = 1) const uint SG = 64; //@order
 layout(constant_id = 2) const uint RMAX = 8;
 layout(constant_id = 3) const uint ACT = 0;
 layout(constant_id = 4) const bool HAS_BIAS = false;
@@ -20,6 +24,7 @@ layout(constant_id = 8) const bool RES_F32 = false;
 layout(constant_id = 9) const bool X_F32 = false;
 layout(constant_id = 10) const bool W_I8 = false;
 layout(constant_id = 11) const bool W_F32 = false;   // f32 weights, K % 4 == 0
+layout(constant_id = 12) const uint HW = 64; //@tile
 
 layout(std430, binding = 0) readonly buffer BufX16 { float16_t x16[]; };
 layout(std430, binding = 0) readonly buffer BufX32 { float x32[]; };
@@ -44,19 +49,25 @@ float xval(uint r, uint k) {
     return X_F32 ? x32[i] : float(x16[i]);
 }
 
+shared float red[gl_WorkGroupSize.x];
+
 float i8(uint word, uint byte) { return float(bitfieldExtract(int(word), int(byte * 8u), 8)); }
 
 void main() {
-    const uint lane = gl_SubgroupInvocationID;
+    const bool one_sg = HW == SG;
+    const uint lane = one_sg ? gl_SubgroupInvocationID : gl_LocalInvocationID.x % SG;
     const uint NPW = gl_WorkGroupSize.x / SG;
-    const uint n = gl_WorkGroupID.x * NPW + gl_SubgroupID;
-    if (n >= p.N) return;
+    const uint n = gl_WorkGroupID.x * NPW + (one_sg ? gl_SubgroupID : gl_LocalInvocationID.x / SG);
+    if (one_sg && n >= p.N) return;
+    // shared levels need every invocation at the barriers: inactive rows sum zeros and store nothing
+    const bool live = n < p.N;
+    const uint KA = live ? p.K : 0u;
 
     float acc[RMAX];
     [[unroll]] for (uint r = 0u; r < RMAX; ++r) acc[r] = 0.0;
 
     if (W_F32) {
-        const uint K4 = p.K / 4u;
+        const uint K4 = KA / 4u;
         for (uint c = lane; c < K4; c += SG) {
             vec4 wv = w4f[(n * p.K) / 4u + c];
             float wl[4] = float[4](wv.x, wv.y, wv.z, wv.w);
@@ -70,7 +81,7 @@ void main() {
         }
     } else if (W_I8) {
         // K % 16 == 0 (checked by the planner): 16 int8 weights per lane per step.
-        const uint K16 = p.K / 16u;
+        const uint K16 = KA / 16u;
         for (uint c = lane; c < K16; c += SG) {
             uvec4 q = w4[(n * p.K) / 16u + c];
             [[unroll]] for (uint r = 0u; r < RMAX; ++r) {
@@ -85,7 +96,7 @@ void main() {
             }
         }
     } else if (p.K % 8u == 0u) {
-        const uint K8 = p.K / 8u;
+        const uint K8 = KA / 8u;
         for (uint c = lane; c < K8; c += SG) {
             uvec4 wv = w4[(n * p.K) / 8u + c];
             vec2 w01 = unpackHalf2x16(wv.x), w23 = unpackHalf2x16(wv.y);
@@ -100,7 +111,7 @@ void main() {
             }
         }
     } else {
-        for (uint k = lane; k < p.K; k += SG) {
+        for (uint k = lane; k < KA; k += SG) {
             float wv = float(w16[n * p.K + k]);
             [[unroll]] for (uint r = 0u; r < RMAX; ++r) {
                 if (r < p.R) acc[r] = fma(xval(r, k), wv, acc[r]);
@@ -110,13 +121,24 @@ void main() {
 
     [[unroll]] for (uint r = 0u; r < RMAX; ++r) {
         precise float v = acc[r];
-        for (uint off = SG / 2u; off > 0u; off >>= 1u) v = v + subgroupShuffleXor(v, off);
+        for (uint off = SG / 2u; off > 0u; off >>= 1u) {
+            if (off >= HW) {
+                red[gl_LocalInvocationID.x] = v;
+                barrier();
+                float o = red[gl_LocalInvocationID.x ^ off];
+                barrier();
+                v = v + o;
+            } else {
+                v = v + subgroupShuffleXor(v, off);
+            }
+        }
         acc[r] = v;
     }
+    if (!live) return;
     const float scale = W_I8 ? wscale[n] : 1.0;
     const float bv = HAS_BIAS ? bias[n] : 0.0;
     [[unroll]] for (uint r = 0u; r < RMAX; ++r) {
-        if (r < p.R && lane == r % SG) {
+        if (live && r < p.R && lane == r % SG) {
             precise float s = W_I8 ? acc[r] * scale : acc[r];
             float rv = 0.0;
             if (HAS_RES) {

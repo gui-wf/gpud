@@ -19,16 +19,16 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
 
-layout(local_size_x_id = 0) in;
+layout(local_size_x_id = 0) in; //@tile
 layout(constant_id = 1) const uint D = 64;
-layout(constant_id = 2) const uint KC = 32;
+layout(constant_id = 2) const uint KC = 32; //@order
 layout(constant_id = 3) const bool OUT_F32 = false;
 layout(constant_id = 4) const bool HAS_KLEN = false;
-layout(constant_id = 5) const bool SGQ = false;
+layout(constant_id = 5) const bool SGQ = false; //@order
 layout(constant_id = 6) const bool QKV_F32 = false;
-layout(constant_id = 7) const bool CHUNK_ACC = false;
-layout(constant_id = 8) const uint SG = 64;
-layout(constant_id = 9) const uint LPQ = 0;   // SGQ lanes per query (0: the whole subgroup); a divisor of SG
+layout(constant_id = 7) const bool CHUNK_ACC = false; //@order
+layout(constant_id = 8) const uint SG = 64; //@order
+layout(constant_id = 9) const uint LPQ = 0;   // SGQ lanes per query (0: the whole subgroup); a divisor of SG //@order
 
 layout(std430, binding = 0) readonly buffer BufQ { float16_t q[]; };
 layout(std430, binding = 1) readonly buffer BufK { float16_t k[]; };

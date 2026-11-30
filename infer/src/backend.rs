@@ -38,7 +38,7 @@ impl Backend {
         lp(&mut h, precision.as_bytes());
         lp(&mut h, decode.as_bytes());
         let mut ps: Vec<(String, [u8; 32], Vec<(u32, u32)>, u32, [u8; 32])> = pipelines.iter()
-            .map(|p| (p.kernel.name().to_string(), p.kernel.spirv_hash(), p.spec.clone(), p.subgroup, p.binary_hash)).collect();
+            .map(|p| (p.kernel.name().to_string(), p.spirv_hash, p.spec.clone(), p.subgroup, p.binary_hash)).collect();
         ps.sort();
         ps.dedup();
         lp(&mut h, &(ps.len() as u64).to_le_bytes());

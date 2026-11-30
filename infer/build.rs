@@ -18,13 +18,17 @@ fn words(b: &[u8]) -> Vec<u32> { b.chunks(4).map(|c| u32::from_le_bytes([c[0], c
 /// no reassociation, no NaN/Inf/signed-zero assumptions anywhere in the module. Without it the
 /// driver may reassociate fma chains: a three-part Cody-Waite reduction was folded back into one
 /// f32 pi/2 (sin error 1.4e-6 at x = 50.46, T0 caught it). GLSL `precise` alone did not prevent it.
-fn patch_float_controls(spv_in: &[u32]) -> Vec<u32> {
+/// Flavors (one SPIR-V per kernel each, chosen by the device's float controls):
+/// 0 Strict (today's: RTE, denorm preserve, FPFastMathDefault none), 1 NoDenorm (Strict without
+/// DenormPreserve, for devices that cannot preserve denormals, e.g. lavapipe), 2 Portable (RTE only,
+/// glslang's NoContraction decorations kept, for devices without float_controls2).
+fn patch_float_controls(spv_in: &[u32], flavor: u32) -> Vec<u32> {
     // NoContraction (decoration 42) is subsumed by FPFastMathDefault and may not coexist with it
     let mut spv: Vec<u32> = spv_in[..5].to_vec();
     let mut j = 5;
     while j < spv_in.len() {
         let n = (spv_in[j] >> 16) as usize;
-        if !((spv_in[j] & 0xffff) == 71 && spv_in[j + 2] == 42) { spv.extend_from_slice(&spv_in[j..j + n]); }
+        if flavor == 2 || !((spv_in[j] & 0xffff) == 71 && spv_in[j + 2] == 42) { spv.extend_from_slice(&spv_in[j..j + n]); }
         j += n;
     }
     let spv = &spv[..];
@@ -54,15 +58,18 @@ fn patch_float_controls(spv_in: &[u32]) -> Vec<u32> {
     let mut bound = spv[3];
     let mut ins: Vec<(usize, Vec<u32>)> = Vec::new();
     let mut cap_ins = Vec::new();
-    for c in [4464u32, 4467, 6029] { if !caps.contains(&c) { cap_ins.extend([(2 << 16) | 17, c]); } }
-    // OpExtension "SPV_KHR_float_controls2"
-    let name = b"SPV_KHR_float_controls2";
-    let mut lit: Vec<u8> = name.to_vec();
-    lit.push(0);
-    while lit.len() % 4 != 0 { lit.push(0); }
-    let mut ext = vec![(((1 + lit.len() / 4) as u32) << 16) | 10];
-    ext.extend(lit.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
-    cap_ins.extend(ext);
+    let want: &[u32] = match flavor { 0 => &[4464, 4467, 6029], 1 => &[4467, 6029], _ => &[4467] };
+    for &c in want { if !caps.contains(&c) { cap_ins.extend([(2 << 16) | 17, c]); } }
+    if flavor < 2 {
+        // OpExtension "SPV_KHR_float_controls2"
+        let name = b"SPV_KHR_float_controls2";
+        let mut lit: Vec<u8> = name.to_vec();
+        lit.push(0);
+        while lit.len() % 4 != 0 { lit.push(0); }
+        let mut ext = vec![(((1 + lit.len() / 4) as u32) << 16) | 10];
+        ext.extend(lit.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        cap_ins.extend(ext);
+    }
     ins.push((last_cap, cap_ins));
     // the zero flags constant
     let zero = bound; bound += 1;
@@ -75,8 +82,9 @@ fn patch_float_controls(spv_in: &[u32]) -> Vec<u32> {
     }
     let mut mode_ins = Vec::new();
     for &(fid, w) in &floats {
-        for m in [4459u32, 4462] { mode_ins.extend([(4 << 16) | 16, entry, m, w]); }
-        mode_ins.extend([(5 << 16) | 331, entry, 6028, fid, zero]); // OpExecutionModeId
+        let modes: &[u32] = if flavor == 0 { &[4459, 4462] } else { &[4462] };
+        for &m in modes { mode_ins.extend([(4 << 16) | 16, entry, m, w]); }
+        if flavor < 2 { mode_ins.extend([(5 << 16) | 331, entry, 6028, fid, zero]); } // OpExecutionModeId
     }
     ins.push((last_mode, mode_ins));
     ins.sort_by_key(|x| x.0);
@@ -88,17 +96,18 @@ fn patch_float_controls(spv_in: &[u32]) -> Vec<u32> {
     out
 }
 
-struct SpecField { id: u32, ty: String, name: String, default: String }
+struct SpecField { id: u32, ty: String, name: String, default: String, axis: u8 }
 
 fn parse(src: &str) -> (Vec<SpecField>, u32, Vec<(String, String)>) {
     let mut spec = Vec::new();
     let mut bindings = 0u32;
     for line in src.lines() {
         let l = line.split("//").next().unwrap().trim();
+        let axis = if line.contains("//@order") { 1 } else if line.contains("//@tile") { 2 } else { 0 };
         if let Some(p) = l.find("local_size_x_id") {
             let rest = &l[p..];
             let id: u32 = rest.split('=').nth(1).unwrap().trim().trim_end_matches(|c: char| !c.is_ascii_digit()).split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap();
-            spec.push(SpecField { id, ty: "uint".into(), name: "WG_X".into(), default: "64".into() });
+            spec.push(SpecField { id, ty: "uint".into(), name: "WG_X".into(), default: "64".into(), axis });
         }
         if l.starts_with("layout(constant_id") {
             let id: u32 = l.split('=').nth(1).unwrap().trim().split(')').next().unwrap().trim().parse().unwrap();
@@ -107,7 +116,7 @@ fn parse(src: &str) -> (Vec<SpecField>, u32, Vec<(String, String)>) {
             let ty = it.next().unwrap().to_string();
             let name = it.next().unwrap().to_string();
             let default = after.split('=').nth(1).unwrap().split(';').next().unwrap().trim().to_string();
-            spec.push(SpecField { id, ty, name, default });
+            spec.push(SpecField { id, ty, name, default, axis });
         }
         if let Some(p) = l.find("binding = ") {
             let n: u32 = l[p + 10..].split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap();
@@ -154,25 +163,32 @@ fn main() {
     let mut arms_hash = String::new();
     let mut arms_bind = String::new();
     let mut arms_push = String::new();
+    let mut arms_axes = String::new();
     let mut structs = String::new();
     for n in &names {
         let src_path = kdir.join(format!("{n}.comp"));
         let spv_path = out.join(format!("{n}.raw.spv"));
         let st = Command::new(&glslang).args(["-V", "--target-env", "vulkan1.3"]).arg(format!("-I{}", kdir.display())).arg(&src_path).arg("-o").arg(&spv_path).output().expect("glslangValidator not found (use the repo gpu dev shell)");
         if !st.status.success() { panic!("glslang failed for {n}:\n{}{}", String::from_utf8_lossy(&st.stdout), String::from_utf8_lossy(&st.stderr)); }
-        let patched = patch_float_controls(&words(&fs::read(&spv_path).unwrap()));
-        let bytes: Vec<u8> = patched.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let fin = out.join(format!("{n}.spv"));
-        fs::write(&fin, &bytes).unwrap();
-        let v = Command::new("spirv-val").args(["--target-env", "vulkan1.3"]).arg(&fin).output().expect("spirv-val not found");
-        if !v.status.success() { panic!("spirv-val failed for {n}: {}{}", String::from_utf8_lossy(&v.stdout), String::from_utf8_lossy(&v.stderr)); }
-        let hash = blake3::hash(&bytes);
+        let raw = words(&fs::read(&spv_path).unwrap());
+        let mut hashes = Vec::new();
+        for fl in 0..3u32 {
+            let patched = patch_float_controls(&raw, fl);
+            let bytes: Vec<u8> = patched.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let fin = out.join(format!("{n}.f{fl}.spv"));
+            fs::write(&fin, &bytes).unwrap();
+            let v = Command::new("spirv-val").args(["--target-env", "vulkan1.3"]).arg(&fin).output().expect("spirv-val not found");
+            if !v.status.success() { panic!("spirv-val failed for {n} flavor {fl}: {}{}", String::from_utf8_lossy(&v.stdout), String::from_utf8_lossy(&v.stderr)); }
+            hashes.push(*blake3::hash(&bytes).as_bytes());
+        }
         let c = camel(n);
         let (spec, bindings, push) = parse(&fs::read_to_string(&src_path).unwrap());
         variants += &format!("    {c},\n");
         arms_name += &format!("            Kernel::{c} => \"{n}\",\n");
-        arms_spv += &format!("            Kernel::{c} => include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.spv\")),\n");
-        arms_hash += &format!("            Kernel::{c} => {:?},\n", hash.as_bytes());
+        arms_spv += &format!("            Kernel::{c} => [include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.f0.spv\")), include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.f1.spv\")), include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.f2.spv\"))],\n");
+        arms_hash += &format!("            Kernel::{c} => [{:?}, {:?}, {:?}],\n", hashes[0], hashes[1], hashes[2]);
+        let axes: Vec<String> = spec.iter().filter(|f| f.axis > 0).map(|f| format!("({}, {})", f.id, if f.axis == 1 { "Axis::Order" } else { "Axis::Tile" })).collect();
+        arms_axes += &format!("            Kernel::{c} => &[{}],\n", axes.join(", "));
         arms_bind += &format!("            Kernel::{c} => {bindings},\n");
         arms_push += &format!("            Kernel::{c} => {},\n", push.len() * 4);
         // Spec struct
@@ -190,9 +206,26 @@ fn main() {
             let v = match f.ty.as_str() { "bool" => format!("self.{} as u32", f.name), "float" => format!("self.{}.to_bits()", f.name), "int" => format!("self.{} as u32", f.name), _ => format!("self.{}", f.name) };
             structs += &format!("        ({}, {v}),\n", f.id);
         }
-        let sg = if spec.iter().any(|f| f.name == "SG") { "Some(self.SG)" } else { "None" };
+        let sg = if spec.iter().any(|f| f.name == "HW") { "if self.HW == 0 { None } else { Some(self.HW) }" } else if spec.iter().any(|f| f.name == "SG") { "Some(self.SG)" } else { "None" };
         let wg = if spec.iter().any(|f| f.name == "WG_X") { "Some(self.WG_X)" } else { "None" };
         structs += &format!("    ] }}\n    fn subgroup(&self) -> Option<u32> {{ {sg} }}\n    fn wg_x(&self) -> Option<u32> {{ {wg} }}\n}}\n");
+        structs += &format!("impl {c}Spec {{\n    /// The spec from (constant id, value) entries; ids not given keep their default.\n    pub fn from_entries(e: &[(u32, u32)]) -> Self {{ let mut s = Self::default(); for &(id, v) in e {{ match id {{\n");
+        for f in &spec {
+            let conv = match f.ty.as_str() { "bool" => "v != 0", "float" => "f32::from_bits(v)", "int" => "v as i32", _ => "v" };
+            structs += &format!("            {} => s.{} = {conv},\n", f.id, f.name);
+        }
+        structs += "            _ => {}\n        } } s }\n";
+        structs += &format!("    /// The semantic part (no //@order or //@tile constant): what a model states.\n    pub fn contract(&self) -> {c}Contract {{ {c}Contract {{ {} }} }}\n}}\n", spec.iter().filter(|f| f.axis == 0).map(|f| format!("{}: self.{}", f.name, f.name)).collect::<Vec<_>>().join(", "));
+        structs += &format!("/// The math of one {n} op: its spec constants that are neither //@order nor //@tile.\n#[allow(non_snake_case)]\n#[derive(Clone, Copy, Debug, PartialEq)]\npub struct {c}Contract {{\n");
+        for f in spec.iter().filter(|f| f.axis == 0) { structs += &format!("    pub {}: {},\n", f.name, rust_ty(&f.ty)); }
+        structs += "}\n";
+        structs += &format!("impl Default for {c}Contract {{ fn default() -> Self {{ {c}Spec::default().contract() }} }}\n");
+        structs += &format!("impl ContractT for {c}Contract {{\n    const KERNEL: Kernel = Kernel::{c};\n    fn entries(&self) -> Vec<(u32, u32)> {{ vec![");
+        for f in spec.iter().filter(|f| f.axis == 0) {
+            let v = match f.ty.as_str() { "bool" => format!("self.{} as u32", f.name), "float" => format!("self.{}.to_bits()", f.name), "int" => format!("self.{} as u32", f.name), _ => format!("self.{}", f.name) };
+            structs += &format!("({}, {v}), ", f.id);
+        }
+        structs += "] }\n}\n";
         structs += &format!("#[allow(non_snake_case)]\n#[repr(C)]\n#[derive(Clone, Copy, Debug, Default, PartialEq)]\npub struct {c}Push {{\n");
         for (t, nm) in &push { structs += &format!("    pub {nm}: {},\n", rust_ty(t)); }
         structs += "}\n";
@@ -203,11 +236,15 @@ fn main() {
     code += &format!("#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]\npub enum Kernel {{\n{variants}}}\n");
     code += &format!("impl Kernel {{\n    pub const ALL: &'static [Kernel] = &[{}];\n", names.iter().map(|n| format!("Kernel::{}", camel(n))).collect::<Vec<_>>().join(", "));
     code += &format!("    pub fn name(self) -> &'static str {{ match self {{\n{arms_name}        }} }}\n");
-    code += &format!("    pub fn spirv(self) -> &'static [u8] {{ match self {{\n{arms_spv}        }} }}\n");
-    code += &format!("    pub fn spirv_hash(self) -> [u8; 32] {{ match self {{\n{arms_hash}        }} }}\n");
+    code += &format!("    /// SPIR-V of one flavor (0 Strict, 1 NoDenorm, 2 Portable).\n    pub fn spirv_of(self, flavor: usize) -> &'static [u8] {{ (match self {{\n{arms_spv}        }})[flavor] }}\n");
+    code += &format!("    pub fn spirv_hash_of(self, flavor: usize) -> [u8; 32] {{ (match self {{\n{arms_hash}        }})[flavor] }}\n");
+    code += "    /// The Strict flavor (today's SPIR-V).\n    pub fn spirv(self) -> &'static [u8] { self.spirv_of(0) }\n    pub fn spirv_hash(self) -> [u8; 32] { self.spirv_hash_of(0) }\n";
+    code += &format!("    /// Device-choice constants by id: //@order (moves bits, chosen without rows) or //@tile (does not).\n    pub fn axes(self) -> &'static [(u32, Axis)] {{ match self {{\n{arms_axes}        }} }}\n");
     code += &format!("    pub fn bindings(self) -> u32 {{ match self {{\n{arms_bind}        }} }}\n");
     code += &format!("    pub fn push_size(self) -> u32 {{ match self {{\n{arms_push}        }} }}\n}}\n");
     code += "/// Typed specialization constants of one kernel.\npub trait SpecT { const KERNEL: Kernel; fn entries(&self) -> Vec<(u32, u32)>; fn subgroup(&self) -> Option<u32>; fn wg_x(&self) -> Option<u32>; }\n";
+    code += "/// Whether a device-choice constant decides bits (Order) or only speed (Tile).\n#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]\npub enum Axis { Order, Tile }\n";
+    code += "/// The semantic constants of one kernel (generated from the GLSL annotations).\npub trait ContractT { const KERNEL: Kernel; fn entries(&self) -> Vec<(u32, u32)>; }\n";
     code += "/// Typed push constants of one kernel.\npub trait PushT { const KERNEL: Kernel; fn bytes(&self) -> Vec<u8>; }\n";
     code += &structs;
     fs::write(out.join("kernels.rs"), code).unwrap();
