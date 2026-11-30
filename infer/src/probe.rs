@@ -140,6 +140,32 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     // K13 copy
     let to = s.out("probe.copy", 1024);
     ops::probe(&mut s.b, "k13", ProbeSpec { MODE: 1 }, 64, 1, Some(tw), to, 0)?;
+    // K16 sincnet: SINCPOOL (time-major), POOL3, INORM, LRELU
+    let (bb, c, t) = (2u32, 8u32, 30u32);
+    let tg = s.in32("sinc.g", ((bb - 1) * 20 + 3 * t) as usize * c as usize, 2.0);
+    let tst = s.inp("sinc.stats", [0.01f32, 0.3, -0.02, 0.5].iter().flat_map(|v| v.to_le_bytes()).collect());
+    let twn = s.inp("sinc.wn", [1.1f32, 0.05].iter().flat_map(|v| v.to_le_bytes()).collect());
+    let tsum = s.in32("sinc.s", c as usize, 1.0);
+    let to = s.out("sincnet.pool", (bb * c * t) as u64 * 4);
+    ops::sincnet(&mut s.b, "k16a", SincnetSpec { MODE: 0 }, SincnetPush { B: bb, C: c, Tout: t, i_sc: 1, i_st: c, o_sb: t * c, o_sc: 1, o_st: c, cs: 20, ..Default::default() }, tg, to, Some(tst), Some(twn), Some(tsum))?;
+    let tx = s.in32("sinc.x", (bb * 3 * t * c) as usize, 2.0);
+    let tgm = s.in32("sinc.gamma", c as usize, 1.0);
+    let tbt = s.in32("sinc.beta", c as usize, 0.5);
+    let tmj = SincnetPush { B: bb, C: c, Tin: 3 * t, Tout: t, i_sb: 3 * t * c, i_sc: 1, i_st: c, o_sb: t * c, o_sc: 1, o_st: c, eps: 1e-5, slope: 0.01, ..Default::default() };
+    let to = s.out("sincnet.pool3", (bb * c * t) as u64 * 4);
+    ops::sincnet(&mut s.b, "k16b", SincnetSpec { MODE: 1 }, tmj, tx, to, None, None, None)?;
+    let to = s.out("sincnet.inorm", (bb * 3 * t * c) as u64 * 4);
+    ops::sincnet(&mut s.b, "k16c", SincnetSpec { MODE: 2 }, SincnetPush { o_sb: 3 * t * c, ..tmj }, tx, to, None, Some(tgm), Some(tbt))?;
+    let to = s.out("sincnet.lrelu", (bb * 3 * t * c) as u64 * 4);
+    ops::sincnet(&mut s.b, "k16d", SincnetSpec { MODE: 3 }, SincnetPush { n: bb * 3 * t * c, slope: 0.01, ..Default::default() }, tx, to, None, None, None)?;
+    // K17 lstm_seq: 5 sequences (a partial group) of 6 steps, H 16
+    let (h, nb, st) = (16u32, 5u32, 6u32);
+    let tz = s.in32("lstmseq.z", (nb * st * 8 * h) as usize, 1.5);
+    let tw = s.in32("lstmseq.w", (2 * 4 * h * h) as usize, 0.25);
+    let th = s.in32("lstmseq.h", (2 * nb * h) as usize, 0.0);
+    let tc = s.in32("lstmseq.c", (2 * nb * h) as usize, 0.0);
+    let to = s.out("lstmseq.out", (nb * st * 2 * h) as u64 * 4);
+    ops::lstm_seq(&mut s.b, "k17", LstmSeqSpec { H: h, WG_X: 4 * h, SEQ: 4 }, LstmSeqPush { B: nb, T: st, ldz: 8 * h, ldo: 2 * h, s0: 0, ns: 0, init: 1 }, tz, tw, th, tc, to)?;
     Ok(s)
 }
 

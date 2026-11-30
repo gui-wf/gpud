@@ -1,0 +1,84 @@
+#version 460
+// K17 lstm_seq: a bidirectional LSTM layer's recurrence over steps [s0, s0 + ns), one workgroup per
+// (group of SEQ sequences, direction d), 4H threads: thread g owns gate row g, whose recurrent weights
+// sit in registers for the whole dispatch and serve the SEQ sequences (independent FMA chains). PyTorch
+// gate order (i, f, g, o); per sequence b:
+//   z[g] = Z[b * T + t, d * 4H + g] + sum over k = 0..H-1 in order of Whh[d, g, k] * h[k]   (fma chain)
+//   c' = f * c + i * g, h' = o * tanh(c')      (the K11 cell arithmetic)
+// t = s for d = 0 and T - 1 - s for d = 1. Z holds the input product with both biases (a K2 GEMM). h' goes
+// to Hout[b * T + t, d * H + j] (ldo); h and c persist across dispatches in state [d, b, H] (init = 1
+// starts from zeros). Sequences past B in the last group compute on zeros and store nothing. f32.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(constant_id = 0) const uint H = 128;
+layout(constant_id = 2) const uint SEQ = 8;
+layout(local_size_x_id = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufZ { float z[]; };
+layout(std430, binding = 1) readonly buffer BufW { vec4 whh[]; };
+layout(std430, binding = 2) buffer BufH { float hstate[]; };
+layout(std430, binding = 3) buffer BufC { float cstate[]; };
+layout(std430, binding = 4) writeonly buffer BufO { float hout[]; };
+
+layout(push_constant) uniform Push { uint B; uint T; uint ldz; uint ldo; uint s0; uint ns; uint init; } p;
+
+shared vec4 hs[SEQ * H / 4u];
+shared float zs[SEQ * 4u * H];
+
+void main() {
+    const uint g = gl_LocalInvocationID.x;
+    const uint b0 = gl_WorkGroupID.x * SEQ, d = gl_WorkGroupID.y;
+    const uint G4 = 4u * H;
+    // cell elements of this thread: e = g + i * 4H, i < SEQ / 4 (sequence e / H, unit e % H)
+    const uint NE = SEQ / 4u;
+    vec4 w[H / 4u];
+    const uint wb = (d * G4 + g) * (H / 4u);
+    [[unroll]] for (uint k = 0u; k < H / 4u; ++k) w[k] = whh[wb + k];
+    float c[NE];
+    [[unroll]] for (uint i = 0u; i < NE; ++i) {
+        const uint e = g + i * G4, q = e / H, j = e % H, b = b0 + q;
+        const bool live = b < p.B && p.init == 0u;
+        hs[e / 4u][e % 4u] = live ? hstate[(d * p.B + b) * H + j] : 0.0;
+        c[i] = live ? cstate[(d * p.B + b) * H + j] : 0.0;
+    }
+    barrier();
+    for (uint s = p.s0; s < p.s0 + p.ns; ++s) {
+        const uint t = d == 0u ? s : p.T - 1u - s;
+        float acc[SEQ];
+        [[unroll]] for (uint q = 0u; q < SEQ; ++q) acc[q] = b0 + q < p.B ? z[((b0 + q) * p.T + t) * p.ldz + d * G4 + g] : 0.0;
+        [[unroll]] for (uint k = 0u; k < H / 4u; ++k) {
+            const vec4 wk = w[k];
+            [[unroll]] for (uint q = 0u; q < SEQ; ++q) {
+                const vec4 hv = hs[q * (H / 4u) + k];
+                precise float a = acc[q];
+                a = fma(wk.x, hv.x, a);
+                a = fma(wk.y, hv.y, a);
+                a = fma(wk.z, hv.z, a);
+                a = fma(wk.w, hv.w, a);
+                acc[q] = a;
+            }
+        }
+        [[unroll]] for (uint q = 0u; q < SEQ; ++q) zs[q * G4 + g] = acc[q];
+        barrier();
+        [[unroll]] for (uint i = 0u; i < NE; ++i) {
+            const uint e = g + i * G4, q = e / H, j = e % H, b = b0 + q;
+            const uint zb = q * G4;
+            float ig = sigmoid_acc(zs[zb + j]);
+            float fg = sigmoid_acc(zs[zb + H + j]);
+            float gg = tanh_acc(zs[zb + 2u * H + j]);
+            float og = sigmoid_acc(zs[zb + 3u * H + j]);
+            precise float ig_gg = ig * gg;
+            precise float cn = fma(fg, c[i], ig_gg);
+            c[i] = cn;
+            precise float h = og * tanh_acc(cn);
+            hs[e / 4u][e % 4u] = h;
+            if (b < p.B) hout[(b * p.T + t) * p.ldo + d * H + j] = h;
+        }
+        barrier();
+    }
+    [[unroll]] for (uint i = 0u; i < NE; ++i) {
+        const uint e = g + i * G4, q = e / H, j = e % H, b = b0 + q;
+        if (b < p.B) { hstate[(d * p.B + b) * H + j] = hs[e / 4u][e % 4u]; cstate[(d * p.B + b) * H + j] = c[i]; }
+    }
+}

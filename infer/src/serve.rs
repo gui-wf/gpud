@@ -5,7 +5,7 @@
 //! (16 kHz mono) on requests and f32 LE vectors on embedding replies. The first frame of a connection
 //! is `{"op": "hello", "version": 1}`; another version is refused, not guessed.
 //!
-//! Requests (`op`): transcribe, align, diarize, embed_speakers, embed_text (work, tagged with the
+//! Requests (`op`): transcribe, align, diarize, embed_speakers, embed_text, vad (work, tagged with the
 //! caller's `job`), status, cancel, pause, resume. A work request is answered by `part` frames in
 //! order (transcribe: one per window as it finishes), then one `done` frame carrying the `Backend`
 //! stamp that decided the bits and the request's `cost` {cpu_s, gpu_s}; or one `error` frame of kind
@@ -30,7 +30,7 @@
 //! not depend on the batch). Models idle for `idle_s` are evicted; with nothing loaded and no
 //! connection for `exit_s` the process exits (socket activation starts it again).
 
-use crate::models::{align, granite, nemotron, parakeet, resnet293, wav2vec2 as w2v, whisper};
+use crate::models::{align, granite, nemotron, parakeet, pyannote, resnet293, wav2vec2 as w2v, whisper};
 use crate::vk::{Device, DeviceOptions};
 use crate::{blob, probe, Error};
 use serde_json::{json, Value};
@@ -50,6 +50,8 @@ pub const W2V: &str = "wav2vec2-xlsr-53-pt";
 pub const RESNET: &str = "resnet293";
 pub const NEMOTRON: &str = "nemotron-3-diarization";
 pub const GRANITE: &str = "granite-embedding-107m";
+/// whisperx's VAD: the pyannote segmentation model (whisperx/assets/pytorch_model.bin) plus its cut.
+pub const VAD: &str = "pyannote-segmentation-vad";
 /// Frames larger than this are refused (an hour of audio is 230 MB).
 const MAX_FRAME: usize = 1 << 30;
 /// Pause before a request whose run met the slice ceiling is retried.
@@ -76,10 +78,12 @@ pub struct ModelPaths {
     pub parakeet_tokenizer: Option<PathBuf>,
     /// granite-embedding-107m: the spirivia-embed model dir (model.onnx, tokenizer.json).
     pub granite_dir: Option<PathBuf>,
+    /// whisperx's VAD checkpoint (whisperx/assets/pytorch_model.bin, a torch.save zip).
+    pub vad_checkpoint: Option<PathBuf>,
 }
 
 /// The config keys of `ModelPaths`, in its order.
-pub const MODEL_KEYS: [&str; 8] = ["whisper_dir", "w2v_checkpoint", "w2v_vocab", "resnet_onnx", "nemotron_checkpoint", "parakeet_checkpoint", "parakeet_tokenizer", "granite_dir"];
+pub const MODEL_KEYS: [&str; 9] = ["whisper_dir", "w2v_checkpoint", "w2v_vocab", "resnet_onnx", "nemotron_checkpoint", "parakeet_checkpoint", "parakeet_tokenizer", "granite_dir", "vad_checkpoint"];
 
 #[derive(Clone, Debug)]
 pub struct ServeConfig {
@@ -193,7 +197,7 @@ impl ServeConfig {
         c.models = ModelPaths {
             whisper_dir: mp("whisper_dir"), w2v_checkpoint: mp("w2v_checkpoint"), w2v_vocab: mp("w2v_vocab"),
             resnet_onnx: mp("resnet_onnx"), nemotron_checkpoint: mp("nemotron_checkpoint"), parakeet_checkpoint: mp("parakeet_checkpoint"),
-            parakeet_tokenizer: mp("parakeet_tokenizer"), granite_dir: mp("granite_dir"),
+            parakeet_tokenizer: mp("parakeet_tokenizer"), granite_dir: mp("granite_dir"), vad_checkpoint: mp("vad_checkpoint"),
         };
         Ok(c)
     }
@@ -294,11 +298,12 @@ enum Work {
     Diarize { audio: Arc<Vec<f32>> },
     EmbedSpeakers { audio: Arc<Vec<f32>>, spans: Vec<(usize, usize)> },
     EmbedText { texts: Vec<String> },
+    Vad { audio: Arc<Vec<f32>> },
 }
 
 impl Work {
     fn model(&self) -> &str {
-        match self { Work::Transcribe { model, .. } => model, Work::Align { .. } => W2V, Work::Diarize { .. } => NEMOTRON, Work::EmbedSpeakers { .. } => RESNET, Work::EmbedText { .. } => GRANITE }
+        match self { Work::Transcribe { model, .. } => model, Work::Align { .. } => W2V, Work::Diarize { .. } => NEMOTRON, Work::EmbedSpeakers { .. } => RESNET, Work::EmbedText { .. } => GRANITE, Work::Vad { .. } => VAD }
     }
 }
 
@@ -365,6 +370,7 @@ fn parse_work(j: &Value, bin: &[u8]) -> Result<Work, String> {
             Ok(Work::Align { audio: a, segs, spans })
         }
         "diarize" => Ok(Work::Diarize { audio: audio() }),
+        "vad" => Ok(Work::Vad { audio: audio() }),
         "embed_speakers" => { let a = audio(); let spans = pairs(&j["spans"], "spans", a.len())?; Ok(Work::EmbedSpeakers { audio: a, spans }) }
         "embed_text" => Ok(Work::EmbedText { texts: j["texts"].as_array().ok_or("texts: a list of strings")?.iter().map(|t| t.as_str().map(str::to_string).ok_or("texts: strings")).collect::<Result<_, _>>()? }),
         other => Err(format!("unknown op {other}")),
@@ -404,6 +410,7 @@ enum Loaded {
     Resnet(Box<resnet293::Resnet293>),
     Nemotron(Box<nemotron::Nemotron>),
     Granite(Box<granite::Granite>),
+    Vad(Box<pyannote::Vad>),
 }
 
 impl Loaded {
@@ -415,6 +422,7 @@ impl Loaded {
             Loaded::Resnet(m) => m.free(dev),
             Loaded::Nemotron(m) => m.free(dev),
             Loaded::Granite(m) => m.free(dev),
+            Loaded::Vad(m) => m.free(dev),
         }
     }
     fn gpu_s(&self) -> f64 {
@@ -425,6 +433,7 @@ impl Loaded {
             Loaded::Resnet(m) => m.gpu_s,
             Loaded::Nemotron(m) => m.gpu_s,
             Loaded::Granite(m) => m.gpu_s,
+            Loaded::Vad(m) => m.gpu_s,
         }
     }
 }
@@ -449,11 +458,13 @@ enum Item {
     Spans { req: u64, first: usize, audio: Arc<Vec<f32>>, spans: Vec<(usize, usize)> },
     File { req: u64, audio: Arc<Vec<f32>> },
     Texts { req: u64, texts: Vec<String> },
+    /// One batch of VAD chunks [c0, c0 + batch) of a record; the last one also cuts the windows.
+    VadBatch { req: u64, audio: Arc<Vec<f32>>, c0: u64 },
 }
 
 impl Item {
     fn req(&self) -> u64 {
-        match self { Item::Window { req, .. } | Item::AlignAll { req, .. } | Item::Spans { req, .. } | Item::File { req, .. } | Item::Texts { req, .. } => *req }
+        match self { Item::Window { req, .. } | Item::AlignAll { req, .. } | Item::Spans { req, .. } | Item::File { req, .. } | Item::Texts { req, .. } | Item::VadBatch { req, .. } => *req }
     }
 }
 
@@ -483,9 +494,11 @@ struct DeviceState {
     diar: Vec<Option<DiarRun>>,
     rr: usize,
     lost: bool,
+    /// VAD chunk scores gathered so far, per request (batches run in queue order)
+    vad_acc: HashMap<u64, Vec<f32>>,
 }
 
-const MODELS: [&str; 6] = [WHISPER, W2V, NEMOTRON, RESNET, PARAKEET, GRANITE];
+const MODELS: [&str; 7] = [WHISPER, W2V, NEMOTRON, RESNET, PARAKEET, GRANITE, VAD];
 
 /// ESTIMATED resident MiB of a model (weights blob + its programs' arenas at the default buckets),
 /// used to decide whether a load fits before it is attempted; the real figure comes from the memory
@@ -508,6 +521,8 @@ fn load_estimate_mb(cfg: &ServeConfig, model: &str) -> u64 {
         NEMOTRON => size(&m.nemotron_checkpoint) + 500,
         PARAKEET => size(&m.parakeet_checkpoint) + 800,
         GRANITE => size(&m.granite_dir.as_ref().map(|d| d.join("model.onnx"))) + 200,
+        // blob 6 MB; one 32-chunk program (arena about 150 MiB, MEASURED by Program::arena_bytes)
+        VAD => size(&m.vad_checkpoint) + 200,
         _ => 0,
     }
 }
@@ -533,6 +548,7 @@ fn source(model: &str, m: &ModelPaths) -> Result<(&'static str, Vec<PathBuf>, &'
         NEMOTRON => ("nemotron", vec![need(&m.nemotron_checkpoint, "nemotron_checkpoint")?], "nemotron-3-diarization f16hi+lo+f32 v1"),
         PARAKEET => ("parakeet", vec![need(&m.parakeet_checkpoint, "parakeet_checkpoint")?], "parakeet-tdt-0.6b-v3 f16hi+lo+f32 v1"),
         GRANITE => ("granite", vec![need(&m.granite_dir, "granite_dir")?.join("model.onnx")], granite::PACK_OPTIONS),
+        VAD => ("pyannote-vad", vec![need(&m.vad_checkpoint, "vad_checkpoint")?], pyannote::PACK_OPTIONS),
         other => return Err(Error::Input(format!("unknown model {other}"))),
     })
 }
@@ -549,6 +565,7 @@ pub fn model_blob(cfg: &ServeConfig, model: &str) -> Result<PathBuf, Error> {
         NEMOTRON => nemotron::pack(&s, out).map(drop),
         PARAKEET => parakeet::pack(&s, out).map(drop),
         GRANITE => granite::pack_onnx(&s, out).map(drop),
+        VAD => pyannote::pack(&s, out).map(drop),
         _ => unreachable!(),
     })
 }
@@ -557,6 +574,7 @@ impl DeviceState {
     fn fail_req(&mut self, req: u64, f: Fail) {
         if let Some(r) = self.reqs.remove(&req) { let _ = r.tx.send(Reply::Fail(f)); }
         for q in self.queues.values_mut() { q.retain(|i| i.req() != req); }
+        self.vad_acc.remove(&req);
         if let Some(w) = self.wrun.as_mut() {
             let tags: Vec<u64> = w.tags.iter().filter(|(_, v)| v.0 == req).map(|(k, _)| *k).collect();
             let set: HashSet<u64> = tags.iter().copied().collect();
@@ -651,6 +669,7 @@ impl DeviceState {
                 let w = granite::Weights::load(dev, &b, granite::Precision::F32)?;
                 Loaded::Granite(Box::new(granite::Granite::new(w, granite::tokenizer(&need(&m.granite_dir, "granite_dir")?)?, granite::SLICE_MS)))
             }
+            VAD => { let b = blob::Blob::open(&bp)?; Loaded::Vad(Box::new(pyannote::Vad::load(dev, &b)?)) }
             other => return Err(Error::Input(format!("unknown model {other}"))),
         };
         eprintln!("spirivia-gpud: loaded {model} in {:.1} s", t0.elapsed().as_secs_f64());
@@ -687,6 +706,14 @@ impl DeviceState {
                 (0, n)
             }
             Work::EmbedText { texts } => { items.push(Item::Texts { req, texts }); (0, 0) }
+            Work::Vad { audio } => {
+                let total = pyannote::Vad::total_chunks(audio.len());
+                let per = match self.loaded.get(VAD) { Some(Loaded::Vad(m)) => m.batch() as u64, _ => pyannote::BATCH as u64 };
+                let mut c0 = 0;
+                while c0 < total { items.push(Item::VadBatch { req, audio: audio.clone(), c0 }); c0 += per; }
+                self.vad_acc.insert(req, Vec::new());
+                (0, 0)
+            }
         };
         let left = items.len();
         let r = Req { job, tx, cost: Cost { cpu_s: conn_cpu, gpu_s: 0.0 }, left, of, model: model.clone(), bin: vec![Vec::new(); acc_n], extra: Value::Null };
@@ -723,6 +750,7 @@ impl DeviceState {
             Some(Loaded::Resnet(m)) => m.backend(&self.dev).stamp(),
             Some(Loaded::Nemotron(m)) => m.backend(&self.dev).stamp(),
             Some(Loaded::Granite(m)) => m.backend(&self.dev).stamp(),
+            Some(Loaded::Vad(m)) => m.backend().stamp(),
             None => String::new(),
         }
     }
@@ -980,6 +1008,17 @@ impl DeviceState {
                     q.extra = json!({"texts": v.len(), "dim": v.first().map(Vec::len).unwrap_or(0)});
                 }
             }
+            (Loaded::Vad(m), Item::VadBatch { audio, c0, .. }) => {
+                let s = m.batch_scores(&mut self.dev, &audio, c0)?;
+                let total = pyannote::Vad::total_chunks(audio.len());
+                let acc = self.vad_acc.entry(req).or_default();
+                acc.extend(s);
+                if acc.len() as u64 == total * pyannote::FRAMES as u64 {
+                    let acc = self.vad_acc.remove(&req).unwrap_or_default();
+                    let w = pyannote::windows_of(audio.len(), &acc);
+                    extra = Some(json!({"windows": w.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(), "chunks": total}));
+                }
+            }
             _ => return Err(Error::Input(format!("{model}: item of another model"))),
         }
         let l = self.loaded.get(model).unwrap();
@@ -1024,7 +1063,7 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
         }
         Err(e) => { eprintln!("spirivia-gpud: probe: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx); }
     }
-    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false };
+    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new() };
     st.publish();
     let mut last_house = Instant::now();
     loop {
@@ -1160,7 +1199,7 @@ fn handle(mut s: UnixStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> std
 /// Each model's one plan (precision, decoder kernel): part of the identity.
 pub fn plans() -> Value {
     json!({WHISPER: format!("f16 dec={}", whisper::DEFAULT_DEC.name()), PARAKEET: parakeet::Precision::F32FmaTree.name(), W2V: w2v::Precision::F32Split.name(),
-        RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name()})
+        RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name(), VAD: pyannote::PRECISION})
 }
 
 /// The socket systemd passed (LISTEN_PID/LISTEN_FDS, fd 3), if any.

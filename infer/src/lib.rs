@@ -15,6 +15,7 @@ pub mod ops;
 pub mod plan;
 pub mod probe;
 pub mod serve;
+pub mod torchzip;
 pub mod client;
 pub mod vk;
 

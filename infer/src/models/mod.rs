@@ -6,6 +6,7 @@ pub mod resnet293;
 pub mod nemotron;
 pub mod parakeet;
 pub mod granite;
+pub mod pyannote;
 
 use crate::Error;
 
