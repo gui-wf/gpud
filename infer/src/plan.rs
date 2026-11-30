@@ -194,9 +194,10 @@ impl Builder {
     }
 
     /// A tuner builder: the same tensors (externals become owned, contents undefined), no ops, and
-    /// only tensors an op binds are allocated.
+    /// only tensors an op binds are allocated. Intermediates become inputs: the earlier ops that write
+    /// them in the real program are not in the shadow, so the lifetime check would refuse them.
     pub(crate) fn shadow(&self) -> Builder {
-        let tensors = self.tensors.iter().map(|t| TensorDef { external: None, kind: if t.kind == Kind::Weight || t.external.is_some() { Kind::Input } else { t.kind }, ..t.clone() }).collect();
+        let tensors = self.tensors.iter().map(|t| TensorDef { external: None, kind: if matches!(t.kind, Kind::Weight | Kind::Intermediate) || t.external.is_some() { Kind::Input } else { t.kind }, ..t.clone() }).collect();
         Builder { tensors, rates: self.rates, prune_unbound: true, ..Builder::default() }
     }
 
@@ -462,7 +463,8 @@ impl Program {
         // a CPU device (lavapipe) compiles each pipeline at its first dispatch and its timestamps
         // include that (100-200 ms for one gemv): warm up once, unchecked (there is no display GPU
         // to protect), so the ceiling applies to execution
-        if dev.caps().vendor == crate::caps::Vendor::Cpu { self.run_unchecked(dev)?; }
+        let cpu = dev.caps().vendor == crate::caps::Vendor::Cpu;
+        if cpu { self.run_unchecked(dev)?; }
         let st = self.run(dev)?;
         let per = st.slices_s.clone();
         let mut slices = Vec::new();
@@ -470,7 +472,9 @@ impl Program {
         let mut acc = 0.0;
         for (i, t) in per.iter().enumerate() {
             let ms = t * 1e3;
-            if acc > 0.0 && acc + ms > slice_ms { slices.push(start..i); start = i; acc = 0.0; }
+            // CPU devices: per-op times do not add up inside one submission (lavapipe ran 1.8 ms ops
+            // packed to a 16 ms budget in 79 ms), so every op keeps its own submission there
+            if acc > 0.0 && (cpu || acc + ms > slice_ms) { slices.push(start..i); start = i; acc = 0.0; }
             acc += ms;
         }
         if start < n { slices.push(start..n); }

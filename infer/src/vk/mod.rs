@@ -743,7 +743,7 @@ impl Device {
         let fill = self.pipeline_for(&ProbeSpec { MODE: 2 })?;
         let read = self.pipeline_for(&ProbeSpec { MODE: 0 })?;
         let n4 = (bytes / 16) as u32;
-        let groups = 1024u32;
+        let groups = n4.div_ceil(256).clamp(1, 1024); // 1024 from 16 MiB up, fewer below (CPU devices pay per workgroup)
         let iters = n4.div_ceil(groups * 256);
         let fp = ProbePush { n4, iters, value: 0x3c003c00 }.bytes();
         let all = |b: &Buffer| (b.buf, 0u64, b.bytes);
@@ -751,11 +751,14 @@ impl Device {
         let rec = self.record(&steps)?;
         let t = self.run(&rec)?;
         self.free_recording(rec);
-        if t * 1e3 > crate::plan::HARD_SLICE_MS { return Err(Error::SliceBudget(format!("probe fill took {:.1} ms", t * 1e3))); }
+        // a CPU device compiles at first dispatch and times it: its first fill is the warm-up
+        let cpu = self.facts.caps.vendor == crate::caps::Vendor::Cpu;
+        if !cpu && t * 1e3 > crate::plan::HARD_SLICE_MS { return Err(Error::SliceBudget(format!("probe fill took {:.1} ms", t * 1e3))); }
         let rp = ProbePush { n4, iters, value: 0 }.bytes();
         let steps = vec![Step::Dispatch { pipeline: read, buffers: vec![all(&src), all(&out)], push: rp, groups: [groups, 1, 1] }];
         let rec = self.record(&steps)?;
         let mut best = f64::MAX;
+        if cpu { self.run(&rec)?; }
         for _ in 0..rounds.max(1) {
             let t = self.run(&rec)?;
             if t * 1e3 > crate::plan::HARD_SLICE_MS { self.free_recording(rec); return Err(Error::SliceBudget(format!("probe read took {:.1} ms", t * 1e3))); }
