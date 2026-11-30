@@ -11,6 +11,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
+#include "store_f16.glsl"
 
 layout(local_size_x_id = 0) in;               // = SG * rows of W per workgroup //@tile
 layout(constant_id = 1) const uint SG = 64; //@order
@@ -147,7 +148,7 @@ void main() {
             }
             float y = epilogue(s, p.alpha, HAS_BIAS, bv, HAS_RES, rv, ACT, RES_FIRST);
             uint yi = r * p.ldy + n;
-            if (OUT_F32) y32[yi] = y; else y16[yi] = float16_t(y);
+            if (OUT_F32) y32[yi] = y; else y16[yi] = store_f16(y);
         }
     }
 }

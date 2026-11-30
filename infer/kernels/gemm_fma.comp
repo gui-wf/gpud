@@ -5,6 +5,7 @@
 // contiguous K-tile runs, and the parts are added in order. The order is a function of K and PARTS only.
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
+#include "store_f16.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(constant_id = 0) const uint TM = 4; //@tile
@@ -127,7 +128,7 @@ void main() {
             }
             float y = epilogue(tot[i * TN + j], p.alpha, HAS_BIAS, bv, HAS_RES, rv, ACT, RES_FIRST);
             uint ci = z * p.sc + gm * p.ldc + gn;
-            if (OUT_F32) c32[ci] = y; else c16[ci] = float16_t(y);
+            if (OUT_F32) c32[ci] = y; else c16[ci] = store_f16(y);
         }
     }
 }
