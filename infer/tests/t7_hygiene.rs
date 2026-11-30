@@ -53,3 +53,80 @@ fn sync_validation_catches_a_missing_barrier() {
     prog.free(&mut dev);
     assert!(m.iter().any(|s| s.contains("READ_AFTER_WRITE hazard")), "expected a sync hazard, got {m:?}");
 }
+
+/// Device-choice constant names per kernel (the //@order and //@tile annotations) and contract names.
+fn kernel_fields() -> (std::collections::BTreeSet<String>, std::collections::BTreeMap<String, std::collections::BTreeSet<String>>) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+    let (mut choice, mut contract) = (std::collections::BTreeSet::new(), std::collections::BTreeMap::new());
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().map(|x| x != "comp").unwrap_or(true) { continue; }
+        let stem = p.file_stem().unwrap().to_string_lossy().to_string();
+        let camel: String = stem.split('_').map(|w| { let mut c = w.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() }).collect();
+        let set: &mut std::collections::BTreeSet<String> = contract.entry(format!("{camel}Contract")).or_default();
+        for line in std::fs::read_to_string(&p).unwrap().lines() {
+            let code = line.split("//").next().unwrap();
+            let name = if code.contains("local_size_x_id") { Some("WG_X".to_string()) }
+                else if code.trim_start().starts_with("layout(constant_id") { code.split("const ").nth(1).and_then(|r| r.split_whitespace().nth(1)).map(str::to_string) } else { None };
+            let Some(name) = name else { continue };
+            if line.contains("//@order") || line.contains("//@tile") { choice.insert(name); } else { set.insert(name); }
+        }
+    }
+    (choice, contract)
+}
+
+/// Every way a model source names a device choice: a `*Spec {` literal, `forced::`, a device-choice
+/// field outside a contract that has a field of that name, or an env knob for one.
+fn violations(src: &str) -> Vec<String> {
+    let (choice, contract) = kernel_fields();
+    let code: String = src.lines().map(|l| l.split("//").next().unwrap()).collect::<Vec<_>>().join("\n");
+    let mut v = Vec::new();
+    let bytes = code.as_bytes();
+    let ident_before = |i: usize| -> String { let s = &code[..i]; let t = s.trim_end(); t[t.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map(|x| x + 1).unwrap_or(0)..].to_string() };
+    for (i, _) in code.match_indices('{') {
+        let id = ident_before(i);
+        if id.ends_with("Spec") && id.len() > 4 { v.push(format!("names a spec: {id} {{")); }
+    }
+    if code.contains("forced::") { v.push("calls ops::forced (spec level)".into()); }
+    for name in &choice {
+        for (i, _) in code.match_indices(name.as_str()) {
+            let after = &code[i + name.len()..];
+            let bound = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !bound || !after.starts_with(':') || after.starts_with("::") { continue; }
+            // the enclosing literal: the nearest unmatched '{'
+            let mut depth = 0i32;
+            let mut j = i;
+            let open = loop {
+                if j == 0 { break None; }
+                j -= 1;
+                match bytes[j] { b'}' => depth += 1, b'{' if depth == 0 => break Some(j), b'{' => depth -= 1, _ => {} }
+            };
+            let owner = open.map(ident_before).unwrap_or_default();
+            if !contract.get(&owner).map(|s| s.contains(name)).unwrap_or(false) { v.push(format!("names device choice {name} in {owner}")); }
+        }
+    }
+    v
+}
+
+/// T7 hygiene: models state contracts; the device's schedule makes every device choice.
+#[test]
+fn models_name_no_device_choice() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models");
+    let mut bad = Vec::new();
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let p = e.unwrap().path();
+        for x in violations(&std::fs::read_to_string(&p).unwrap()) { bad.push(format!("{}: {x}", p.file_name().unwrap().to_string_lossy())); }
+    }
+    assert!(bad.is_empty(), "models name device choices:\n{}", bad.join("\n"));
+}
+
+/// Mutation control: each kind of violation is caught, and a contract's own fields are not.
+#[test]
+fn hygiene_scan_catches_device_choices() {
+    assert!(violations("let s = GemvRowsSpec { RMAX: 8, ..Default::default() };").iter().any(|x| x.contains("spec")));
+    assert!(violations("ops::forced::norm(b, l, s, p, x, y, None, None)").iter().any(|x| x.contains("forced")));
+    assert!(violations("let c = NormContract { WG_X: 256, MODE: 0 };").iter().any(|x| x.contains("WG_X")));
+    assert!(violations("let t = Tile { SGM: 4 };").iter().any(|x| x.contains("SGM")));
+    assert!(violations("let c = LstmSeqContract { H, WG_X: 4 * H };").is_empty(), "lstm_seq's WG_X is its contract (4H)");
+    assert!(violations("let c = AttnCachedContract { D: 64, MAXCH: 16, OUT_F32: false };").is_empty());
+}
