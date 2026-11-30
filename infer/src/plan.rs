@@ -191,6 +191,27 @@ impl Builder {
 
     pub fn ops(&self) -> &[OpDef] { &self.ops }
 
+    /// T6 op identity: with `SPIRIVIA_DUMP_OPS=<file>` set, `finish` appends one line per op (label,
+    /// kernel, SPIR-V hash, spec entries, required and read-back subgroup, ISA hash, push bytes, grid,
+    /// bindings as tensor name, kind, size, offset, length, access, and the estimate) after a `P` line
+    /// per program. Two builds whose dumps agree record the same programs, so they produce the same bits.
+    fn dump_ops(&self, path: &std::path::Path, pipes: &[Pipeline]) -> Result<(), Error> {
+        use std::fmt::Write as _;
+        let hex = |b: &[u8]| b.iter().fold(String::new(), |mut s, x| { let _ = write!(s, "{x:02x}"); s });
+        let mut out = format!("P {}\n", self.ops.len());
+        for (op, p) in self.ops.iter().zip(pipes) {
+            let binds: Vec<String> = op.binds.iter().map(|b| {
+                let t = &self.tensors[b.t as usize];
+                format!("{}:{}:{:?}:{}:{}:{}:{}{}", b.binding, t.name, t.kind, t.bytes, b.off, b.len, if b.read { "r" } else { "" }, if b.write { "w" } else { "" })
+            }).collect();
+            let _ = writeln!(out, "O {}|{}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{}|{:016x}", op.label, op.kernel.name(), hex(&op.kernel.spirv_hash()), op.entries, op.subgroup,
+                p.subgroup, hex(&p.binary_hash), hex(&op.push), op.groups, binds.join(","), op.est_s.to_bits());
+        }
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        std::io::Write::write_all(&mut f, out.as_bytes())?;
+        Ok(())
+    }
+
     /// Lay out, check, create pipelines, record (one op per slice until `calibrate`).
     pub fn finish(self, dev: &mut Device) -> Result<Program, Error> {
         let n_ops = self.ops.len();
@@ -258,6 +279,7 @@ impl Builder {
         let view_off: Vec<u64> = self.tensors.iter().map(|d| d.view.map(|v| v.1).unwrap_or(0)).collect();
         let mut pipes = Vec::with_capacity(n_ops);
         for op in &self.ops { pipes.push(dev.pipeline(op.kernel, &op.entries, op.subgroup)?); }
+        if let Some(path) = std::env::var_os("SPIRIVIA_DUMP_OPS") { self.dump_ops(std::path::Path::new(&path), &pipes)?; }
         // resolved byte ranges per op binding
         let mut resolved: Vec<Vec<(u32, BufRef, u64, u64, bool, bool)>> = Vec::with_capacity(n_ops);
         for op in &self.ops {
