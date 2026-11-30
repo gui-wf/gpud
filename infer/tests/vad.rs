@@ -163,7 +163,7 @@ fn check(name: &str, gpu: &[f32], refv: &[f64], bound: &[f64]) -> f64 {
 
 struct Run { b: Builder, inputs: Vec<(T, Vec<u8>)>, outputs: Vec<(T, u64)> }
 impl Run {
-    fn new() -> Run { Run { b: Builder::new(), inputs: vec![], outputs: vec![] } }
+    fn new(dev: &Device) -> Run { Run { b: Builder::new().aligned_for(dev), inputs: vec![], outputs: vec![] } }
     fn input(&mut self, name: &str, data: Vec<u8>) -> T { let t = self.b.tensor(name, Kind::Input, data.len() as u64); self.inputs.push((t, data)); t }
     fn output(&mut self, name: &str, bytes: u64) -> T { let t = self.b.tensor(name, Kind::Output, bytes); self.outputs.push((t, bytes)); t }
     /// Calibrate, then write the inputs again (a program that updates state in place must start from
@@ -192,7 +192,7 @@ fn t0_k16_sincnet_modes() {
         let stats: Vec<f32> = (0..bb).flat_map(|_| [(r.sym(0.1)) as f32, (0.05 + r.unif()) as f32]).collect();
         let wn = [(1.0 + r.sym(0.5)) as f32, r.sym(0.2) as f32];
         let s: Vec<f32> = (0..c).map(|_| r.sym(2.0) as f32).collect();
-        let mut run = Run::new();
+        let mut run = Run::new(&dev);
         let (tg, ts, tw, tsum) = (run.input("g", f32s(&g)), run.input("stats", f32s(&stats)), run.input("wn", f32s(&wn)), run.input("s", f32s(&s)));
         let to = run.output("o", (bb * c * tout * 4) as u64);
         let (isc, ist) = if tm { (1, c) } else { (frames, 1) };
@@ -212,7 +212,7 @@ fn t0_k16_sincnet_modes() {
     let x: Vec<f32> = (0..bb * tin * c).map(|_| (r.normal() * 2.0 + 0.5) as f32).collect();
     let gam: Vec<f32> = (0..c).map(|_| (1.0 + r.sym(0.3)) as f32).collect();
     let bet: Vec<f32> = (0..c).map(|_| r.sym(0.4) as f32).collect();
-    let mut run = Run::new();
+    let mut run = Run::new(&dev);
     let (tx, tgam, tbet) = (run.input("x", f32s(&x)), run.input("g", f32s(&gam)), run.input("b", f32s(&bet)));
     let (tpo, tno, tlo) = (run.output("pool", (bb * tp * c * 4) as u64), run.output("norm", (bb * tin * c * 4) as u64), run.output("lrelu", (bb * tin * c * 4) as u64));
     let tmp = |t: usize| SincnetPush { B: bb as u32, C: c as u32, i_sb: (tin * c) as u32, i_sc: 1, i_st: c as u32, o_sb: (t * c) as u32, o_sc: 1, o_st: c as u32, eps: 1e-5, slope: 0.01, ..Default::default() };
@@ -252,7 +252,7 @@ fn t0_k17_lstm_seq() {
         let h0: Vec<f32> = (0..2 * bb * hb).map(|_| if init == 1 { 0.0 } else { r.sym(0.9) as f32 }).collect();
         let c0: Vec<f32> = (0..2 * bb * hb).map(|_| if init == 1 { 0.0 } else { r.normal() as f32 }).collect();
         let tt = t;
-        let mut run = Run::new();
+        let mut run = Run::new(&dev);
         let (tz, tw) = (run.input("z", f32s(&z)), run.input("w", f32s(&w)));
         // the state tensors are read and written: inputs the program also writes
         let th = run.input("h", f32s(&h0));

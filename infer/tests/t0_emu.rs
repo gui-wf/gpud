@@ -2,22 +2,23 @@
 //! under the device's float environment (Strict: denormals preserved; NoDenorm/Portable: flushed).
 //! Also: tilings under one order are bit-equal, and emu under a different order must NOT match (the
 //! mutation control: the comparison can fail).
-//! `SPIRIVIA_EMU_ENV=preserve|flush` overrides the environment the flavor implies.
+//! The environment is `Caps::float_env` (the flavor's denormal mode, the fma behaviour probed at open);
+//! `SPIRIVIA_EMU_ENV=preserve|flush` and `SPIRIVIA_EMU_FMA=fused|split` override it.
 mod common;
 use common::*;
-use spirivia_infer::caps::Flavor;
 use spirivia_infer::emu::{self, FloatEnv, Vals, Weights};
 use spirivia_infer::ops::{self, GemmKernel};
 use spirivia_infer::plan::{Builder, Kind};
 use spirivia_infer::vk::*;
 
 fn env_of(dev: &Device) -> FloatEnv {
-    match std::env::var("SPIRIVIA_EMU_ENV").as_deref() {
-        Ok("preserve") => return FloatEnv::PRESERVE,
-        Ok("flush") => return FloatEnv::FLUSH,
-        _ => {}
-    }
-    if dev.caps().flavor == Flavor::Strict { FloatEnv::PRESERVE } else { FloatEnv::FLUSH }
+    let e = dev.caps().float_env();
+    let e = match std::env::var("SPIRIVIA_EMU_ENV").as_deref() {
+        Ok("preserve") => FloatEnv::PRESERVE.with_fma(e.fma),
+        Ok("flush") => FloatEnv::FLUSH.with_fma(e.fma),
+        _ => e,
+    };
+    match std::env::var("SPIRIVIA_EMU_FMA").as_deref() { Ok("split") => e.with_fma(emu::Fma::Split), Ok("fused") => e.with_fma(emu::Fma::Fused), _ => e }
 }
 
 fn h16(v: &[f32]) -> Vec<u16> { v.iter().map(|x| spirivia_infer::f16_bits(*x)).collect() }
@@ -41,7 +42,7 @@ fn compare(what: &str, dev: &[u8], es: usize, env: FloatEnv, emu_of: impl Fn(Flo
     let e = emu_of(env);
     let d = diff(dev, &e, es);
     if !d.is_empty() {
-        let other = if env.denorm == emu::Denorm::Preserve { FloatEnv::FLUSH } else { FloatEnv::PRESERVE };
+        let other = if env.denorm == emu::Denorm::Preserve { FloatEnv::FLUSH } else { FloatEnv::PRESERVE }.with_fma(env.fma);
         let o = diff(dev, &emu_of(other), es).len();
         let ex: Vec<String> = d.iter().take(4).map(|&i| format!("[{i}] dev {} emu {}", show(dev, i, es), show(&e, i, es))).collect();
         eprintln!("MISMATCH {what}: {} of {} elements ({:?} env); other env: {o}; {}", d.len(), dev.len() / es, env.denorm, ex.join("; "));
@@ -89,7 +90,7 @@ fn gv_dev(dev: &mut Device, c: &GvCase, d: &GvData, sg: u32, hw: u32, wg: u32) -
     let wsz = match c.w { Wk::F16 => 2, Wk::F32 => 4, Wk::I8 => 1 };
     let ey = if c.out32 { 4 } else { 2 };
     let er = if c.res32 { 4 } else { 2 };
-    let mut b = Builder::new();
+    let mut b = Builder::new().aligned_for(&dev);
     let tx = b.tensor("x", Kind::Input, r * k * ex);
     let tw = b.tensor("w", Kind::Weight, n * k * wsz);
     let ty = b.tensor("y", Kind::Output, r * n * ey);
@@ -181,6 +182,50 @@ fn gemv_rows_bytes_equal_emu() {
     assert_eq!(mut_caught, mut_tried, "emu under another SG matched the device");
 }
 
+/// The f16 store of the Exact kernels is RTE on every f32 value, ties included: gemv_rows passes each
+/// value through unchanged (x = e0, w row n = (v_n, 0, 0, 0), so y_n = v_n exactly) and stores it as
+/// f16. Values: every f32 exponent from below the f16 subnormals to past the f16 overflow, with the 13
+/// dropped mantissa bits at, just below and just above the tie, for even and odd kept bits, both signs;
+/// the f16 overflow boundary, zeros, infinities and a NaN.
+#[test]
+#[ignore]
+fn f16_store_is_rte_on_ties() {
+    let mut dev = open();
+    let env = env_of(&dev);
+    let mut v: Vec<f32> = Vec::new();
+    for e in 100u32..=145 {
+        for hi in [0u32, 0x2000, 0x4000, 0x2aa000, 0x7fe000] {
+            for lo in [0u32, 0xfff, 0x1000, 0x1001, 0x1fff, 0x0800, 0x1800] {
+                for s in [0u32, 0x8000_0000] { v.push(f32::from_bits(s | (e << 23) | hi | lo)); }
+            }
+        }
+    }
+    v.extend([65504.0f32, 65519.996, 65520.0, 65536.0, -65520.0, 0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::from_bits(1), f32::MIN_POSITIVE]);
+    let n = v.len();
+    let mut w = vec![0f32; n * 4];
+    for (i, x) in v.iter().enumerate() { w[i * 4] = *x; }
+    let x = [1.0f32, 0.0, 0.0, 0.0];
+    let mut b = Builder::new().aligned_for(&dev);
+    let tx = b.tensor("x", Kind::Input, 16);
+    let tw = b.tensor("w", Kind::Weight, (n * 16) as u64);
+    let ty = b.tensor("y", Kind::Output, (n * 2) as u64);
+    let s = GemvRowsSpec { WG_X: 64, SG: 4, HW: 0, RMAX: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, X_F32: true, W_I8: false, W_F32: true };
+    let p = GemvRowsPush { R: 1, N: n as u32, K: 4, ldx: 4, ldy: n as u32, ldr: 0, alpha: 1.0 };
+    ops::forced::gemv(&mut b, "store", s, p, tx, tw, ty, None, None, None).unwrap();
+    let (prog, _) = build_run(&mut dev, b, |d, p| { p.write(d, tx, 0, &f32s(&x)).unwrap(); p.write(d, tw, 0, &f32s(&w)).unwrap(); });
+    let y = prog.read(&mut dev, ty, 0, (n * 2) as u64).unwrap();
+    prog.free(&mut dev);
+    let cfg = emu::GemvCfg { sg: 4, act: 0, res_first: false, out_f32: false, r: 1, n: n as u32, k: 4, ldx: 4, ldy: n as u32, ldr: 0, alpha: 1.0 };
+    let bad = compare("f16 store", &y, 2, env, |e| emu::gemv(&e, &cfg, Vals::F32(&x), Weights::F32(&w), None, None).unwrap());
+    // the values reach the store unchanged, so emu's bytes are RTE conversions of the values themselves
+    // (-0 reaches the store as +0: the butterfly adds the other lanes' +0 to it)
+    let direct: Vec<u8> = v.iter().flat_map(|x| env.to_f16(if env.denorm == emu::Denorm::Flush && x.is_subnormal() { 0.0 } else { *x + 0.0 }).to_le_bytes()).collect();
+    assert!(diff(&y, &direct, 2).is_empty(), "device f16 store differs from RTE of the stored values");
+    eprintln!("f16 store: {n} values, {bad} mismatched");
+    assert_no_validation_messages(&dev);
+    assert_eq!(bad, 0, "f16 store differs from emu");
+}
+
 // ---------------------------------------------------------------------------------------- gemm_fma
 
 #[derive(Clone, Copy, Debug)]
@@ -216,7 +261,7 @@ fn gm_emu(env: FloatEnv, c: &GmCase, d: &GmData, parts: u32, gt: u32) -> Vec<u8>
 fn gm_dev(dev: &mut Device, c: &GmCase, d: &GmData, parts: u32, gt: u32, tm: u32, tn: u32) -> Vec<u8> {
     let (m, n, k, z) = (c.m as u64, c.n as u64, c.k as u64, c.z as u64);
     let ey = if c.out32 { 4 } else { 2 };
-    let mut b = Builder::new();
+    let mut b = Builder::new().aligned_for(&dev);
     let ta = b.tensor("a", Kind::Input, z * m * k * if c.a32 { 4 } else { 2 });
     let tw = b.tensor("w", Kind::Weight, z * n * k * if c.b32 { 4 } else { 2 });
     let tc = b.tensor("c", Kind::Output, z * m * n * ey);
@@ -277,6 +322,15 @@ fn gemm_fma_bytes_equal_emu() {
                     None => first = Some((what, y)),
                     Some((w0, y0)) => assert!(diff(y0, &y, es).is_empty(), "tilings differ under one order: {w0} vs {what}"),
                 }
+            }
+            // fma mutation control: f32 x f32 products round under a split fma, so emu under the other
+            // fma behaviour must not reproduce the device
+            if c.a32 && c.b32 && c.out32 && !c.tiny {
+                let other = if env.fma == emu::Fma::Fused { emu::Fma::Split } else { emu::Fma::Fused };
+                let (_, y0) = first.as_ref().unwrap();
+                mut_tried += 1;
+                if !diff(y0, &gm_emu(env.with_fma(other), c, &d, parts, gt), es).is_empty() { mut_caught += 1; }
+                else { eprintln!("MUTATION NOT CAUGHT: case {ci} ({parts},{gt}) vs emu fma {other:?}"); }
             }
             if c.out32 && c.k >= 256 {
                 let (_, y0) = first.unwrap();

@@ -7,6 +7,7 @@ use spirivia_infer::ops::{self, GemmKernel};
 use spirivia_infer::plan::{Builder, Kind};
 use spirivia_infer::vk::*;
 use spirivia_infer::blob;
+use spirivia_infer::caps::Flavor;
 
 /// Worst |gpu - ref| / bound; panics (naming the element) above 1.
 fn check(name: &str, gpu: &[f32], refv: &[f64], bound: &[f64]) -> f64 { check_x(name, gpu, refv, bound, None) }
@@ -81,15 +82,28 @@ fn own_math_functions() {
     for op in 0u32..=10 {
         let x = unary_inputs(op);
         let n = x.len() as u32;
-        let mut b = Builder::new();
+        let mut b = Builder::new().aligned_for(&dev);
         let a = b.tensor("x", Kind::Input, n as u64 * 4);
         let y = b.tensor("y", Kind::Output, n as u64 * 4);
         ops::forced::eltwise(&mut b, "unary", EltwiseSpec { OP: op, IN_F32: true, OUT_F32: true }, EltwisePush { n, ..Default::default() }, a, None, y).unwrap();
         let (p, _) = build_run(&mut dev, b, |d, p| p.write(d, a, 0, &f32s(&x)).unwrap());
         let g = as_f32(&p.read(&mut dev, y, 0, n as u64 * 4).unwrap());
         // the reference is evaluated at the f32 input and rounded to f32 (subnormal results flush
-        // where f32 cannot hold them, which is what the device must produce)
-        let r: Vec<f64> = x.iter().map(|v| (unary_ref(op, *v as f64) as f32) as f64).collect();
+        // where f32 cannot hold them, which is what the device must produce). A device that does not
+        // preserve denormals (Caps flavor) may read a denormal operand of an arithmetic op as a zero of
+        // its sign and flush a denormal arithmetic result to one, while moves (a function returning its
+        // input unchanged) keep them: its reference is whichever of the input and output flushes the
+        // device's result is nearest to, under the same bound.
+        let flush = dev.caps().flavor != Flavor::Strict;
+        let ftz = |v: f32| if v.is_subnormal() { f32::copysign(0.0, v) } else { v };
+        let r: Vec<f64> = x.iter().zip(&g).map(|(v, gv)| {
+            let exact = unary_ref(op, *v as f64) as f32;
+            if !flush || exact.is_nan() { return exact as f64; }
+            let daz = unary_ref(op, ftz(*v) as f64) as f32;
+            let cands = [exact, ftz(exact), daz, ftz(daz)];
+            let near = |c: &f32| if c.to_bits() == gv.to_bits() || *c == *gv { 0.0 } else { (*c as f64 - *gv as f64).abs() };
+            *cands.iter().min_by(|a, b| near(a).total_cmp(&near(b))).unwrap() as f64
+        }).collect();
         let bd: Vec<f64> = x.iter().zip(&r).map(|(v, y)| unary_bound(op, *v as f64, *y) + o::ulp32(*y) * 0.5).collect();
         check_x(&format!("fn{op}"), &g, &r, &bd, Some(&x));
         // signed zero preserved for the odd functions at -0
@@ -105,7 +119,7 @@ struct GemmCase { m: usize, n: usize, k: usize, batch: usize, act: u32, bias: bo
 #[allow(clippy::too_many_arguments)]
 fn run_gemm(dev: &mut spirivia_infer::vk::Device, kern: GemmKernel, c: &GemmCase, a: &[f32], w: &[f32], bias: &[f32], res: &[f32], tiled: bool, out_f32: bool) -> Vec<f32> {
     let (m, n, k, z) = (c.m, c.n, c.k, c.batch);
-    let mut b = Builder::new();
+    let mut b = Builder::new().aligned_for(&dev);
     let ta = b.tensor("a", Kind::Input, (z * m * k * 2) as u64);
     let wbytes = if tiled { blob::tile16(n, k, &blob::to_f16(w)).len() * 2 } else { z * n * k * 2 };
     let tw = b.tensor("w", Kind::Weight, wbytes as u64);
@@ -184,6 +198,7 @@ fn k2_gemm_fma_against_oracle() {
 #[test]
 fn k1_gemm_wmma_against_oracle_rowmajor_and_tiled() {
     let mut dev = open();
+    if !dev.caps().has_k1() { eprintln!("SKIP: no 16x16x16 f16 cooperative matrix on this device (Caps.mma {:?})", dev.caps().mma); return; }
     let cases = [
         GemmCase { m: 37, n: 45, k: 200, batch: 1, act: o::ACT_NONE, bias: false, res: false, res_first: false, alpha: 1.0 },
         GemmCase { m: 128, n: 96, k: 384, batch: 1, act: o::ACT_GELU_ERF, bias: true, res: true, res_first: false, alpha: 1.0 },
@@ -215,7 +230,7 @@ fn k1_gemm_wmma_against_oracle_rowmajor_and_tiled() {
             for (wm, wn) in [(4u32, 4u32), (2, 4), (4, 2)] {
                 let sp = wmma_spec_t(c, parts, false, true, wm, wn);
                 if ops::forced::wmma_shared_bytes(&sp) > ops::SHARED_MAX {
-                    let mut b = Builder::new();
+                    let mut b = Builder::new().aligned_for(&dev);
                     let t = b.tensor("x", Kind::Input, 1 << 20);
                     let p = GemmFmaPush { M: 16, N: 16, K: 16, lda: 16, ldb: 16, ldc: 16, ldr: 16, ..Default::default() };
                     assert!(ops::forced::gemm(&mut b, "big", GemmKernel::Wmma(sp), p, 1, t, t, t, None, None).is_err(), "over-shared tile must be refused");
@@ -237,7 +252,9 @@ fn gemm_and_gemv_rows_are_batch_invariant() {
     let mut dev = open();
     let big = GemmCase { m: 40, n: 64, k: 256, batch: 1, act: o::ACT_GELU_ERF, bias: true, res: false, res_first: false, alpha: 1.0 };
     let (a, w, bias, res) = gemm_inputs(&big, 77, false);
-    for kern in [GemmKernel::Fma(fma_spec(&big, 2, false)), GemmKernel::Wmma(wmma_spec(&big, 2, false, false))] {
+    let mut kerns = vec![GemmKernel::Fma(fma_spec(&big, 2, false))];
+    if dev.caps().has_k1() { kerns.push(GemmKernel::Wmma(wmma_spec(&big, 2, false, false))); } else { eprintln!("K1 skipped: no 16x16x16 f16 cooperative matrix"); }
+    for kern in kerns {
         let full = run_gemm(&mut dev, kern, &big, &a, &w, &bias, &res, false, false);
         for (r0, m) in [(0usize, 1usize), (17, 3), (39, 1), (8, 16)] {
             let c = GemmCase { m, ..big };
@@ -263,12 +280,14 @@ fn gemm_and_gemv_rows_are_batch_invariant() {
 }
 
 fn run_gemv(dev: &mut spirivia_infer::vk::Device, rows: usize, n: usize, k: usize, x: &[f32], w: &[f32], i8w: bool, rmax: u32) -> Vec<f32> {
-    let mut b = Builder::new();
+    let mut b = Builder::new().aligned_for(&dev);
     let tx = b.tensor("x", Kind::Input, (rows * k * 2) as u64);
     let tw = b.tensor("w", Kind::Weight, (n * k * if i8w { 1 } else { 2 }) as u64);
     let ty = b.tensor("y", Kind::Output, (rows * n * 4) as u64);
     let ts = i8w.then(|| b.tensor("scale", Kind::Weight, (n * 4) as u64));
-    let s = GemvRowsSpec { W_F32: false, WG_X: 128, SG: 64, HW: 64, RMAX: rmax, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: i8w };
+    // 64 logical lanes (the order); the hardware realization the device can run (same bits)
+    let hw = if dev.caps().can_require(64) { 64 } else { 0 };
+    let s = GemvRowsSpec { W_F32: false, WG_X: 128, SG: 64, HW: hw, RMAX: rmax, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: i8w };
     let p = GemvRowsPush { R: rows as u32, N: n as u32, K: k as u32, ldx: k as u32, ldy: n as u32, ldr: 0, alpha: 1.0 };
     ops::forced::gemv(&mut b, "gemv", s, p, tx, tw, ty, None, None, ts).unwrap();
     let (q, sc) = blob::quant_i8_rows(n, k, w);
@@ -336,9 +355,10 @@ fn gemm_split_dispatches_equal_unsplit_columns() {
     let big = GemmCase { m: 8, n: 51866, k: 1280, batch: 1, act: o::ACT_NONE, bias: true, res: false, res_first: false, alpha: 1.0 };
     let (a, w, bias, res) = gemm_inputs(&big, 123, false);
     let blk = GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 1, SGN: 4, ACT: 0, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: false, A_CONV: false });
-    for kern in [blk, GemmKernel::Fma(fma_spec(&big, 1, false))] {
+    let kerns = if dev.caps().has_k1() { vec![blk, GemmKernel::Fma(fma_spec(&big, 1, false))] } else { eprintln!("K1 skipped: no 16x16x16 f16 cooperative matrix"); vec![GemmKernel::Fma(fma_spec(&big, 1, false))] };
+    for kern in kerns {
         // the plan must have split it
-        let mut b = Builder::new();
+        let mut b = Builder::new().aligned_for(&dev);
         let t = b.tensor("x", Kind::Input, 256 << 20);
         let p = GemmFmaPush { M: 8, N: 51866, K: 1280, lda: 1280, ldb: 1280, ldc: 51866, ldr: 0, alpha: 1.0, ..Default::default() };
         ops::forced::gemm(&mut b, "probe", kern, p, 1, t, t, t, Some(t), None).unwrap();

@@ -155,7 +155,7 @@ fn tile_sweep() {
             if wn * sgn * 16 > n.max(32) { continue; }
             let s = GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: 3, HAS_BIAS: true, HAS_RES: res, RES_FIRST: true, OUT_F32: false, RES_F32: false, KSTEPS: ks, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: true, A_CONV: false };
             if ops::forced::blk_shared_bytes(&s) > ops::SHARED_MAX { continue; }
-            let mut b = Builder::new();
+            let mut b = Builder::new().aligned_for(&dev);
             let a = b.tensor("a", Kind::Weight, (mm * k * 2) as u64);
             let w = b.tensor("w", Kind::Weight, (n * k * 2) as u64);
             let bi = b.tensor("bias", Kind::Weight, n as u64 * 4);

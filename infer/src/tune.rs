@@ -36,7 +36,7 @@ fn time_candidate(dev: &mut Device, b: &Builder, realize: &Realize, s: &Schedule
 
 fn gemm_once(dev: &mut Device, size: u32) -> Result<f64, crate::Error> {
     let (m, n, k) = (size, size, size);
-    let mut b = Builder::new();
+    let mut b = Builder::new().aligned_for(dev);
     let a = b.tensor("a", crate::plan::Kind::Input, (m * k * 2) as u64);
     let w = b.tensor("w", crate::plan::Kind::Input, (n * k * 2) as u64);
     let c = b.tensor("c", crate::plan::Kind::Output, (m * n * 2) as u64);

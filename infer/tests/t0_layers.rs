@@ -29,7 +29,7 @@ fn bits_eq(name: &str, a: &[f32], b: &[f32]) {
 /// One-op (or few-op) program runner: inputs written, outputs read back as raw bytes.
 struct Run { b: Builder, inputs: Vec<(T, Vec<u8>)>, outputs: Vec<(T, u64)> }
 impl Run {
-    fn new() -> Run { Run { b: Builder::new(), inputs: vec![], outputs: vec![] } }
+    fn new(dev: &Device) -> Run { Run { b: Builder::new().aligned_for(dev), inputs: vec![], outputs: vec![] } }
     fn input(&mut self, name: &str, data: Vec<u8>) -> T { let t = self.b.tensor(name, Kind::Input, data.len() as u64); self.inputs.push((t, data)); t }
     fn output(&mut self, name: &str, bytes: u64) -> T { let t = self.b.tensor(name, Kind::Output, bytes); self.outputs.push((t, bytes)); t }
     fn go(self, dev: &mut Device) -> Vec<Vec<u8>> {
@@ -53,7 +53,7 @@ fn k4_norm_modes() {
         let na = if mode == 1 { rows } else { w };
         let g: Vec<f32> = (0..na).map(|_| (1.0 + r.sym(0.3)) as f32).collect();
         let bt: Vec<f32> = (0..na).map(|_| r.sym(0.2) as f32).collect();
-        let mut run = Run::new();
+        let mut run = Run::new(&dev);
         let tx = run.input("x", if in32 { f32s(&x) } else { f16s(&x) });
         let tg = (mode < 2).then(|| run.input("g", f32s(&g)));
         let tb = (mode < 2).then(|| run.input("b", f32s(&bt)));
@@ -75,7 +75,7 @@ fn rand16(r: &mut Rng, n: usize, s: f64) -> Vec<f32> { rf16(&(0..n).map(|_| (r.n
 /// q/k/v laid out [b, t, h, d].
 #[allow(clippy::too_many_arguments)]
 fn bidir(dev: &mut Device, bsz: usize, h: usize, tq: usize, tk: usize, d: usize, q: &[f32], k: &[f32], v: &[f32], klen: Option<&[u32]>, scale: f32, chunk: bool) -> Vec<f32> {
-    let mut run = Run::new();
+    let mut run = Run::new(&dev);
     let tqt = run.input("q", f16s(q));
     let tkt = run.input("k", f16s(k));
     let tvt = run.input("v", f16s(v));
@@ -142,14 +142,16 @@ fn k5b_attn_relpos_full_and_windowed() {
     let vb: Vec<f32> = (0..h * d).map(|_| r.sym(0.3) as f32).collect();
     let klen = 31u32;
     for win in [0u32, 5] {
-        let mut run = Run::new();
+        let mut run = Run::new(&dev);
         let (tq_, tk_, tv_, tp_) = (run.input("q", f16s(&q)), run.input("k", f16s(&k)), run.input("v", f16s(&v)), run.input("p", f16s(&pe)));
         let (tu, tvb, tl) = (run.input("u", f32s(&u)), run.input("vb", f32s(&vb)), run.input("klen", u32s(&[klen])));
         let to = run.output("o", (t * h * d * 4) as u64);
         let hd = (h * d) as u32;
         let p = AttnRelposPush { T: t as u32, q_st: hd, q_sh: d as u32, q_sb: 0, k_st: hd, k_sh: d as u32, k_sb: 0, v_st: hd, v_sh: d as u32, v_sb: 0,
             o_st: hd, o_sh: d as u32, o_sb: 0, p_st: hd, p_sh: d as u32, P0: t as i32 - 1, PI: -1, PJ: 1, WIN: win, scale: 0.125, Q0: 0, H0: 0, C0: 0, CN: 0, NH: 0 };
-        ops::forced::attn_relpos(&mut run.b, "relpos", AttnRelposSpec { WG_X: 64, D: d as u32, KC: 32, OUT_F32: true, HAS_KLEN: true, ..Default::default() }, p, 1, h as u32, npos as u32,
+        // thread per query: the subgroup it requires is not used; 64 where the device can require it
+        let sg = if dev.caps().can_require(64) { 64 } else { dev.caps().sg_default };
+        ops::forced::attn_relpos(&mut run.b, "relpos", AttnRelposSpec { WG_X: 64, D: d as u32, KC: 32, OUT_F32: true, HAS_KLEN: true, SG: sg, ..Default::default() }, p, 1, h as u32, npos as u32,
             tq_, tk_, tv_, tp_, to, tu, tvb, Some(tl)).unwrap();
         let g = as_f32(&run.go(&mut dev)[0]);
         let mut rv = vec![0.0; g.len()];
@@ -179,7 +181,7 @@ fn k5b_attn_relpos_full_and_windowed() {
 
 #[allow(clippy::too_many_arguments)]
 fn cached(dev: &mut Device, rows: usize, slots: usize, ctx: usize, h: usize, d: usize, q: &[f32], kc: &[f32], vc: &[f32], len: &[u32], ind: &[u32]) -> Vec<f32> {
-    let mut run = Run::new();
+    let mut run = Run::new(&dev);
     let (tq, tk, tv) = (run.input("q", f16s(q)), run.input("kc", f16s(kc)), run.input("vc", f16s(vc)));
     let (tl, ti) = (run.input("len", u32s(len)), run.input("ind", u32s(ind)));
     let to = run.output("o", (rows * h * d * 4) as u64);
@@ -232,7 +234,7 @@ fn k5d_attn_cross_windows() {
     let kc = rand16(&mut r, wins * tk * h * d, 1.0);
     let vc = rand16(&mut r, wins * tk * h * d, 1.0);
     let win = [1u32, 0, 1];
-    let mut run = Run::new();
+    let mut run = Run::new(&dev);
     let (tq, tkk, tv, tw) = (run.input("q", f16s(&q)), run.input("k", f16s(&kc)), run.input("v", f16s(&vc)), run.input("win", u32s(&win)));
     let to = run.output("o", (rows * h * d * 4) as u64);
     let p = AttnCrossPush { H: h as u32, Tk: tk as u32, q_st: (h * d) as u32, o_st: (h * d) as u32, scale: 0.125 };
@@ -271,7 +273,7 @@ fn k6_conv1d_direct_grouped_depthwise_and_im2col() {
         let w = rand16(&mut r, cout * cig * ks, 0.3);
         let bv: Vec<f32> = (0..cout).map(|_| r.sym(0.2) as f32).collect();
         let tout = ((t as i64 + 2 * pd as i64 - ((ks - 1) * dil) as i64 - 1) / s as i64 + 1) as usize;
-        let mut run = Run::new();
+        let mut run = Run::new(&dev);
         let (tx, tw) = (run.input("x", f16s(&x)), run.input("w", f16s(&w)));
         let tb = bias.then(|| run.input("b", f32s(&bv)));
         let to = run.output("o", (bsz * cout * tout * 4) as u64);
@@ -291,7 +293,7 @@ fn k6_conv1d_direct_grouped_depthwise_and_im2col() {
         } } }
         check(&format!("k6 direct ks{ks} s{s} g{g}"), &gout, &rv, &bd);
         // im2col: exact relayout
-        let mut run = Run::new();
+        let mut run = Run::new(&dev);
         let tx = run.input("x", f16s(&x));
         let cols = cin * ks;
         let to = run.output("col", (bsz * tout * cols * 2) as u64);
@@ -320,7 +322,7 @@ fn k7_conv2d_direct_residual_and_im2col() {
         let w = rand16(&mut r, cout * cig * k * k, 0.3);
         let bv: Vec<f32> = (0..cout).map(|_| r.sym(0.2) as f32).collect();
         let rs = rand16(&mut r, bsz * cout * ho * wo, 1.0);
-        let mut run = Run::new();
+        let mut run = Run::new(&dev);
         let (tx, tw, tb) = (run.input("x", f16s(&x)), run.input("w", f16s(&w)), run.input("b", f32s(&bv)));
         let tr = res.then(|| run.input("r", f16s(&rs)));
         let n = bsz * cout * ho * wo;
@@ -346,7 +348,7 @@ fn k7_conv2d_direct_residual_and_im2col() {
             rv[i] = val; bd[i] = e + o::out32(val);
         } } } }
         check(&format!("k7 direct s{s} g{g} res{res}"), &gout, &rv, &bd);
-        let mut run = Run::new();
+        let mut run = Run::new(&dev);
         let tx = run.input("x", f16s(&x));
         let cols = cin * k * k;
         let to = run.output("col", (bsz * ho * wo * cols * 2) as u64);
@@ -364,7 +366,7 @@ fn k7_conv2d_direct_residual_and_im2col() {
 // ------------------------------------------------------------------------------------------------ K8
 
 fn feat(dev: &mut Device, s: FeaturesSpec, p: FeaturesPush, x: &[f32], aux: Option<&[f32]>, nout: usize) -> Vec<f32> {
-    let mut run = Run::new();
+    let mut run = Run::new(&dev);
     let tx = run.input("x", f32s(x));
     let ta = aux.map(|a| run.input("aux", f32s(a)));
     let to = run.output("o", (nout * 4) as u64);
@@ -505,7 +507,7 @@ fn k9_vocab_filters_logsoftmax_topk() {
         let l = if logit32 { l } else { rf16(&l) };
         let sup = [3u32, 17, 500, 20];
         let rp: [[u32; 4]; 4] = [[0, 0, ts as u32, 999], [0, 1, 0, 0], [1, 0, 950, 960], [0, 0, ts as u32, 999]];
-        let mut run = Run::new();
+        let mut run = Run::new(&dev);
         let tl = run.input("l", if logit32 { f32s(&l) } else { f16s(&l) });
         let tsup = run.input("sup", u32s(&sup));
         let trp = run.input("rp", u32s(&rp.concat()));
@@ -545,7 +547,7 @@ fn k9_vocab_filters_logsoftmax_topk() {
         for row in 0..rows { l[row * v + 220] = 30.0; l[row * v + 700] = 29.0; }
         let sup = [3u32];
         let rp: [[u32; 4]; 4] = [[0, 2, ts as u32, 999], [0, 0, ts as u32, 999], [0, 3, 0, 0], [0, 1, 0, 0]];
-        let mut run = Run::new();
+        let mut run = Run::new(&dev);
         let tl = run.input("l", f32s(&l));
         let tsup = run.input("sup", u32s(&sup));
         let trp = run.input("rp", u32s(&rp.concat()));
@@ -578,7 +580,7 @@ fn k10_gather_modes_bit_exact() {
     let ids: Vec<u32> = (0..rows).map(|i| (i * 7 % vocab) as u32).collect();
     let pp: Vec<u32> = (0..rows).map(|i| (i * 2 % ctx) as u32).collect();
     // EMBED + positional add (f32 add of two f16, rounded to f16 RTE)
-    let mut run = Run::new();
+    let mut run = Run::new(&dev);
     let (tt, ti, tp, tpos) = (run.input("table", f16s(&table)), run.input("ids", u32s(&ids)), run.input("pp", u32s(&pp)), run.input("pos", f16s(&pos)));
     let to = run.output("o", (rows * w * 2) as u64);
     ops::forced::gather(&mut run.b, "embed", GatherSpec { MODE: 0, HAS_POS: true, OUT_F32: false }, GatherPush { R: rows as u32, W: w as u32, CTX: ctx as u32, lds: 0, ldd: w as u32 },
@@ -589,7 +591,7 @@ fn k10_gather_modes_bit_exact() {
     // KVWRITE
     let src = rand16(&mut r, rows * w, 1.0);
     let slot: Vec<u32> = (0..rows).map(|i| (i % slots) as u32).collect();
-    let mut run = Run::new();
+    let mut run = Run::new(&dev);
     let (ts_, tsl, tpp) = (run.input("src", f16s(&src)), run.input("slot", u32s(&slot)), run.input("pp", u32s(&pp)));
     let tc = run.b.tensor("cache", Kind::Output, (slots * ctx * w * 2) as u64);
     run.outputs.push((tc, (slots * ctx * w * 2) as u64));
@@ -604,7 +606,7 @@ fn k10_gather_modes_bit_exact() {
     // INDREORDER
     let srcind: Vec<u32> = (0..slots * ctx).map(|i| (i * 31 % 97) as u32).collect();
     let parent: Vec<u32> = (0..rows).map(|i| ((i + 1) % slots) as u32).collect();
-    let mut run = Run::new();
+    let mut run = Run::new(&dev);
     let (tsi, tsl, tpp, tpa) = (run.input("src", u32s(&srcind)), run.input("slot", u32s(&slot)), run.input("pp", u32s(&pp)), run.input("parent", u32s(&parent)));
     let tdi = run.output("dst", (rows * ctx * 4) as u64);
     ops::forced::gather(&mut run.b, "reorder", GatherSpec { MODE: 2, ..Default::default() }, GatherPush { R: rows as u32, W: 0, CTX: ctx as u32, lds: 0, ldd: 0 },
@@ -617,7 +619,7 @@ fn k10_gather_modes_bit_exact() {
     // ROWGATHER (32-bit words)
     let words: Vec<u32> = (0..vocab * 16).map(|i| (i as u32).wrapping_mul(0x9e3779b9)).collect();
     let idx: Vec<u32> = vec![4, 0, 49, 4, 17];
-    let mut run = Run::new();
+    let mut run = Run::new(&dev);
     let (tw, tix) = (run.input("w", u32s(&words)), run.input("idx", u32s(&idx)));
     let to = run.output("o", (idx.len() * 16 * 4) as u64);
     ops::forced::gather(&mut run.b, "rowgather", GatherSpec { MODE: 3, ..Default::default() }, GatherPush { R: idx.len() as u32, W: 16, CTX: 0, lds: 16, ldd: 16 }, tw, to, tix, None, None, None, vocab as u64, 0).unwrap();
@@ -635,7 +637,7 @@ fn k11_lstm_cell() {
     let mut r = Rng(61);
     let z: Vec<f32> = (0..rows * 4 * h).map(|_| (r.normal() * 2.0) as f32).collect();
     let c: Vec<f32> = (0..rows * h).map(|_| (r.normal()) as f32).collect();
-    let mut run = Run::new();
+    let mut run = Run::new(&dev);
     let (tz, tc) = (run.input("z", f32s(&z)), run.input("c", f32s(&c)));
     let (th, tcn) = (run.output("h", (rows * h * 4) as u64), run.output("cn", (rows * h * 4) as u64));
     ops::forced::lstm_cell(&mut run.b, "lstm", LstmCellSpec { H_F32: true }, LstmCellPush { R: rows as u32, H: h as u32, ldz: (4 * h) as u32 }, tz, tc, th, tcn).unwrap();
@@ -673,7 +675,7 @@ fn k12_pool_modes() {
     // STATS over [b, c, t]
     let (b, c, t) = (2usize, 5usize, 300usize);
     let x = rand16(&mut r, b * c * t, 2.0);
-    let mut run = Run::new();
+    let mut run = Run::new(&dev);
     let tx = run.input("x", f16s(&x));
     let to = run.output("o", (b * 2 * c * 4) as u64);
     ops::forced::pool(&mut run.b, "stats", PoolSpec { MODE: 0, IN_F32: false, OUT_F32: true, UNBIASED: 1 }, PoolPush { B: b as u32, C: c as u32, T: t as u32, sc: t as u32, st: 1, sb: (c * t) as u32, n: 0, eps: 1e-5, ..Default::default() }, tx, to, None).unwrap();
@@ -693,7 +695,7 @@ fn k12_pool_modes() {
     check("k12 stats", &g, &rv, &bd);
     // MEANMASK over [b, t, c] with lengths
     let len = [300u32, 120];
-    let mut run = Run::new();
+    let mut run = Run::new(&dev);
     let tx = run.input("x", f16s(&x));
     let tl = run.input("len", u32s(&len));
     let to = run.output("o", (b * c * 4) as u64);
@@ -710,7 +712,7 @@ fn k12_pool_modes() {
     // L2 rows, SIGMOID
     let (rows, dim) = (3usize, 256usize);
     let y: Vec<f32> = (0..rows * dim).map(|_| r.normal() as f32).collect();
-    let mut run = Run::new();
+    let mut run = Run::new(&dev);
     let ty = run.input("y", f32s(&y));
     let to = run.output("o", (rows * dim * 4) as u64);
     let to2 = run.output("s", (rows * dim * 4) as u64);
@@ -743,7 +745,7 @@ fn eltwise_rope_is_exact() {
     let mut r = Rng(91);
     let x: Vec<f32> = (0..rows * cols).map(|_| r.normal() as f32).collect();
     let tab: Vec<f32> = (0..period * hd).map(|_| r.sym(1.0) as f32).collect();
-    let mut run = Run::new();
+    let mut run = Run::new(&dev);
     let tx = run.input("x", f32s(&x));
     let tt = run.input("tab", f32s(&tab));
     let to = run.output("o", (rows * cols * 4) as u64);
@@ -771,7 +773,7 @@ fn eltwise_rope_is_exact() {
 /// `bidir` with q/k/v stored f32 (the QKV_F32 variant).
 #[allow(clippy::too_many_arguments)]
 fn bidir32(dev: &mut Device, bsz: usize, h: usize, tq: usize, tk: usize, d: usize, q: &[f32], k: &[f32], v: &[f32], klen: Option<&[u32]>, scale: f32) -> Vec<f32> {
-    let mut run = Run::new();
+    let mut run = Run::new(&dev);
     let tqt = run.input("q", f32s(q));
     let tkt = run.input("k", f32s(k));
     let tvt = run.input("v", f32s(v));

@@ -15,7 +15,7 @@ fn run(dev: &mut Device, split: bool, m: usize, n: usize, k: usize, a: &[f32], w
 
 /// `bsplit`: w is f32, uploaded as its hi/lo pair.
 fn run2(dev: &mut Device, split: bool, bsplit: bool, m: usize, n: usize, k: usize, a: &[f32], w: &[f32]) -> Vec<f32> {
-    let mut b = Builder::new();
+    let mut b = Builder::new().aligned_for(&dev);
     let ta = b.tensor("a", Kind::Input, (m * k * if split { 4 } else { 2 }) as u64);
     let tw = b.tensor("w", Kind::Weight, (n * k * 2) as u64);
     let tc = b.tensor("c", Kind::Output, (m * n * 4) as u64);
@@ -51,6 +51,7 @@ fn oracle(m: usize, n: usize, k: usize, a: &[f32], w: &[f32]) -> (Vec<f64>, Vec<
 #[test]
 fn k1_a_split_against_oracle_and_mutation() {
     let mut dev = open();
+    if !dev.caps().has_k1() { eprintln!("SKIP: the K1 kernels need a 16x16x16 f16 cooperative matrix (Caps.mma {:?})", dev.caps().mma); return; }
     for (ci, &(m, n, k)) in [(37usize, 45usize, 64usize), (128, 96, 200), (5, 130, 1024)].iter().enumerate() {
         let mut r = Rng(900 + ci as u64);
         // magnitudes over several decades, like a residual stream and LayerNorm outputs
@@ -82,6 +83,7 @@ fn k1_a_split_against_oracle_and_mutation() {
 #[test]
 fn k1_a_and_b_split_is_f32_grade() {
     let mut dev = open();
+    if !dev.caps().has_k1() { eprintln!("SKIP: the K1 kernels need a 16x16x16 f16 cooperative matrix (Caps.mma {:?})", dev.caps().mma); return; }
     for (ci, &(m, n, k)) in [(37usize, 45usize, 64usize), (128, 96, 200), (5, 130, 1024)].iter().enumerate() {
         let mut r = Rng(950 + ci as u64);
         let a: Vec<f32> = (0..m * k).map(|_| (r.normal() * 10f64.powf(r.sym(2.0))) as f32).collect();
@@ -106,6 +108,7 @@ fn k1_a_and_b_split_is_f32_grade() {
 #[test]
 fn k1_accumulation_rounding_measured() {
     let mut dev = open();
+    if !dev.caps().has_k1() { eprintln!("SKIP: the K1 kernels need a 16x16x16 f16 cooperative matrix (Caps.mma {:?})", dev.caps().mma); return; }
     let (m, n) = (64usize, 64usize);
     for k in [256usize, 2048, 8192] {
         let mut r = Rng(77 + k as u64);
@@ -135,12 +138,13 @@ fn k1_accumulation_rounding_measured() {
 #[ignore = "measurement"]
 fn split_variants_cost() {
     let mut dev = open();
+    if !dev.caps().has_k1() { eprintln!("SKIP: the K1 kernels need a 16x16x16 f16 cooperative matrix (Caps.mma {:?})", dev.caps().mma); return; }
     let (m, n, k) = (1536usize, 4096usize, 1024usize);
     let cfgs = [(false, false, 2u32, 2u32, 2u32, 2u32, 2u32, false), (true, true, 2, 2, 2, 2, 2, false), (true, true, 2, 2, 1, 2, 2, false), (true, true, 2, 2, 1, 2, 2, true), (true, true, 2, 2, 2, 2, 2, true), (true, true, 1, 2, 1, 4, 2, true), (true, true, 2, 1, 1, 2, 4, true), (false, false, 2, 2, 2, 2, 2, true)];
     let mut progs = Vec::new();
     for &(asp, bsp, wm, wn, ks, sgm, sgn, dc) in &cfgs {
         let sp = GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: true, KSTEPS: ks, A_SPLIT: asp, B_SPLIT: bsp, DIRECT_C: dc, EPI8: false, A_CONV: false };
-        let mut b = Builder::new();
+        let mut b = Builder::new().aligned_for(&dev);
         let ta = b.tensor("a", Kind::Input, (m * k * if asp { 4 } else { 2 }) as u64);
         let tw = b.tensor("w", Kind::Weight, (n * k * 2) as u64);
         let twl = bsp.then(|| b.tensor("wl", Kind::Weight, (n * k * 2) as u64));
@@ -164,6 +168,7 @@ fn split_variants_cost() {
 #[test]
 fn k1_direct_c_equals_staged_epilogue() {
     let mut dev = open();
+    if !dev.caps().has_k1() { eprintln!("SKIP: the K1 kernels need a 16x16x16 f16 cooperative matrix (Caps.mma {:?})", dev.caps().mma); return; }
     let (m, n, k) = (128usize, 192usize, 160usize);
     let mut r = Rng(4242);
     let a: Vec<f32> = (0..m * k).map(|_| r.normal() as f32).collect();
@@ -173,7 +178,7 @@ fn k1_direct_c_equals_staged_epilogue() {
     let mut outs = Vec::new();
     for dc in [false, true] {
         let sp = GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: 1, HAS_BIAS: true, HAS_RES: true, RES_FIRST: false, OUT_F32: true, RES_F32: true, KSTEPS: 1, A_SPLIT: true, B_SPLIT: true, DIRECT_C: dc, EPI8: false, A_CONV: false };
-        let mut b = Builder::new();
+        let mut b = Builder::new().aligned_for(&dev);
         let ta = b.tensor("a", Kind::Input, (m * k * 4) as u64);
         let tw = b.tensor("w", Kind::Weight, (n * k * 2) as u64);
         let twl = b.tensor("wl", Kind::Weight, (n * k * 2) as u64);
@@ -192,7 +197,7 @@ fn k1_direct_c_equals_staged_epilogue() {
     }
     assert!(outs[0].iter().zip(&outs[1]).all(|(x, y)| x.to_bits() == y.to_bits()), "DIRECT_C must give the staged epilogue's bits");
     // and the manifest refuses partial tiles
-    let mut b = Builder::new();
+    let mut b = Builder::new().aligned_for(&dev);
     let t = b.tensor("x", Kind::Input, 1 << 20);
     let sp = GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 2, WN: 2, SGM: 2, SGN: 2, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: true, KSTEPS: 1, A_SPLIT: false, B_SPLIT: false, DIRECT_C: true, EPI8: false, A_CONV: false };
     let p = GemmFmaPush { M: 64, N: 46, K: 16, lda: 16, ldb: 16, ldc: 46, ldr: 46, alpha: 1.0, ..Default::default() };

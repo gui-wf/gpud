@@ -5,7 +5,9 @@
 //! sources, computed by build.rs, so it holds outside git), the weights address (blob index hash), the
 //! Precision, the decode options, and per pipeline used (sorted, deduplicated): kernel name, SPIR-V
 //! hash, specialization constants, required/read-back subgroup size and the pipeline binaries
-//! captured through VK_KHR_pipeline_binary (the GPU ISA). PCI vendor:device and driver id are a belt.
+//! captured through VK_KHR_pipeline_binary (the GPU ISA), then the measured fma behaviour (`caps::Fma`:
+//! a CPU device's JIT decides it from the host CPU, which no driver build witness names). PCI
+//! vendor:device and driver id are a belt.
 
 use crate::vk::{DeviceFacts, Pipeline};
 
@@ -50,6 +52,7 @@ impl Backend {
             lp(&mut h, &sg.to_le_bytes());
             lp(&mut h, bh);
         }
+        lp(&mut h, format!("fma {:?}", facts.caps.fma).as_bytes());
         let dev = (facts.pci.0, facts.pci.1, facts.driver_id);
         lp(&mut h, &dev.0.to_le_bytes());
         lp(&mut h, &dev.1.to_le_bytes());

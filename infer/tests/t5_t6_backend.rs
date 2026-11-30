@@ -27,7 +27,9 @@ fn battery_is_deterministic_and_gates() {
     let c = probe::run(&mut dev2).unwrap();
     assert_no_validation_messages(&dev2);
     eprintln!("battery: {} families, gpu {:.3} ms, max slice {:.3} ms, backend {}", a.families.len(), a.gpu_s * 1e3, a.max_slice_ms, a.backend.stamp());
-    assert!(a.families.len() >= 18, "every kernel family is in the battery");
+    // every kernel family is in the battery; the two K1 families only where the device has their shape
+    let k1 = dev2.caps().has_k1();
+    assert!(a.families.len() >= if k1 { 18 } else { 16 }, "every kernel family is in the battery ({} with K1 {k1})", a.families.len());
     assert_eq!(a.digest, b.digest);
     assert_eq!(a.digest, c.digest, "a fresh device yields the same bits");
     assert_eq!(a.backend, c.backend);
@@ -52,7 +54,9 @@ fn backend_tracks_summation_order_and_nothing_else() {
     let k = |p: &Pipeline| Backend::derive(b"w", "f16", "beam5", &[p], &f);
     assert_eq!(k(&p1), k(&p1b));
     assert_ne!(k(&p1), k(&p2), "PARTS changes the summation order: Backend must change");
-    assert_ne!(p1.binary_hash, p2.binary_hash, "and the ISA differs");
+    // with pipeline binaries the ISA itself differs; without, the driver build stands for it (caps.rs)
+    if f.caps.isa == spirivia_infer::caps::Isa::Binary { assert_ne!(p1.binary_hash, p2.binary_hash, "and the ISA differs"); }
+    else { assert_eq!(p1.binary_hash, f.caps.driver_build_witness(), "no pipeline binaries: the driver build witness"); }
     assert_ne!(Backend::derive(b"w", "f16", "beam5", &[&p1], &f), Backend::derive(b"w2", "f16", "beam5", &[&p1], &f));
     assert_ne!(Backend::derive(b"w", "f16", "beam5", &[&p1], &f), Backend::derive(b"w", "i8", "beam5", &[&p1], &f));
     assert_ne!(Backend::derive(b"w", "f16", "beam5", &[&p1], &f), Backend::derive(b"w", "f16", "greedy", &[&p1], &f));
@@ -65,16 +69,29 @@ fn backend_tracks_summation_order_and_nothing_else() {
 fn pipeline_binary_cache_hit_equals_fresh() {
     let dir = tmpdir("bin");
     let mut d1 = open_cached(&dir);
+    if d1.caps().isa != spirivia_infer::caps::Isa::Binary {
+        eprintln!("SKIP: the device has no VK_KHR_pipeline_binary (Caps.isa {:?}): nothing is cached", d1.caps().isa);
+        drop(d1);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
     let fresh = probe::run(&mut d1).unwrap();
-    let spec = GemmWmmaSpec { WG_X: 64, SG: 32, WM: 2, WN: 2, PARTS: 2, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, B_TILED: false };
-    let pf = d1.pipeline_for(&spec).unwrap();
+    // a K1 pipeline where the device has its matrix shape, else the K2 one
+    let k1 = d1.caps().has_k1();
+    let sg = d1.caps().sg_min.max(32);
+    let pipe = |d: &mut Device| if k1 {
+        d.pipeline_for(&GemmWmmaSpec { WG_X: 2 * sg, SG: sg, WM: 2, WN: 2, PARTS: 2, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, B_TILED: false })
+    } else {
+        d.pipeline_for(&GemmFmaSpec { GT: 0, TM: 2, TN: 2, PARTS: 2, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: false, B_F32: false })
+    };
+    let pf = pipe(&mut d1).unwrap();
     assert!(!pf.from_cache);
     assert_no_validation_messages(&d1);
     drop(d1);
     let n = std::fs::read_dir(dir.join("binaries")).unwrap().count();
     assert!(n > 10, "binaries persisted ({n})");
     let mut d2 = open_cached(&dir);
-    let pc = d2.pipeline_for(&spec).unwrap();
+    let pc = pipe(&mut d2).unwrap();
     assert!(pc.from_cache, "second open loads the stored binary");
     assert_eq!(pc.binary_hash, pf.binary_hash, "cache-hit binary equals the fresh one byte for byte");
     let cached = probe::run(&mut d2).unwrap();
@@ -91,7 +108,7 @@ fn pipeline_binary_cache_hit_equals_fresh() {
         std::fs::write(&p, b).unwrap();
     }
     let mut d3 = open_cached(&dir);
-    let pr = d3.pipeline_for(&spec).unwrap();
+    let pr = pipe(&mut d3).unwrap();
     assert!(!pr.from_cache);
     assert_eq!(pr.binary_hash, pf.binary_hash);
     assert_no_validation_messages(&d3);

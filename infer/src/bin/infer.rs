@@ -148,7 +148,7 @@ fn fill(dev: &mut Device, p: &Program, t: u32, bytes: u64, seed: u64) -> Result<
 }
 
 fn gemm_prog(dev: &mut Device, k: GemmKernel, m: u32, n: u32, kk: u32, tiled: bool) -> Result<Program, Error> {
-    let mut b = Builder::new();
+    let mut b = Builder::new().aligned_for(dev);
     let ta = b.tensor("a", Kind::Input, (m * kk * 2) as u64);
     let wb = if tiled { (n.div_ceil(16) * kk.div_ceil(16) * 512) as u64 } else { (n * kk * 2) as u64 };
     let tw = b.tensor("w", Kind::Weight, wb);
@@ -165,7 +165,7 @@ fn gemm_prog(dev: &mut Device, k: GemmKernel, m: u32, n: u32, kk: u32, tiled: bo
 }
 
 fn gemv_prog(dev: &mut Device, rows: u32, n: u32, k: u32, i8w: bool) -> Result<Program, Error> {
-    let mut b = Builder::new();
+    let mut b = Builder::new().aligned_for(dev);
     let tx = b.tensor("x", Kind::Input, (rows * k * 2) as u64);
     let tw = b.tensor("w", Kind::Weight, (n * k * if i8w { 1 } else { 2 }) as u64);
     let ts = i8w.then(|| b.tensor("s", Kind::Weight, (n * 4) as u64));

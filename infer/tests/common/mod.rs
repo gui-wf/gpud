@@ -1,7 +1,7 @@
 //! Shared by the device tests: every test opens the device under the Khronos validation layer with
 //! synchronization validation (T7) and ends with `finish`, which fails on any validation message.
 #![allow(dead_code)]
-use spirivia_infer::plan::{Builder, Program, RunStats, HARD_SLICE_MS};
+use spirivia_infer::plan::{Builder, Program, RunStats};
 use spirivia_infer::vk::{Device, DeviceOptions};
 
 pub fn open() -> Device {
@@ -23,9 +23,10 @@ pub fn build_run(dev: &mut Device, b: Builder, fill: impl FnOnce(&mut Device, &P
     let mut p = b.finish(dev).expect("plan");
     fill(dev, &p);
     let cal = p.calibrate(dev, spirivia_infer::plan::DEFAULT_SLICE_MS).expect("calibrate");
-    assert!(cal.max_slice_ms() <= HARD_SLICE_MS, "slice {} ms", cal.max_slice_ms());
+    let ceiling = dev.caps().ceiling;
+    assert!(ceiling.admits(cal.max_slice_ms()), "slice {} ms over {ceiling:?}", cal.max_slice_ms());
     let st = p.run(dev).expect("run");
-    assert!(st.max_slice_ms() <= HARD_SLICE_MS);
+    assert!(ceiling.admits(st.max_slice_ms()), "slice {} ms over {ceiling:?}", st.max_slice_ms());
     eprintln!("gpu {:.3} ms, max slice {:.3} ms, {} slices, {} barriers", st.gpu_s * 1e3, st.max_slice_ms(), st.slices_s.len(), p.barriers);
     (p, st)
 }

@@ -649,8 +649,13 @@ fn gemm_impl(b: &mut Builder, label: &str, k: GemmKernel, p: GemmFmaPush, batch:
     let (bm, bn) = (bm as u64, bn as u64);
     let mut rows = m.div_ceil(bm) * bm;
     let mut cols = n.div_ceil(bn) * bn;
+    // every part binds where the device can: a row step moves A, C and the residual, a column step B,
+    // C, the bias and the residual (tiled B moves in 16-column tiles of 512-byte multiples). Rows are
+    // aligned before the columns are chosen, so the columns absorb what the alignment added.
     while rows > bm && est_gemm(flops(rows, cols), bytes(rows, cols)) > cap { rows = (rows / 2).div_ceil(bm) * bm; }
+    rows = b.aligned_chunk(rows, m, bm, &[if conv.is_some() { 0 } else { p.lda as u64 * e(a32) }, p.ldc as u64 * e(out32), if has_res { p.ldr as u64 * e(res32) } else { 0 }]);
     while cols > bn && est_gemm(flops(rows, cols), bytes(rows, cols)) > cap { cols = (cols / 2).div_ceil(bn) * bn; }
+    cols = b.aligned_chunk(cols, n, bn, &[if tiled { 0 } else { p.ldb as u64 * e(b32) }, e(out32), if has_bias { 4 } else { 0 }, if has_res { e(res32) } else { 0 }]);
     if tiled && cols < n && cols % 16 != 0 { return Err(Error::Plan(format!("{label}: tiled B splits on 16-column tiles"))); }
     if z > 1 && (rows < m || cols < n) { return Err(Error::Plan(format!("{label}: batched GEMM too large for one dispatch; split the batch"))); }
     let split = rows < m || cols < n;
@@ -728,6 +733,7 @@ pub fn gemv(b: &mut Builder, label: &str, s: GemvRowsSpec, p: GemvRowsPush, x: T
     let mut cols = n.div_ceil(64) * 64;
     while cols > 64 && t_of(cols) > cap { cols = (cols / 2).div_ceil(64) * 64; }
     let (ey, er) = (e(s.OUT_F32), e(s.RES_F32));
+    let cols = b.aligned_chunk(cols, n, 64, &[k * wsz, ey, if bias.is_some() { 4 } else { 0 }, if res.is_some() { er } else { 0 }, if scale.is_some() { 4 } else { 0 }]);
     let mut n0 = 0u64;
     let mut part = 0;
     while n0 < n {
@@ -766,6 +772,7 @@ pub fn norm(b: &mut Builder, label: &str, s: NormSpec, mut p: NormPush, x: T, y:
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let mut chunk = rows;
     while chunk > 1 && t_of(chunk) > cap { chunk = chunk.div_ceil(2); }
+    let chunk = b.aligned_chunk(chunk, rows, 1, &[p.ldi as u64 * e(s.IN_F32), p.ldo as u64 * e(s.OUT_F32), if s.MODE == 1 { 4 } else { 0 }]);
     let mut r0 = 0u64;
     let mut part = 0;
     while r0 < rows {
@@ -811,12 +818,17 @@ pub fn attn_bidir_at(b: &mut Builder, label: &str, s: AttnBidirSpec, p: AttnBidi
     // order from key 0), never on which dispatch computed it, so the split changes no bits.
     let t_of = |nb: u64, nh: u64, nq: u64| rt.est((nb * nh * nq * tk * (4 * d + 30)) as f64, (nb * nh * (nq + 2 * tk) * d * e(s.QKV_F32)) as f64);
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    // each dimension's chunk is aligned (every part binds where the device can) before the next is
+    // chosen, so a coarser aligned batch chunk is absorbed by splitting heads and queries further
+    let (eo, ei) = (e(s.OUT_F32), e(s.QKV_F32));
     let (mut nb, mut nh, mut nq) = (bb, h, tq);
     while nb > 1 && t_of(nb, nh, nq) > cap { nb = nb.div_ceil(2); }
+    let nb = b.aligned_chunk(nb, bb, 1, &[p.q_sb as u64 * ei, p.k_sb as u64 * ei, p.v_sb as u64 * ei, p.o_sb as u64 * eo, if klen.is_some() { 4 } else { 0 }]);
     while nh > 1 && t_of(nb, nh, nq) > cap { nh = nh.div_ceil(2); }
+    let nh = b.aligned_chunk(nh, h, 1, &[p.q_sh as u64 * ei, p.k_sh as u64 * ei, p.v_sh as u64 * ei, p.o_sh as u64 * eo]);
     let wg = s.WG_X as u64;
     while nq > wg && t_of(nb, nh, nq) > cap { nq = (nq / 2).div_ceil(wg) * wg; }
-    let eo = e(s.OUT_F32);
+    let nq = b.aligned_chunk(nq, tq, wg, &[p.q_st as u64 * ei, p.o_st as u64 * eo]);
     let split = nb < bb || nh < h || nq < tq;
     let mut part = 0;
     let mut b0 = 0u64;
@@ -966,6 +978,7 @@ pub fn attn_cross(b: &mut Builder, label: &str, s: AttnCrossSpec, p: AttnCrossPu
     let t_of = |n: u64| rt.est((n * h * tk * (4 * d + 30)) as f64, (n * h * tk * d * 4) as f64);
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let per = (1..=r).rev().find(|&n| t_of(n) <= cap).unwrap_or(1);
+    let per = b.aligned_chunk(per, r, 1, &[p.q_st as u64 * 2, p.o_st as u64 * e(s.OUT_F32), 4]);
     let mut r0 = 0u64;
     while r0 < r {
         let n = per.min(r - r0);
@@ -1011,6 +1024,7 @@ pub fn conv1d_at(b: &mut Builder, label: &str, s: Conv1dSpec, mut p: Conv1dPush,
         let tout = p.Tout as u64;
         let mut chunk = tout;
         while chunk > 1 && t_of(chunk * cols) > cap { chunk = chunk.div_ceil(2); }
+        let chunk = b.aligned_chunk(chunk, tout, 1, &[p.S as u64 * p.i_st as u64 * e(s.IN_F32), cols * eo]);
         if p.P < 0 || (chunk < tout && chunk * (p.S as u64) < p.P as u64) { return Err(Error::Plan(format!("{label}: im2col chunk {chunk} too short for left padding {}", p.P))); }
         let (ein, full_t) = (e(s.IN_F32), p.T);
         let mut part = 0;
@@ -1056,6 +1070,7 @@ pub fn conv1d_at(b: &mut Builder, label: &str, s: Conv1dSpec, mut p: Conv1dPush,
     if res.is_some() || p.P < 0 { return Err(Error::Plan(format!("{label}: direct conv over the pre-flight cap needs no residual to split"))); }
     let mut chunk = tout;
     while chunk > 1 && t_of(chunk) > cap { chunk = chunk.div_ceil(2); }
+    let chunk = b.aligned_chunk(chunk, tout, 1, &[p.S as u64 * p.i_st as u64 * e(s.IN_F32), p.o_st as u64 * e(s.OUT_F32)]);
     if chunk < tout && chunk * (p.S as u64) < p.P as u64 { return Err(Error::Plan(format!("{label}: conv chunk {chunk} too short for left padding {}", p.P))); }
     let (ein, eout) = (e(s.IN_F32), e(s.OUT_F32));
     let (full_t, pad, nb) = (p.T, p.P, p.B);
@@ -1148,6 +1163,7 @@ pub fn conv2d_split(b: &mut Builder, label: &str, s: Conv2dSpec, p: Conv2dPush, 
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let mut chunk = cout;
     while chunk > 1 && t_of(chunk) > cap { chunk = chunk.div_ceil(2); }
+    let chunk = b.aligned_chunk(chunk, cout, 1, &[if dw { h * wd * ei } else { 0 }, taps * ew, ho * wo * eo, 4]);
     let mut part = 0;
     for bi in 0..p.B as u64 {
         let mut c0 = 0u64;
@@ -1327,6 +1343,7 @@ pub fn eltwise_at(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, 
     let cols = p.cols as u64;
     let mut chunk = p.rows as u64;
     while chunk > 1 && t_of(chunk * cols) > cap { chunk = chunk.div_ceil(2); }
+    let chunk = b.aligned_chunk(chunk, p.rows as u64, 1, &[p.is0 as u64 * ea, p.os0 as u64 * eo]);
     let (mut i0, mut part) = (0u64, 0);
     while i0 < p.rows as u64 {
         let nr = chunk.min(p.rows as u64 - i0);
@@ -1383,6 +1400,7 @@ pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: 
         let cols = p.cols as u64;
         let mut chunk = p.rows as u64;
         while chunk > 1 && t_of(chunk * cols) > cap { chunk = chunk.div_ceil(2); }
+        let chunk = b.aligned_chunk(chunk, p.rows as u64, 1, &[p.is0 as u64 * e(s.IN_F32), p.os0 as u64 * e(s.OUT_F32)]);
         let (mut i0, mut part) = (0u64, 0);
         while i0 < p.rows as u64 {
             let nr = chunk.min(p.rows as u64 - i0);
@@ -1402,6 +1420,7 @@ pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: 
         let (mut i0, mut part) = (0u64, 0);
         let mut chunk = per;
         while chunk > 1 && t_of(chunk * cols) > cap { chunk = chunk.div_ceil(2); }
+        let chunk = b.aligned_chunk(chunk, per, 1, &[cols * e(s.IN_F32), cols * e(s.OUT_F32)]);
         while i0 < p.rows as u64 {
             let bi = i0 / per;
             let rr = i0 % per;
@@ -1423,6 +1442,7 @@ pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: 
         let cols = p.cols as u64;
         let mut chunk = p.rows as u64;
         while chunk > 1 && t_of(chunk * cols) > cap { chunk = chunk.div_ceil(2); }
+        let chunk = b.aligned_chunk(chunk, p.rows as u64, 1, &[2 * cols * e(s.IN_F32), cols * e(s.OUT_F32)]);
         let (mut i0, mut part) = (0u64, 0);
         while i0 < p.rows as u64 {
             let nr = chunk.min(p.rows as u64 - i0);
@@ -1439,6 +1459,7 @@ pub fn eltwise(b: &mut Builder, label: &str, s: EltwiseSpec, p: EltwisePush, a: 
     // element-wise ops split along the flat index (each element is its own computation)
     let mut chunk = n;
     while chunk > 256 && t_of(chunk) > cap { chunk = (chunk / 2).div_ceil(256) * 256; }
+    let chunk = b.aligned_chunk(chunk, n, 256, &[e(s.IN_F32), e(s.OUT_F32)]);
     let mut i0 = 0u64;
     let mut part = 0;
     while i0 < n {
@@ -1549,6 +1570,8 @@ pub fn sincnet(b: &mut Builder, label: &str, s: SincnetSpec, p: SincnetPush, x: 
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let mut chunk = rows;
     while chunk > 1 && t_of(chunk) > cap { chunk = chunk.div_ceil(2); }
+    let strides = if s.MODE == 3 { [4, 4, 0] } else { [if s.MODE == 0 { p.cs as u64 * p.i_st as u64 * 4 } else { p.i_sb as u64 * 4 }, p.o_sb as u64 * 4, if s.MODE == 0 { 8 } else { 0 }] };
+    let chunk = b.aligned_chunk(chunk, rows, 1, &strides);
     let (mut r0, mut part) = (0u64, 0);
     while r0 < rows {
         let nr = chunk.min(rows - r0);

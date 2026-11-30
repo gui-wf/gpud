@@ -3,17 +3,19 @@
 //! for (so the tuner could have found it), and the kernels the models call without a schedule have no
 //! device choice. The op-identity half of T6 (the 860M records master's programs) is the dump_ops
 //! example compared against master's dump.
-use spirivia_infer::caps::{Caps, Flavor, Isa, Vendor, MMA_K1};
+use spirivia_infer::caps::{Caps, Ceiling, Flavor, Fma, Isa, Vendor, MMA_K1};
 use spirivia_infer::schedule::{self, Key};
 use spirivia_infer::{ops, vk::Kernel};
 
 /// The 860M under RADV as `Device::open` reads it (vulkaninfo: subgroup 32..=64 requirable, 64 KiB of
-/// shared memory, 1024 invocations, the K1 matrix shape).
+/// shared memory, 1024 invocations, the K1 matrix shape, storage offsets aligned to 4, a display engine,
+/// a fused fma).
 fn radv_860m() -> Caps {
     Caps {
         vendor: Vendor::Amd, pci: (0x1002, 0x1114), driver_id: 3, driver_version: 0, driver_info: String::new(), pipeline_cache_uuid: [0; 16],
         flavor: Flavor::Strict, isa: Isa::Binary, sg_min: 32, sg_max: 64, sg_default: 64, sg_can_require: true, mma: vec![MMA_K1],
         dot8_accel: false, shared_bytes: 65536, max_invocations: 1024, exec_props: true, max_wg_subgroups: u32::MAX,
+        storage_align: 4, ceiling: Ceiling::DISPLAY, fma: Fma::Fused,
     }
 }
 

@@ -14,7 +14,7 @@ fn im2col_split_with_padding_is_exact() {
     let mut r = Rng(31);
     let x: Vec<f32> = (0..bsz * t * d).map(|_| r.normal() as f32).collect();
     for out32 in [true, false] {
-        let mut b = Builder::new();
+        let mut b = Builder::new().aligned_for(&dev);
         let tx = b.tensor("x", Kind::Input, (bsz * t * d * 4) as u64);
         let n = bsz * t * cin * ks;
         let to = b.tensor("col", Kind::Output, (n * if out32 { 4 } else { 2 }) as u64);

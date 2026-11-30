@@ -41,8 +41,16 @@ impl Bat {
     fn out(&mut self, fam: &str, bytes: u64) -> T { let t = self.b.tensor(fam, Kind::Output, bytes); self.outs.push((fam.into(), t)); t }
 }
 
-fn build(coopmat: bool) -> Result<Bat, Error> {
-    let mut s = Bat { b: Builder::new(), inputs: vec![], outs: vec![], g: Gen(0x5eed_0f_ba77e7) };
+/// Subgroup-scoped choices follow the device: gemv_rows' hardware subgroup is 64 where the device can
+/// require it, else the shared-memory realization (0, the same bits); attn_relpos (thread per query)
+/// requires 64, else the device's default size (as its candidates do).
+fn build(caps: &crate::caps::Caps) -> Result<Bat, Error> {
+    let coopmat = caps.has_k1();
+    let hw64 = if caps.can_require(64) { 64 } else { 0 };
+    let relpos_sg = if caps.can_require(64) { 64 } else { caps.sg_default };
+    let mut b = Builder::new();
+    b.storage_align = caps.storage_align;
+    let mut s = Bat { b, inputs: vec![], outs: vec![], g: Gen(0x5eed_0f_ba77e7) };
     // eltwise: every unary op over one shared input containing specials
     let mut xs: Vec<f32> = (0..1024).map(|i| (i as f32 - 512.0) * 0.173).collect();
     xs.extend([0.0, -0.0, f32::from_bits(1), 1e-30, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 88.7]);
@@ -69,7 +77,7 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
         ops::forced::gemm(&mut s.b, "k1blk", GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 1, WN: 1, SGM: 2, SGN: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: false, A_CONV: false }), gp, 1, ta, tw, to, Some(tb), None)?;
     }
     let to = s.out("gemv_rows", (4 * nn * 4) as u64);
-    ops::forced::gemv(&mut s.b, "k3", GemvRowsSpec { W_F32: false, WG_X: 128, SG: 64, HW: 64, RMAX: 8, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: false },
+    ops::forced::gemv(&mut s.b, "k3", GemvRowsSpec { W_F32: false, WG_X: 128, SG: 64, HW: hw64, RMAX: 8, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: false },
         GemvRowsPush { R: 4, N: nn, K: k, ldx: k, ldy: nn, ldr: 0, alpha: 1.0 }, ta, tw, to, None, None, None)?;
     // K4
     let tg = s.in32("gamma", k as usize, 1.0);
@@ -87,7 +95,7 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     let tp = s.in16("pe", ((2 * t - 1) * d) as usize, 1.0);
     let tu = s.in32("u", d as usize, 0.3);
     let to = s.out("attn_relpos", (t * d * 4) as u64);
-    ops::forced::attn_relpos(&mut s.b, "k5b", AttnRelposSpec { WG_X: 64, D: d, KC: 32, OUT_F32: true, HAS_KLEN: false, ..Default::default() },
+    ops::forced::attn_relpos(&mut s.b, "k5b", AttnRelposSpec { WG_X: 64, D: d, KC: 32, OUT_F32: true, HAS_KLEN: false, SG: relpos_sg, ..Default::default() },
         AttnRelposPush { T: t, q_st: d, q_sh: 0, q_sb: 0, k_st: d, k_sh: 0, k_sb: 0, v_st: d, v_sh: 0, v_sb: 0, o_st: d, o_sh: 0, o_sb: 0, p_st: d, p_sh: 0, P0: t as i32 - 1, PI: -1, PJ: 1, WIN: 4, scale: 0.125, Q0: 0, H0: 0, C0: 0, CN: 0, NH: 0 },
         1, 1, 2 * t - 1, tq, tk, tv, tp, to, tu, tu, None)?;
     let tl = s.inp("rowlen", u32b(&[24, 9]));
@@ -169,12 +177,49 @@ fn build(coopmat: bool) -> Result<Bat, Error> {
     Ok(s)
 }
 
+/// How this device evaluates `fma` in the Exact kernels (`caps::Fma`). gemm_fma and gemv_rows each
+/// run x0 * w0 + x1 * w1 with (x0, w0) = (1, -1) and x1 = w1 = 1 + 2^-12, so the second step is
+/// fma(x1, x1, -1): the product 1 + 2^-11 + 2^-24 is exact under one rounding (result 2^-11 + 2^-24)
+/// and an f32 tie that rounds to even under two (result 2^-11). Both kernels must agree: a device whose
+/// kernels disagree has no single fma behaviour to model, and is refused.
+pub(crate) fn fma_mode(dev: &mut Device) -> Result<crate::caps::Fma, Error> {
+    use crate::caps::Fma;
+    let x1 = 1.0f32 + 2f32.powi(-12);
+    let (fused, split) = (2f32.powi(-11) + 2f32.powi(-24), 2f32.powi(-11));
+    let f32b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let mut b = Builder::new().aligned_for(dev);
+    let ta = b.tensor("a", Kind::Input, 16);
+    let tw = b.tensor("w", Kind::Input, 16);
+    let tg = b.tensor("gemm", Kind::Output, 4);
+    let tv = b.tensor("gemv", Kind::Output, 4);
+    let gp = GemmFmaPush { M: 1, N: 1, K: 2, lda: 2, ldb: 2, ldc: 1, ldr: 1, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 };
+    ops::forced::gemm(&mut b, "fma.gemm", GemmKernel::Fma(GemmFmaSpec { GT: 0, TM: 1, TN: 1, PARTS: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: true, B_F32: true }), gp, 1, ta, tw, tg, None, None)?;
+    // HW 0: the shared-memory realization runs on every device (same bits as any HW)
+    ops::forced::gemv(&mut b, "fma.gemv", GemvRowsSpec { W_F32: true, WG_X: 64, SG: 4, HW: 0, RMAX: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: true, W_I8: false },
+        GemvRowsPush { R: 1, N: 1, K: 4, ldx: 4, ldy: 1, ldr: 0, alpha: 1.0 }, ta, tw, tv, None, None, None)?;
+    let mut p = b.finish(dev)?;
+    p.write(dev, ta, 0, &f32b(&[1.0, x1, 0.0, 0.0]))?;
+    p.write(dev, tw, 0, &f32b(&[-1.0, x1, 0.0, 0.0]))?;
+    p.calibrate(dev, crate::plan::DEFAULT_SLICE_MS)?;
+    p.run(dev)?;
+    let mut got = Vec::new();
+    for t in [tg, tv] {
+        let v = f32::from_le_bytes(p.read(dev, t, 0, 4)?.try_into().unwrap());
+        got.push(if v == fused { Some(Fma::Fused) } else if v == split { Some(Fma::Split) } else { None });
+    }
+    p.free(dev);
+    match got[..] {
+        [Some(a), Some(b)] if a == b => Ok(a),
+        _ => Err(Error::NoDevice(format!("fma probe: gemm_fma {:?}, gemv_rows {:?} (fused {fused:e}, split {split:e}): no single fma behaviour", got[0], got[1]))),
+    }
+}
+
 /// The battery's program, built only (nothing written, calibrated or run): the op dumps cover it.
-pub fn program(dev: &mut Device) -> Result<crate::plan::Program, Error> { build(dev.facts().coopmat_f16)?.b.finish(dev) }
+pub fn program(dev: &mut Device) -> Result<crate::plan::Program, Error> { build(dev.caps())?.b.finish(dev) }
 
 /// Run the battery once on this device.
 pub fn run(dev: &mut Device) -> Result<Report, Error> {
-    let s = build(dev.facts().coopmat_f16)?;
+    let s = build(dev.caps())?;
     let Bat { b, inputs, outs, .. } = s;
     let sizes: Vec<(String, T, u64)> = outs.iter().map(|(f, t)| (f.clone(), *t, b.bytes(*t))).collect();
     let mut p = b.finish(dev)?;

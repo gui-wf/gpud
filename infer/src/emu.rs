@@ -11,11 +11,14 @@
 //!   (rcp_acc): Native. rcp_acc starts from `1.0 / b`, whose precision Vulkan bounds only loosely, and
 //!   the Newton step does not make it correctly rounded, so its bits are the device's.
 //!
-//! Open (MEASURED, 860M RADV, t0_emu): gemm_fma with PARTS == K tiles (GT > 0 included) and an f16
-//! store differs from emu by 1 f16 ulp at an element whose f32 result is exactly an f16 tie (A f32,
-//! B f16, bias, M20 N24 K256, element 312: f32 0x3fdbd000, emu RTE 0x3ede, device 0x3edf). The same
-//! pipeline with an f32 store matches emu bit for bit, and plain f32 -> f16 ties convert RTE on the
-//! device, so the driver appears to fuse the last add with the f16 conversion (one rounding) there.
+//! The f16 store is the SPIR-V one (the f32 result, then an RTE conversion: two roundings). RADV's
+//! compiler folded the last f32 add into the conversion (one v_fma_mixlo_f16, one rounding), which
+//! moved an f16 tie by 1 ulp (860M, t0_emu, gemm_fma bias add); the kernels now convert in integer
+//! arithmetic (kernels/store_f16.glsl), so the emulator was right and the kernel is what changed.
+//!
+//! `Fma` is a parameter: SPIR-V does not require GLSL.std.450 Fma to be fused, and lavapipe splits it
+//! (a rounded product, then a rounded add; MEASURED: every t0_emu run matches the split model there).
+//! `Caps::fma` is probed at open and `Caps::float_env` gives the environment to emulate.
 //!
 //! What does NOT enter a row's bits, and so is not a parameter: gemv_rows HW (subgroup shuffle vs shared
 //! memory levels: same pairing, same operand order), WG_X, RMAX, R and the other rows; gemm_fma TM and
@@ -33,17 +36,21 @@ pub enum Denorm {
     Flush,
 }
 
+pub use crate::caps::Fma;
+
 /// The float environment a module runs under. Rounding is RTE everywhere (all flavors request it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FloatEnv {
     pub denorm: Denorm,
+    pub fma: Fma,
     /// The f32 -> f16 store flushes f16 denormal results to zero (sign kept).
     pub f16_store_flush: bool,
 }
 
 impl FloatEnv {
-    pub const PRESERVE: FloatEnv = FloatEnv { denorm: Denorm::Preserve, f16_store_flush: false };
-    pub const FLUSH: FloatEnv = FloatEnv { denorm: Denorm::Flush, f16_store_flush: false };
+    pub const PRESERVE: FloatEnv = FloatEnv { denorm: Denorm::Preserve, fma: Fma::Fused, f16_store_flush: false };
+    pub const FLUSH: FloatEnv = FloatEnv { denorm: Denorm::Flush, fma: Fma::Fused, f16_store_flush: false };
+    pub fn with_fma(self, fma: Fma) -> FloatEnv { FloatEnv { fma, ..self } }
 
     fn daz(&self, x: f32) -> f32 {
         if self.denorm == Denorm::Flush && x.is_subnormal() { f32::copysign(0.0, x) } else { x }
@@ -65,6 +72,7 @@ impl FloatEnv {
     }
 
     pub fn fma(&self, a: f32, b: f32, c: f32) -> f32 {
+        if self.fma == Fma::Split { return self.add(self.mul(a, b), c); }
         let (a, b, c) = (self.daz(a), self.daz(b), self.daz(c));
         let r = a.mul_add(b, c);
         // a*b is exact in f64 (48 bits); two_sum with c gives the exact sum as hi + lo

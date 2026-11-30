@@ -8,6 +8,10 @@
 //! - no subgroup size control: kernels run their shared-memory realizations (gemv_rows HW = 0);
 //! - no executable properties: the subgroup recorded is the required one.
 //!
+//! Three facts are measured or derived rather than tiered: the per-submission ceiling (`Ceiling`, from
+//! whether the device can drive a display), the storage-buffer offset alignment every binding offset
+//! must meet, and how the device evaluates `fma` (`Fma`, probed at open by running the Exact kernels).
+//!
 //! `SPIRIVIA_CAPS_MASK` (comma list: `no-coopmat`, `sg=N`, `nodenorm`, `portable`, `no-binary`) removes
 //! capabilities from the real ones, so the lesser realizations run on hardware that has the greater.
 
@@ -20,6 +24,40 @@ pub enum Flavor {
     NoDenorm = 1,
     /// RTE only, NoContraction on `precise` values (no float_controls2).
     Portable = 2,
+}
+
+/// The longest one submission may keep the device busy. A device that can drive a display runs each
+/// submission on a kernel ring whose hang timeout resets the GPU (and the desktop with it): the 860M
+/// tripped the amdgpu ring timeout on one long submission while scanning out the screen. So the
+/// ceiling is a property of the device, not a constant: `Display` for a device with a display engine
+/// (a DRM primary node, or a hardware device that does not report one), `None` for a CPU device, which
+/// has no ring, no watchdog and no screen to freeze.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ceiling {
+    /// at most `ms` of device time per submission; a measured submission above it is an error
+    Display { ms: f64 },
+    /// no device-side limit (a CPU device: a long submission only takes CPU time)
+    None,
+}
+
+impl Ceiling {
+    /// The ceiling of a device that can drive a display (Guilherme's GPU safety rule).
+    pub const DISPLAY: Ceiling = Ceiling::Display { ms: crate::plan::HARD_SLICE_MS };
+    pub fn ms(&self) -> Option<f64> { match self { Ceiling::Display { ms } => Some(*ms), Ceiling::None => None } }
+    /// Whether a submission measured at `ms` stays within the ceiling.
+    pub fn admits(&self, ms: f64) -> bool { self.ms().is_none_or(|c| ms <= c) }
+}
+
+/// How the device evaluates GLSL.std.450 `Fma`. SPIR-V does not require it fused ("the precision of
+/// fma can differ from the precision of the expression a * b + c"), so it is measured at open: the
+/// Exact kernels (gemm_fma, gemv_rows) run an input whose fused and split results differ. It enters
+/// the device key and Backend, and `emu` models both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Fma {
+    /// one rounding (RADV: v_fma_f32)
+    Fused,
+    /// a rounded product, then a rounded add (lavapipe: NIR splits ffma32 into fmul + fadd)
+    Split,
 }
 
 /// What stands for the machine code in Backend.
@@ -65,6 +103,11 @@ pub struct Caps {
     pub exec_props: bool,
     /// maxComputeWorkgroupSubgroups: a pipeline requiring subgroup size S runs at most S * this invocations
     pub max_wg_subgroups: u32,
+    /// minStorageBufferOffsetAlignment: every storage binding offset is a multiple of it
+    pub storage_align: u64,
+    pub ceiling: Ceiling,
+    /// measured at open (`Fused` until then)
+    pub fma: Fma,
 }
 
 impl Caps {
@@ -101,8 +144,16 @@ impl Caps {
     }
 
     /// Key of this device for tuning records and shipped tables: vendor:device, driver id, driver version.
+    /// A split fma is appended (the fused default keeps the keys records were stored under).
     pub fn device_key(&self) -> String {
-        format!("{:04x}-{:04x}-{}-{:08x}-{:?}", self.pci.0, self.pci.1, self.driver_id, self.driver_version, self.flavor)
+        let fma = if self.fma == Fma::Split { "-FmaSplit" } else { "" };
+        format!("{:04x}-{:04x}-{}-{:08x}-{:?}{fma}", self.pci.0, self.pci.1, self.driver_id, self.driver_version, self.flavor)
+    }
+
+    /// The float environment the Exact kernels run under here (what `emu` must model).
+    pub fn float_env(&self) -> crate::emu::FloatEnv {
+        let e = if self.flavor == Flavor::Strict { crate::emu::FloatEnv::PRESERVE } else { crate::emu::FloatEnv::FLUSH };
+        e.with_fma(self.fma)
     }
 
     /// What Backend digests in place of the pipeline binaries when there are none.

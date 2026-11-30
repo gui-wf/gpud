@@ -165,9 +165,14 @@ fn has_ext(exts: &[vk::ExtensionProperties], name: &CStr) -> bool {
 impl Device {
     /// Requires Vulkan 1.3, f16/int8 storage and arithmetic, subgroup size control, full subgroups,
     /// float controls (RTE, denorm preserve, signed zero/inf/nan preserve for f16 and f32), push
-    /// descriptors, pipeline binaries and executable properties. Refuses CPU devices (lavapipe).
+    /// descriptors, pipeline binaries and executable properties. Refuses CPU devices (lavapipe) unless
+    /// SPIRIVIA_VK_REFERENCE is set. Measures `Caps::fma` before returning.
     pub fn open(opts: DeviceOptions) -> Result<Device, Error> {
-        unsafe { Self::open_inner(opts) }
+        let mut dev = unsafe { Self::open_inner(opts) }?;
+        // how this device evaluates fma decides the Exact kernels' bits: measured before anything else
+        dev.facts.caps.fma = crate::probe::fma_mode(&mut dev)?;
+        dev.schedules = crate::schedule::Schedules::open(&dev.facts.caps, dev.cache_dir.as_deref())?;
+        Ok(dev)
     }
 
     unsafe fn open_inner(opts: DeviceOptions) -> Result<Device, Error> {
@@ -239,8 +244,14 @@ impl Device {
         let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut drv = vk::PhysicalDeviceDriverProperties::default();
         let mut idp = vk::PhysicalDeviceIDProperties::default();
+        let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+        let has_drm = has_ext(&exts, ash::ext::physical_device_drm::NAME);
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut fc).push_next(&mut sg).push_next(&mut drv).push_next(&mut idp);
+        if has_drm { p2 = p2.push_next(&mut drm); }
         unsafe { instance.get_physical_device_properties2(phys, &mut p2) };
+        // Can this device drive a display? A DRM primary node is the kernel's display (KMS) interface;
+        // without VK_EXT_physical_device_drm, any device that is not a CPU is assumed to have one.
+        let display = if has_drm { drm.has_primary == vk::TRUE } else { props.device_type != vk::PhysicalDeviceType::CPU };
         if !(fc.shader_rounding_mode_rte_float16 == vk::TRUE && fc.shader_rounding_mode_rte_float32 == vk::TRUE) {
             return Err(Error::NoDevice("float controls: RTE for f16 and f32 not supported".into()));
         }
@@ -294,6 +305,9 @@ impl Device {
             mma, dot8_accel: false, shared_bytes: props.limits.max_compute_shared_memory_size as u64,
             max_invocations: props.limits.max_compute_work_group_invocations, exec_props: has_exec,
             max_wg_subgroups: sg.max_compute_workgroup_subgroups,
+            storage_align: props.limits.min_storage_buffer_offset_alignment.max(4),
+            ceiling: if display { crate::caps::Ceiling::DISPLAY } else { crate::caps::Ceiling::None },
+            fma: crate::caps::Fma::Fused,
         };
         if let Ok(m) = std::env::var("SPIRIVIA_CAPS_MASK") { caps = caps.masked(&m).map_err(Error::NoDevice)?; }
         let coopmat_f16 = caps.has_k1();
@@ -753,7 +767,8 @@ impl Device {
         self.free_recording(rec);
         // a CPU device compiles at first dispatch and times it: its first fill is the warm-up
         let cpu = self.facts.caps.vendor == crate::caps::Vendor::Cpu;
-        if !cpu && t * 1e3 > crate::plan::HARD_SLICE_MS { return Err(Error::SliceBudget(format!("probe fill took {:.1} ms", t * 1e3))); }
+        let ceiling = self.facts.caps.ceiling;
+        if !cpu && !ceiling.admits(t * 1e3) { return Err(Error::SliceBudget(format!("probe fill took {:.1} ms (ceiling {ceiling:?})", t * 1e3))); }
         let rp = ProbePush { n4, iters, value: 0 }.bytes();
         let steps = vec![Step::Dispatch { pipeline: read, buffers: vec![all(&src), all(&out)], push: rp, groups: [groups, 1, 1] }];
         let rec = self.record(&steps)?;
@@ -761,7 +776,7 @@ impl Device {
         if cpu { self.run(&rec)?; }
         for _ in 0..rounds.max(1) {
             let t = self.run(&rec)?;
-            if t * 1e3 > crate::plan::HARD_SLICE_MS { self.free_recording(rec); return Err(Error::SliceBudget(format!("probe read took {:.1} ms", t * 1e3))); }
+            if !ceiling.admits(t * 1e3) { self.free_recording(rec); return Err(Error::SliceBudget(format!("probe read took {:.1} ms (ceiling {ceiling:?})", t * 1e3))); }
             best = best.min(t);
         }
         self.free_recording(rec);

@@ -3,7 +3,7 @@
 //! tuned in `Builder::finish`; the record lands under `<cache>/tuning/<device key>/`; a second open
 //! reads it and does not re-tune (record mtime unchanged, same chosen spec); measured rates are stored
 //! when the device ships none; Backend digests the DriverBuild witness when the device has no pipeline
-//! binaries, so two opens agree; every candidate the tuner submits stays under HARD_SLICE_MS.
+//! binaries, so two opens agree; every candidate the tuner submits stays within the device's `Ceiling`.
 //!
 //! Run: cargo test --release -p spirivia-infer --test t9_lavapipe -- --ignored --nocapture
 mod common;
@@ -11,7 +11,7 @@ use common::*;
 use spirivia_infer::backend::Backend;
 use spirivia_infer::caps::Isa;
 use spirivia_infer::ops;
-use spirivia_infer::plan::{Builder, Kind, Program, T, HARD_SLICE_MS};
+use spirivia_infer::plan::{Builder, Kind, Program, T};
 use spirivia_infer::schedule::{self, Key};
 use spirivia_infer::vk::*;
 use std::path::{Path, PathBuf};
@@ -55,7 +55,8 @@ fn fill_run(dev: &mut Device, mut p: Program, t: (T, T, T, T), inp: &Inputs) -> 
     let cal = p.calibrate(dev, spirivia_infer::plan::DEFAULT_SLICE_MS).expect("calibrate");
     let st = p.run(dev).expect("run");
     let worst = cal.max_slice_ms().max(st.max_slice_ms());
-    assert!(worst <= HARD_SLICE_MS, "slice {worst} ms");
+    let ceiling = dev.caps().ceiling;
+    assert!(ceiling.admits(worst), "slice {worst} ms over {ceiling:?}");
     let y = as_f32(&p.read(dev, t.2, 0, (R * N * 4) as u64).unwrap());
     (p, y, worst)
 }

@@ -13,12 +13,14 @@
 //! pessimistic device rates; an op estimated above `OP_EST_CAP_MS` is refused at build time (`ops`
 //! splits large GEMMs by rows, which changes no row's bits). `calibrate` then runs every op in its own
 //! submission, reads the timestamps, and packs consecutive ops into slices of at most `slice_ms` of
-//! measured GPU time. A measured slice above `HARD_SLICE_MS` is an error, never a retry.
+//! measured GPU time. A measured slice above the device's `Ceiling` (`HARD_SLICE_MS` on a device that
+//! can drive a display, none on a CPU device) is an error, never a retry.
 
 use crate::Error;
 use crate::vk::{BufRef, Buffer, Device, Kernel, Pipeline, PushT, Recording, Residence, SpecT, Step};
 
-/// Hard ceiling on one submission's GPU time (Guilherme's GPU safety rule).
+/// Hard ceiling on one submission's GPU time on a device that can drive a display (Guilherme's GPU
+/// safety rule): `caps::Ceiling::DISPLAY`. `Caps::ceiling` says whether a device has it.
 pub const HARD_SLICE_MS: f64 = 50.0;
 /// Default slice budget: one 60 Hz frame. No compositor frame-pacing probe can run headless here, so
 /// this is a stated choice (ESTIMATED), not a measurement; it is a parameter of `calibrate`.
@@ -132,6 +134,10 @@ pub struct Builder {
     ops: Vec<OpDef>,
     /// Rates the `ops` constructors estimate with (the device's, from `for_device`).
     pub rates: Rates,
+    /// Storage-buffer offset alignment the `ops` constructors split for (the device's
+    /// minStorageBufferOffsetAlignment, from `for_device`; `new` keeps the 860M's 4). `finish` refuses a
+    /// program whose offsets the device cannot bind.
+    pub storage_align: u64,
     /// Contract-level ops, realized in `finish` once their schedules are resolved (tuned if missing).
     deferred: Vec<Deferred>,
     /// Tuner builders allocate only tensors some op binds.
@@ -154,10 +160,32 @@ pub type Candidates = fn(&crate::caps::Caps, &crate::schedule::Key, u32, Option<
 struct Deferred { at: usize, key: crate::schedule::Key, rows: u32, label: String, realize: Realize, candidates: Candidates }
 
 impl Builder {
-    pub fn new() -> Builder { Builder::default() }
+    pub fn new() -> Builder { Builder { storage_align: 4, ..Builder::default() } }
 
-    /// A builder estimating with this device's rates (models use this; `new` keeps the 860M's).
-    pub fn for_device(dev: &Device) -> Builder { Builder { rates: dev.schedules.rates, ..Builder::default() } }
+    /// A builder estimating with this device's rates and splitting at its storage-offset alignment
+    /// (models use this; `new` keeps the 860M's).
+    pub fn for_device(dev: &Device) -> Builder { Builder { rates: dev.schedules.rates, storage_align: dev.caps().storage_align, ..Builder::default() } }
+
+    /// This builder splitting at `dev`'s storage-offset alignment, its rates kept (tests, probes and
+    /// rate measurements built on the 860M's estimate rates).
+    pub fn aligned_for(mut self, dev: &Device) -> Builder { self.storage_align = dev.caps().storage_align; self }
+
+    /// The unit of a split along one dimension: the smallest number of its steps after which every
+    /// binding offset the split moves is again a multiple of the storage alignment. `strides` are the
+    /// bytes each moved offset advances per step (0: an offset the dimension does not move).
+    pub fn split_unit(&self, strides: &[u64]) -> u64 {
+        let a = self.storage_align.max(4);
+        strides.iter().fold(1, |u, &st| lcm(u, a / gcd(a, st)))
+    }
+
+    /// A split's chunk (`chunk` of `total` steps per part, already a multiple of `unit`) rounded down to
+    /// whole units of `unit` and of the alignment unit of `strides`, never below one of them. A chunk
+    /// that does not split (`chunk >= total`) is kept: there is only the part at offset 0.
+    pub fn aligned_chunk(&self, chunk: u64, total: u64, unit: u64, strides: &[u64]) -> u64 {
+        if chunk >= total { return chunk; }
+        let u = lcm(unit.max(1), self.split_unit(strides));
+        (chunk / u * u).max(u)
+    }
 
     /// Add a contract-level op: `realize` runs in `finish` under the schedule this device resolves for
     /// (`key`, `rows`). The op keeps its place in program order.
@@ -198,7 +226,7 @@ impl Builder {
     /// them in the real program are not in the shadow, so the lifetime check would refuse them.
     pub(crate) fn shadow(&self) -> Builder {
         let tensors = self.tensors.iter().map(|t| TensorDef { external: None, kind: if matches!(t.kind, Kind::Weight | Kind::Intermediate) || t.external.is_some() { Kind::Input } else { t.kind }, ..t.clone() }).collect();
-        Builder { tensors, rates: self.rates, prune_unbound: true, ..Builder::default() }
+        Builder { tensors, rates: self.rates, storage_align: self.storage_align, prune_unbound: true, ..Builder::default() }
     }
 
     pub fn tensor(&mut self, name: &str, kind: Kind, bytes: u64) -> T {
@@ -254,6 +282,10 @@ impl Builder {
             let len = if b.len == 0 { tb.saturating_sub(b.off) } else { b.len };
             if b.off % 4 != 0 || b.off + len > tb || len == 0 {
                 return Err(Error::Plan(format!("{label}: binding {} range {}+{} outside tensor {} ({} bytes)", b.binding, b.off, len, self.name(b.t), tb)));
+            }
+            let abs = self.root(b.t).1 + b.off;
+            if abs % self.storage_align.max(4) != 0 {
+                return Err(Error::Plan(format!("{label}: binding {} at byte {abs} of {} is not a multiple of the storage-offset alignment {}", b.binding, self.name(b.t), self.storage_align)));
             }
         }
         let mut seen = vec![false; k.bindings() as usize];
@@ -369,6 +401,10 @@ impl Builder {
                 let (r, base) = refs[b.t as usize].ok_or_else(|| Error::Plan(format!("{}: tensor {} unplaced", op.label, self.tensors[b.t as usize].name)))?;
                 let tb = self.tensors[b.t as usize].bytes;
                 let len = if b.len == 0 { tb - b.off } else { b.len };
+                let align = dev.caps().storage_align;
+                if (base + b.off) % align != 0 {
+                    return Err(Error::Plan(format!("{}: binding {} at byte {} of {} is not a multiple of this device's minStorageBufferOffsetAlignment {align} (build with Builder::for_device)", op.label, b.binding, base + b.off, self.tensors[b.t as usize].name)));
+                }
                 v.push((b.binding, r, base + b.off, len, b.read, b.write));
             }
             resolved.push(v);
@@ -454,15 +490,15 @@ impl Program {
     }
 
     /// Run every op in its own submission, read the timestamps, and pack ops into slices of at most
-    /// `slice_ms` measured GPU time (an op over `slice_ms` gets its own slice; over `HARD_SLICE_MS` it
-    /// is an error). Splitting changes nothing in the dispatch sequence, so it changes no bits.
+    /// `slice_ms` measured GPU time (an op over `slice_ms` gets its own slice; over the device's ceiling
+    /// it is an error). Splitting changes nothing in the dispatch sequence, so it changes no bits.
     pub fn calibrate(&mut self, dev: &mut Device, slice_ms: f64) -> Result<RunStats, Error> {
-        if slice_ms > HARD_SLICE_MS { return Err(Error::SliceBudget(format!("slice_ms {slice_ms} above the {HARD_SLICE_MS} ms ceiling"))); }
+        let ceiling = dev.caps().ceiling;
+        if !ceiling.admits(slice_ms) { return Err(Error::SliceBudget(format!("slice_ms {slice_ms} above the ceiling {ceiling:?}"))); }
         let n = self.ops.len();
         if self.slices.len() != n { self.slices = (0..n).map(|i| i..i + 1).collect(); self.record(dev)?; }
         // a CPU device (lavapipe) compiles each pipeline at its first dispatch and its timestamps
-        // include that (100-200 ms for one gemv): warm up once, unchecked (there is no display GPU
-        // to protect), so the ceiling applies to execution
+        // include that (100-200 ms for one gemv): warm up once, so the measured times are execution
         let cpu = dev.caps().vendor == crate::caps::Vendor::Cpu;
         if cpu { self.run_unchecked(dev)?; }
         let st = self.run(dev)?;
@@ -484,17 +520,28 @@ impl Program {
         Ok(st)
     }
 
+    /// Re-record under the given slices (contiguous, covering every op once). Test hook: T7 packs two
+    /// dependent ops into one submission on devices whose `calibrate` keeps one op per submission.
+    pub fn repack_for_test(&mut self, dev: &mut Device, slices: Vec<std::ops::Range<usize>>) -> Result<(), Error> {
+        let mut next = 0;
+        for s in &slices { if s.start != next || s.end <= s.start { return Err(Error::Plan(format!("slices {slices:?} not contiguous"))); } next = s.end; }
+        if next != self.ops.len() { return Err(Error::Plan(format!("slices {slices:?} do not cover {} ops", self.ops.len()))); }
+        self.slices = slices;
+        self.record(dev)
+    }
+
     /// Submit each slice and wait. Errors (after the fact) if any slice measured over the ceiling: the
     /// caller must stop GPU work, not retry.
     pub fn run(&self, dev: &mut Device) -> Result<RunStats, Error> {
         let rec = self.recording.as_ref().ok_or_else(|| Error::Plan("not recorded".into()))?;
         let s = dev.run_slices(rec)?;
         let st = RunStats { gpu_s: s.iter().sum(), slices_s: s };
-        if st.max_slice_ms() > HARD_SLICE_MS {
+        let ceiling = dev.caps().ceiling;
+        if !ceiling.admits(st.max_slice_ms()) {
             let (si, _) = st.slices_s.iter().enumerate().fold((0, 0.0), |b, (i, &t)| if t > b.1 { (i, t) } else { b });
             let sl = self.slices[si].clone();
             let ops: Vec<String> = sl.clone().map(|i| match &self.measured { Some(m) => format!("{} (calibrated {:.2} ms)", self.ops[i].label, m[i] * 1e3), None => self.ops[i].label.clone() }).collect();
-            return Err(Error::SliceBudget(format!("a submission took {:.2} ms of GPU time (ceiling {HARD_SLICE_MS}): slice {si} of {}, ops {ops:?}", st.max_slice_ms(), self.slices.len())));
+            return Err(Error::SliceBudget(format!("a submission took {:.2} ms of GPU time (ceiling {ceiling:?}): slice {si} of {}, ops {ops:?}", st.max_slice_ms(), self.slices.len())));
         }
         Ok(st)
     }
@@ -539,6 +586,9 @@ impl Program {
         dev.free(self.dummy);
     }
 }
+
+fn gcd(a: u64, b: u64) -> u64 { if b == 0 { a } else { gcd(b, a % b) } }
+fn lcm(a: u64, b: u64) -> u64 { a / gcd(a, b) * b }
 
 /// Pessimistic time estimate of an op from its flops and bytes moved.
 pub fn est(flops: f64, bytes: f64) -> f64 { flops / EST_FLOPS + bytes / EST_BYTES_PER_S }
