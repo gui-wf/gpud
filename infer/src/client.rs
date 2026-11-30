@@ -68,3 +68,15 @@ impl Client {
     pub fn pause(&mut self, job: &str) -> Result<(), Error> { self.call(json!({"op": "pause", "job": job}), &[]).map(|_| ()) }
     pub fn resume(&mut self, job: &str) -> Result<(), Error> { self.call(json!({"op": "resume", "job": job}), &[]).map(|_| ()) }
 }
+
+impl Client {
+    /// whisperx's VAD windows (sample offsets) of 16 kHz mono audio; plus the Backend stamp and the
+    /// request's cost (cpu_s, gpu_s).
+    pub fn vad(&mut self, audio: &[f32]) -> Result<(Vec<(u64, u64)>, String, f64, f64), Error> {
+        let b: Vec<u8> = audio.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let (d, _) = self.call(json!({"op": "vad", "job": ""}), &b)?;
+        let w = d["windows"].as_array().ok_or_else(|| Error::Input("vad: no windows in the reply".into()))?
+            .iter().map(|p| (p[0].as_u64().unwrap_or(0), p[1].as_u64().unwrap_or(0))).collect();
+        Ok((w, d["backend"].as_str().unwrap_or("").into(), d["cost"]["cpu_s"].as_f64().unwrap_or(0.0), d["cost"]["gpu_s"].as_f64().unwrap_or(0.0)))
+    }
+}

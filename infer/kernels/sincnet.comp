@@ -1,0 +1,99 @@
+#version 460
+// K16 sincnet: pyannote's SincNet glue (PyanNet segmentation, whisperx's VAD), f32 throughout. Every
+// tensor is addressed by explicit strides (elements), so channel-major and time-major layouts both work.
+//   0 SINCPOOL  one thread per output (b, f, t), t < Tout: max over k < 3 of |a_b * (G[f, b * cs + 3t + k]
+//               - mean_b * S[f]) + beta * S[f]|, a_b = gamma / std_b. G is conv0 of the RAW samples
+//               (stride-10 sinc filters over the whole batch span, i_sc = channel stride, i_st = frame
+//               stride), mean_b and std_b = sqrt(var_b + eps) the chunk's K12 STATS (binding 2: [b * 2],
+//               [b * 2 + 1]), (gamma, beta) wav_norm1d's affine (binding 3), S[f] the filter's tap sum
+//               (binding 4). Since conv is linear, this is conv0(InstanceNorm(chunk)) followed by abs and
+//               MaxPool1d(3, 3), with conv0 computed once for the 10x-overlapping chunks.
+//   1 POOL3     one thread per output (b, c, t): max of x[b, c, 3t + k], k < 3 (MaxPool1d(3, 3)).
+//   2 INORM     time-major (channel stride 1): one workgroup per (block of 32 channels, b); per channel,
+//               InstanceNorm over t < Tin (two-pass: 8 per-thread sequential sums over t = r mod 8, then
+//               a fixed tree over the 8), affine per channel (gamma, beta at bindings 3, 4), then
+//               leaky_relu(slope) (y > 0 ? y : y * slope).
+//   3 LRELU     elementwise over n: leaky_relu(slope).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0;
+
+layout(std430, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, binding = 1) writeonly buffer BufO { float o[]; };
+layout(std430, binding = 2) readonly buffer BufStats { float stats[]; };
+layout(std430, binding = 3) readonly buffer BufG { float gamma[]; };
+layout(std430, binding = 4) readonly buffer BufB { float beta[]; };
+
+layout(push_constant) uniform Push {
+    uint B; uint C; uint Tin; uint Tout;
+    uint i_sb; uint i_sc; uint i_st;
+    uint o_sb; uint o_sc; uint o_st;
+    uint n; uint cs; float eps; float slope;
+} p;
+
+shared float red[256];
+
+float lrelu(float y) { precise float s = y * p.slope; return y > 0.0 ? y : s; }
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    if (MODE == 2u) {
+        // channels contiguous (i_sc = o_sc = 1): workgroup (channel block, b), lane l = channel c0 + l,
+        // row r = tid / 32 sums t = r, r + 8, ... in order; the 8 row sums then go through the fixed tree
+        const uint l = tid % 32u, r = tid / 32u;
+        const uint c = gl_WorkGroupID.x * 32u + l, b = gl_WorkGroupID.y;
+        const bool live = c < p.C && b < p.B;
+        const uint base = b * p.i_sb + c;
+        precise float s = 0.0;
+        if (live) for (uint t = r; t < p.Tin; t += 8u) s = s + x[base + t * p.i_st];
+        red[tid] = s;
+        barrier();
+        for (uint h = 4u; h > 0u; h >>= 1u) { if (r < h) red[tid] = red[tid] + red[tid + h * 32u]; barrier(); }
+        const float mean = div_acc(red[l], float(p.Tin));
+        barrier();
+        precise float v = 0.0;
+        if (live) for (uint t = r; t < p.Tin; t += 8u) { precise float d = x[base + t * p.i_st] - mean; v = fma(d, d, v); }
+        red[tid] = v;
+        barrier();
+        for (uint h = 4u; h > 0u; h >>= 1u) { if (r < h) red[tid] = red[tid] + red[tid + h * 32u]; barrier(); }
+        const float inv = rsqrt_acc(div_acc(red[l], float(p.Tin)) + p.eps);
+        if (!live) return;
+        const uint ob = b * p.o_sb + c;
+        for (uint t = r; t < p.Tin; t += 8u) {
+            precise float y = (x[base + t * p.i_st] - mean) * inv;
+            y = fma(y, gamma[c], beta[c]);
+            o[ob + t * p.o_st] = lrelu(y);
+        }
+        return;
+    }
+    const uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u;
+    if (MODE == 3u) {
+        if (gid < p.n) o[gid] = lrelu(x[gid]);
+        return;
+    }
+    if (gid >= p.B * p.C * p.Tout) return;
+    // threads run along the contiguous axis: channels when o_sc = 1 (time-major), else time
+    const bool cf = p.o_sc == 1u;
+    const uint t = cf ? (gid / p.C) % p.Tout : gid % p.Tout;
+    const uint c = cf ? gid % p.C : (gid / p.Tout) % p.C;
+    const uint b = gid / (p.Tout * p.C);
+    float m = 0.0;
+    if (MODE == 0u) {
+        const float mean = stats[b * 2u], sd = stats[b * 2u + 1u];
+        const float S = beta[c];
+        precise float a = div_acc(gamma[0], sd);
+        precise float bs = gamma[1] * S;
+        precise float ms = mean * S;
+        for (uint k = 0u; k < 3u; ++k) {
+            precise float d = x[c * p.i_sc + (b * p.cs + 3u * t + k) * p.i_st] - ms;
+            precise float y = abs(fma(a, d, bs));
+            m = k == 0u ? y : max(m, y);
+        }
+    } else {
+        const uint base = b * p.i_sb + c * p.i_sc + 3u * t * p.i_st;
+        m = max(max(x[base], x[base + p.i_st]), x[base + 2u * p.i_st]);
+    }
+    o[b * p.o_sb + c * p.o_sc + t * p.o_st] = m;
+}

@@ -990,3 +990,102 @@ pub fn probe(b: &mut Builder, label: &str, s: ProbeSpec, n4: u32, groups: u32, s
     }
     b.op(label, &s, &p, [groups, 1, 1], &binds, est(0.0, n4 as f64 * 16.0 * if s.MODE == 1 { 2.0 } else { 1.0 }))
 }
+
+// ----------------------------------------------------------------------------------------------- K16
+
+/// pyannote SincNet glue (kernels/sincnet.comp): MODE 0 SINCPOOL (x = conv0 of the raw samples, stats =
+/// K12 STATS per chunk, g = wav_norm1d's affine [2], bt = the filters' tap sums [C]), 1 POOL3, 2 INORM
+/// (+ leaky relu; g, bt = gamma, beta [C]), 3 LRELU (n elements).
+#[allow(clippy::too_many_arguments)]
+pub fn sincnet(b: &mut Builder, label: &str, s: SincnetSpec, p: SincnetPush, x: T, o: T, stats: Option<T>, g: Option<T>, bt: Option<T>) -> Result<(), Error> {
+    let (bb, c) = (p.B as u64, p.C as u64);
+    let mut binds = vec![Bind::r(0, x), Bind::w(1, o)];
+    let miss = |w: &str| Error::Plan(format!("{label}: sincnet mode {} needs {w}", s.MODE));
+    match s.MODE {
+        0 => {
+            let (st, g, bt) = (stats.ok_or_else(|| miss("stats"))?, g.ok_or_else(|| miss("the wav_norm affine"))?, bt.ok_or_else(|| miss("the tap sums"))?);
+            let frames = (bb - 1) * p.cs as u64 + 3 * p.Tout as u64;
+            need(b, label, x, extent(&[(c, p.i_sc as u64), (frames, p.i_st as u64)], 1) * 4)?;
+            need(b, label, st, bb * 2 * 4)?;
+            need(b, label, g, 8)?;
+            need(b, label, bt, c * 4)?;
+            binds.extend([Bind::r(2, st), Bind::r(3, g), Bind::r(4, bt)]);
+        }
+        1 => need(b, label, x, extent(&[(bb, p.i_sb as u64), (c, p.i_sc as u64), (3 * p.Tout as u64, p.i_st as u64)], 1) * 4)?,
+        2 => {
+            if p.Tin == 0 || p.i_sc != 1 || p.o_sc != 1 { return Err(Error::Plan(format!("{label}: INORM needs rows and a time-major layout (channel stride 1)"))); }
+            need(b, label, x, extent(&[(bb, p.i_sb as u64), (c, p.i_sc as u64), (p.Tin as u64, p.i_st as u64)], 1) * 4)?;
+            let (g, bt) = (g.ok_or_else(|| miss("gamma"))?, bt.ok_or_else(|| miss("beta"))?);
+            need(b, label, g, c * 4)?;
+            need(b, label, bt, c * 4)?;
+            binds.extend([Bind::r(3, g), Bind::r(4, bt)]);
+        }
+        3 => { need(b, label, x, p.n as u64 * 4)?; need(b, label, o, p.n as u64 * 4)?; }
+        m => return Err(Error::Plan(format!("{label}: sincnet mode {m}"))),
+    }
+    let tout = if s.MODE == 2 { p.Tin } else { p.Tout } as u64;
+    if s.MODE != 3 { need(b, label, o, extent(&[(bb, p.o_sb as u64), (c, p.o_sc as u64), (tout, p.o_st as u64)], 1) * 4)?; }
+    // per batch row (mode 3: per element run), split so each dispatch stays under half the cap; a row's
+    // bits do not depend on which dispatch computed it
+    let per = match s.MODE { 3 => 1, 2 => c * tout * 2, _ => c * tout * 3 };
+    let rows = if s.MODE == 3 { p.n as u64 } else { bb };
+    let t_of = |r: u64| est((r * per * 12) as f64, (r * per * 8) as f64);
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let mut chunk = rows;
+    while chunk > 1 && t_of(chunk) > cap { chunk = chunk.div_ceil(2); }
+    let (mut r0, mut part) = (0u64, 0);
+    while r0 < rows {
+        let nr = chunk.min(rows - r0);
+        let mut pp = p;
+        let mut bs = binds.clone();
+        if s.MODE == 3 {
+            pp.n = nr as u32;
+            bs[0] = Bind::r(0, x).at(r0 * 4, 0);
+            bs[1] = Bind::w(1, o).at(r0 * 4, 0);
+        } else {
+            pp.B = nr as u32;
+            let xo = if s.MODE == 0 { r0 * p.cs as u64 * p.i_st as u64 } else { r0 * p.i_sb as u64 };
+            bs[0] = Bind::r(0, x).at(xo * 4, 0);
+            bs[1] = Bind::w(1, o).at(r0 * p.o_sb as u64 * 4, 0);
+            if s.MODE == 0 { bs[2] = Bind::r(2, stats.unwrap()).at(r0 * 8, 0); }
+        }
+        let groups = match s.MODE { 2 => [p.C.div_ceil(32), nr as u32, 1], 3 => grid1d(nr), _ => grid1d(nr * c * tout) };
+        let lab = if chunk < rows { format!("{label}#{part}") } else { label.to_string() };
+        b.op(&lab, &s, &pp, groups, &bs, t_of(nr))?;
+        r0 += nr;
+        part += 1;
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------------------------------- K17
+
+/// A bidirectional LSTM layer's recurrence (kernels/lstm_seq.comp) over all T steps, split into
+/// dispatches of consecutive steps under the pre-flight cap (h and c carried in their state tensors).
+#[allow(clippy::too_many_arguments)]
+pub fn lstm_seq(b: &mut Builder, label: &str, s: LstmSeqSpec, p: LstmSeqPush, z: T, whh: T, h: T, c: T, out: T) -> Result<(), Error> {
+    let (hh, bb, t) = (s.H as u64, p.B as u64, p.T as u64);
+    if s.WG_X != 4 * s.H || !s.H.is_multiple_of(4) || s.SEQ == 0 || !s.SEQ.is_multiple_of(4) { return Err(Error::Plan(format!("{label}: WG_X must be 4H, H and SEQ multiples of 4"))); }
+    if (p.ldz as u64) < 8 * hh || (p.ldo as u64) < 2 * hh { return Err(Error::Plan(format!("{label}: ldz < 8H or ldo < 2H"))); }
+    if bb == 0 || t == 0 || bb > 65535 { return Err(Error::Plan(format!("{label}: {bb} sequences of {t} steps"))); }
+    need(b, label, z, extent(&[(bb * t, p.ldz as u64)], 8 * hh) * 4)?;
+    need(b, label, whh, 2 * 4 * hh * hh * 4)?;
+    need(b, label, h, 2 * bb * hh * 4)?;
+    need(b, label, c, 2 * bb * hh * 4)?;
+    need(b, label, out, extent(&[(bb * t, p.ldo as u64)], 2 * hh) * 4)?;
+    let step = |ns: u64| est((bb * 2 * 4 * hh * hh * 2 * ns) as f64, (bb * 2 * ns * 5 * hh * 4) as f64);
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let mut ns = t;
+    while ns > 1 && step(ns) > cap { ns = ns.div_ceil(2); }
+    let (mut s0, mut part) = (0u64, 0);
+    while s0 < t {
+        let n = ns.min(t - s0);
+        // the first dispatch starts from zeros or from the given state (p.init); later ones carry it
+        let pp = LstmSeqPush { s0: s0 as u32, ns: n as u32, init: if s0 == 0 { p.init } else { 0 }, ..p };
+        let lab = if ns < t { format!("{label}#{part}") } else { label.to_string() };
+        b.op(&lab, &s, &pp, [p.B.div_ceil(s.SEQ), 2, 1], &[Bind::r(0, z), Bind::r(1, whh), Bind::rw(2, h), Bind::rw(3, c), Bind::w(4, out)], step(n))?;
+        s0 += n;
+        part += 1;
+    }
+    Ok(())
+}

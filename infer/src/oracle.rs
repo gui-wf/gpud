@@ -212,3 +212,62 @@ pub fn log_softmax(l: &[f64]) -> (Vec<f64>, f64) {
     let lse = m + s.ln();
     (l.iter().map(|x| x - lse).collect(), lse)
 }
+
+// ------------------------------------------------------------------------------------- K16 sincnet
+
+/// leaky_relu and its bound: y > 0 ? y : y * slope (one rounding on the negative side).
+pub fn lrelu(y: f64, e: f64, slope: f64) -> (f64, f64) { if y > 0.0 { (y, e) } else { (y * slope, e * slope + U32 * (y * slope).abs()) } }
+
+/// K16 SINCPOOL of one output: max over k < 3 of |gamma / sd * (g[k] - mean * s) + beta * s|, with the
+/// bound of its four roundings (div, the two products, the fma).
+pub fn sincpool(g3: [f32; 3], mean: f32, sd: f32, gamma: f32, beta: f32, s: f32) -> (f64, f64) {
+    let a = gamma as f64 / sd as f64;
+    let (ms, bs) = (mean as f64 * s as f64, beta as f64 * s as f64);
+    let mut best: (f64, f64) = (f64::NEG_INFINITY, 0.0);
+    for g in g3 {
+        let d = g as f64 - ms;
+        let y = a * d + bs;
+        let e = 2.0 * U32 * (a * d).abs() + U32 * a.abs() * ms.abs() + U32 * (a * d).abs() + U32 * bs.abs() + U32 * y.abs() + FN_ULPS * U32 * (a * d).abs();
+        // |max(a) - max(b)| <= max |a_k - b_k|: the bound is the largest of the three
+        best = (best.0.max(y.abs()), best.1.max(e));
+    }
+    best
+}
+
+/// K16 INORM over t of one channel (time-major rows read by the caller), affine, leaky relu: as
+/// `layernorm` (two passes, 8 interleaved partial sums plus a tree: the same first-order bound).
+pub fn inorm_lrelu(xs: &[f32], gamma: f32, beta: f32, eps: f64, slope: f64) -> (Vec<f64>, Vec<f64>) {
+    let (y, e) = layernorm(1, xs.len(), xs, xs.len(), Some(&[gamma]), Some(&[beta]), true, eps);
+    y.iter().zip(&e).map(|(v, b)| lrelu(*v, *b, slope)).unzip()
+}
+
+// -------------------------------------------------------------------------------- K17 lstm_seq
+
+/// One LSTM step in f64 from (h, c) for one sequence: z = zin + W h (W [4H, H] row-major), then the K11
+/// cell. Returns (h', c', bound h', bound c'): the fma chain over H terms (H u sum|terms|), the gates
+/// within FN_ULPS, the cell's roundings (as K11).
+pub fn lstm_step(zin: &[f32], w: &[f32], h: &[f64], c: &[f64], hb: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let sg = |x: f64| 1.0 / (1.0 + (-x).exp());
+    let mut z = vec![0.0; 4 * hb];
+    let mut ez = vec![0.0; 4 * hb];
+    for g in 0..4 * hb {
+        let mut s = zin[g] as f64;
+        let mut sa = s.abs();
+        for k in 0..hb { let t = w[g * hb + k] as f64 * h[k]; s += t; sa += t.abs(); }
+        z[g] = s;
+        ez[g] = (hb as f64 + 1.0) * U32 * sa;
+    }
+    let eg = (FN_ULPS + 2.0) * 2.0 * U32;
+    let (mut hn, mut cn, mut eh, mut ec) = (vec![0.0; hb], vec![0.0; hb], vec![0.0; hb], vec![0.0; hb]);
+    for j in 0..hb {
+        // sigmoid' <= 1/4, tanh' <= 1: the chain's error moves each gate by at most that much
+        let (i, f, g, o) = (sg(z[j]), sg(z[hb + j]), z[2 * hb + j].tanh(), sg(z[3 * hb + j]));
+        let (ei, ef, egg, eo) = (0.25 * ez[j] + eg * i, 0.25 * ez[hb + j] + eg * f, ez[2 * hb + j] + eg * g.abs(), 0.25 * ez[3 * hb + j] + eg * o);
+        let cv = f * c[j] + i * g;
+        let e_c = ef * c[j].abs() + i * egg + ei * g.abs() + U32 * ((f * c[j]).abs() + (i * g).abs() + cv.abs());
+        let hv = o * cv.tanh();
+        let e_h = o * (e_c + FN_ULPS * 2.0 * U32 * cv.tanh().abs()) + eo * cv.tanh().abs() + U32 * hv.abs();
+        hn[j] = hv; cn[j] = cv; eh[j] = e_h + 1e-45; ec[j] = e_c + 1e-45;
+    }
+    (hn, cn, eh, ec)
+}
