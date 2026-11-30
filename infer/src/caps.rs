@@ -63,6 +63,8 @@ pub struct Caps {
     pub shared_bytes: u64,
     pub max_invocations: u32,
     pub exec_props: bool,
+    /// maxComputeWorkgroupSubgroups: a pipeline requiring subgroup size S runs at most S * this invocations
+    pub max_wg_subgroups: u32,
 }
 
 impl Caps {

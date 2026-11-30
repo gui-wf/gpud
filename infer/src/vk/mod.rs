@@ -293,6 +293,7 @@ impl Device {
             sg_can_require: sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE),
             mma, dot8_accel: false, shared_bytes: props.limits.max_compute_shared_memory_size as u64,
             max_invocations: props.limits.max_compute_work_group_invocations, exec_props: has_exec,
+            max_wg_subgroups: sg.max_compute_workgroup_subgroups,
         };
         if let Ok(m) = std::env::var("SPIRIVIA_CAPS_MASK") { caps = caps.masked(&m).map_err(Error::NoDevice)?; }
         let coopmat_f16 = caps.has_k1();

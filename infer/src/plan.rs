@@ -459,6 +459,10 @@ impl Program {
         if slice_ms > HARD_SLICE_MS { return Err(Error::SliceBudget(format!("slice_ms {slice_ms} above the {HARD_SLICE_MS} ms ceiling"))); }
         let n = self.ops.len();
         if self.slices.len() != n { self.slices = (0..n).map(|i| i..i + 1).collect(); self.record(dev)?; }
+        // a CPU device (lavapipe) compiles each pipeline at its first dispatch and its timestamps
+        // include that (100-200 ms for one gemv): warm up once, unchecked (there is no display GPU
+        // to protect), so the ceiling applies to execution
+        if dev.caps().vendor == crate::caps::Vendor::Cpu { self.run_unchecked(dev)?; }
         let st = self.run(dev)?;
         let per = st.slices_s.clone();
         let mut slices = Vec::new();

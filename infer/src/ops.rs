@@ -271,6 +271,8 @@ pub fn gemv_candidates(caps: &Caps, _k: &Key, _rows: u32, fixed: Option<&(Kernel
             for npw in [4u32, 2, 1, 8] {
                 let wg = lanes * npw;
                 if wg > caps.max_invocations.min(1024) || wg as u64 * 4 > caps.shared_bytes { continue; }
+                // a required subgroup size bounds the workgroup (lavapipe: 8 x 32 = 256)
+                if hw > 0 && wg > hw.saturating_mul(caps.max_wg_subgroups) { continue; }
                 out.push(schedule(Kernel::GemvRows, order.clone(), vec![(0, wg), (12, hw)]));
             }
         }

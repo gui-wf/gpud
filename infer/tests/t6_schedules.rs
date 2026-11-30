@@ -13,7 +13,7 @@ fn radv_860m() -> Caps {
     Caps {
         vendor: Vendor::Amd, pci: (0x1002, 0x1114), driver_id: 3, driver_version: 0, driver_info: String::new(), pipeline_cache_uuid: [0; 16],
         flavor: Flavor::Strict, isa: Isa::Binary, sg_min: 32, sg_max: 64, sg_default: 64, sg_can_require: true, mma: vec![MMA_K1],
-        dot8_accel: false, shared_bytes: 65536, max_invocations: 1024, exec_props: true,
+        dot8_accel: false, shared_bytes: 65536, max_invocations: 1024, exec_props: true, max_wg_subgroups: u32::MAX,
     }
 }
 
