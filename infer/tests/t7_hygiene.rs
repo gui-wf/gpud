@@ -132,6 +132,16 @@ fn f16_store_answer_is_stored_per_device_key() {
         dev.caps().f16_store
     };
     let files: Vec<_> = walk(&dir).into_iter().filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("f16store-")).collect();
+    let shipped = spirivia_infer::probe::f16_store_shipped(&first_caps(&dir), true, spirivia_infer::caps::Last::Mul).is_some();
+    if shipped {
+        // a shipped answer is not measured, so nothing is stored
+        assert!(files.is_empty(), "shipped answer stored again: {files:?}");
+        let mut dev = open_cached(&dir);
+        dev.pipeline_for(&spec).unwrap();
+        assert_eq!(dev.caps().f16_store, first);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
     assert_eq!(files.len(), 1, "one stored answer, got {files:?}");
     let m0 = std::fs::metadata(&files[0]).unwrap().modified().unwrap();
     let mut dev = open_cached(&dir);
@@ -141,6 +151,26 @@ fn f16_store_answer_is_stored_per_device_key() {
     assert_no_validation_messages(&dev);
     drop(dev);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn first_caps(dir: &std::path::Path) -> spirivia_infer::caps::Caps { open_cached(dir).caps().clone() }
+
+/// The shipped f16 store answers (src/tuning/f16store.json) are the probe's: on a listed device build
+/// every listed entry equals a fresh probe. Prints this device's entry for the table.
+#[test]
+fn f16_store_shipped_answers_equal_the_probe() {
+    use spirivia_infer::caps::Last;
+    use spirivia_infer::probe::{f16_fuses, f16_store_key, f16_store_shipped};
+    let mut dev = open();
+    let (plain, fenced) = (f16_fuses(&mut dev, 2).unwrap(), f16_fuses(&mut dev, 4).unwrap());
+    let pick = |gemv: bool, l: Last| if !plain.fuses(gemv, l) { 2 } else if !fenced.fuses(gemv, l) { 4 } else { 1 };
+    let row = |gemv: bool| Last::ALL.map(|l| pick(gemv, l));
+    let caps = dev.caps().clone();
+    eprintln!("f16store entry: \"{}\": {{\"gemm\": {:?}, \"gemv\": {:?}}}", f16_store_key(&caps), row(false), row(true));
+    for gemv in [false, true] { for l in Last::ALL {
+        if let Some(v) = f16_store_shipped(&caps, gemv, l) { assert_eq!(v, pick(gemv, l), "shipped {} {l:?} differs from the probe", if gemv { "gemv" } else { "gemm" }); }
+    } }
+    assert_no_validation_messages(&dev);
 }
 
 fn walk(d: &std::path::Path) -> Vec<std::path::PathBuf> {

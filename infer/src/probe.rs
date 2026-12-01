@@ -248,6 +248,29 @@ pub(crate) fn fma_mode(dev: &mut Device) -> Result<crate::caps::Fma, Error> {
     }
 }
 
+/// What an f16 store answer is a measurement of: the device key (pci, driver id and version, flavor,
+/// fma), the driver build (`driver_build_witness`: version, driver info, pipeline cache UUID) and the
+/// SPIR-V of the two probed kernels for this flavor. Equal keys mean the same compiler compiling the
+/// same code, so the same answer.
+pub fn f16_store_key(caps: &crate::caps::Caps) -> String {
+    use crate::vk::Kernel;
+    let f = caps.flavor as usize;
+    let mut h = blake3::Hasher::new();
+    h.update(&Kernel::GemmFma.spirv_hash_of(f));
+    h.update(&Kernel::GemvRows.spirv_hash_of(f));
+    let w = blake3::Hash::from(caps.driver_build_witness()).to_hex();
+    format!("{}-{}-{}", caps.device_key(), &w[..16], &h.finalize().to_hex()[..16])
+}
+
+/// Answers measured on known device builds (`tuning/f16store.json`, written from the probe by the t7
+/// test that also checks them): a device whose `f16_store_key` is listed skips the probe and its
+/// pipeline compiles. Any other device probes.
+pub fn f16_store_shipped(caps: &crate::caps::Caps, gemv: bool, l: crate::caps::Last) -> Option<u32> {
+    let v: serde_json::Value = serde_json::from_str(include_str!("tuning/f16store.json")).ok()?;
+    let e = v["entries"].get(f16_store_key(caps))?;
+    e[if gemv { "gemv" } else { "gemm" }].get(l as usize)?.as_u64().map(|x| x as u32).filter(|x| [1, 2, 4].contains(x))
+}
+
 /// The store for one (kernel, last op) on this device (`caps::F16Store`): the plain hardware convert
 /// (2) if `f16_fuses` reads it exact there, else the fenced one (4) if that reads exact, else the
 /// integer RTE (1). An activation last (`None`) is not probed: 1.

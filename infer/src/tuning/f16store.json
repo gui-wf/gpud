@@ -1,0 +1,3 @@
+{"source": "probe::f16_fuses on each listed device build (t7 f16_store_shipped_answers_equal_the_probe prints an entry and checks every listed one it runs on); key: probe::f16_store_key; value per kind: the F16_CVT for Last Mul, Bias, Res16, Res32", "entries": {
+"1002-1114-3-06801008-Strict-0a22f66121665995-156383f57b965e22": {"device": "AMD Radeon 860M, RADV, Mesa 26.1.8", "gemm": [4, 4, 4, 4], "gemv": [4, 4, 4, 4]}
+}}
