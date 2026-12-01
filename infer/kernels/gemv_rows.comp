@@ -138,6 +138,15 @@ void main() {
     if (!live) return;
     const float scale = W_I8 ? wscale[n] : 1.0;
     const float bv = HAS_BIAS ? bias[n] : 0.0;
+    // f16 output with RMAX <= SG: each lane owns at most one row (r == lane), so the loop only picks the
+    // value and the integer conversion runs once after it. Converting inside the unrolled loop puts RMAX
+    // masked copies of store_f16 in every wave (MEASURED on the 860M, bench medians over 5 to 6 runs:
+    // K3 gemv f16 R=40 1.45 to 1.47 ms in the loop, 1.16 to 1.18 ms hoisted, master's float16_t 1.20 to
+    // 1.23 ms). Same y, same conversion, same bits.
+    const bool one_store = !OUT_F32 && RMAX <= SG;
+    float ys = 0.0;
+    uint yis = 0u;
+    bool have = false;
     [[unroll]] for (uint r = 0u; r < RMAX; ++r) {
         if (live && r < p.R && lane == r % SG) {
             precise float s = W_I8 ? acc[r] * scale : acc[r];
@@ -148,7 +157,10 @@ void main() {
             }
             float y = epilogue(s, p.alpha, HAS_BIAS, bv, HAS_RES, rv, ACT, RES_FIRST);
             uint yi = r * p.ldy + n;
-            if (OUT_F32) y32[yi] = y; else y16[yi] = store_f16(y);
+            if (OUT_F32) y32[yi] = y;
+            else if (one_store) { ys = y; yis = yi; have = true; }
+            else y16[yi] = store_f16(y);
         }
     }
+    if (one_store && have) y16[yis] = store_f16(ys);
 }
