@@ -6,5 +6,6 @@ license.workspace = true
 description = "Client of spirivia-gpud: the wire protocol's frames and types, and a blocking Unix-socket client. No Vulkan."
 
 [dependencies]
+spirivia-paths = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

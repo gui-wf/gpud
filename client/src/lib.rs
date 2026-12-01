@@ -7,7 +7,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
+use spirivia_paths::platform::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -56,8 +56,7 @@ pub fn f32_bytes(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).
 /// starts the worker on the first connection).
 pub fn default_socket() -> PathBuf {
     if let Some(p) = std::env::var_os("SPIRIVIA_GPU_SOCKET") { return PathBuf::from(p); }
-    let run = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    run.join("spirivia/gpu.sock")
+    spirivia_paths::paths::runtime_dir().join("spirivia/gpu.sock")
 }
 
 // ------------------------------------------------------------------------------------ shared types

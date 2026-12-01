@@ -6,6 +6,7 @@ license.workspace = true
 description = "Spirivia's own Vulkan inference runtime: kernel library, device layer, static programs"
 
 [dependencies]
+spirivia-paths = { workspace = true }
 ash = "0.38"
 blake3 = "1"
 memmap2 = "0.9"

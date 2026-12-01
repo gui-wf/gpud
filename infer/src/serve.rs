@@ -143,10 +143,7 @@ impl Default for ServeConfig {
 /// systemd's `%t` (XDG_RUNTIME_DIR) and `%S` (XDG_STATE_HOME) in a configured path: the Nix module
 /// writes them so the config holds no per-user absolute path.
 pub fn expand(p: &str) -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into());
-    let run = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
-    let state = std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| home.join(".local/state").to_string_lossy().into_owned());
-    PathBuf::from(p.replace("%t", &run).replace("%S", &state))
+    spirivia_paths::paths::expand_specifiers(p)
 }
 
 /// `hf:<owner>/<name>[@<rev>][:<file>]`: a file (or the snapshot dir) of a Hugging Face cache
@@ -155,10 +152,7 @@ pub fn expand(p: &str) -> PathBuf {
 /// or `refs/pr/4`) read from the repo's refs/, else a commit hash. Any other value is a plain path.
 pub fn resolve_hf(v: &str) -> PathBuf {
     let Some(spec) = v.strip_prefix("hf:") else { return expand(v) };
-    let env = |k: &str| std::env::var_os(k).filter(|x| !x.is_empty()).map(PathBuf::from);
-    let home = env("HOME").unwrap_or_else(|| "/tmp".into());
-    let hub = env("HF_HUB_CACHE").or_else(|| env("HF_HOME").map(|h| h.join("hub")))
-        .unwrap_or_else(|| env("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache")).join("huggingface/hub"));
+    let hub = spirivia_paths::paths::hf_hub_cache().unwrap_or_else(|| std::env::temp_dir().join(".cache/huggingface/hub"));
     let (repo_rev, file) = spec.split_once(':').map_or((spec, None), |(a, b)| (a, Some(b)));
     let (repo, rev) = repo_rev.split_once('@').unwrap_or((repo_rev, "main"));
     let dir = hub.join(format!("models--{}", repo.replace('/', "--")));

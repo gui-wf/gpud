@@ -1,0 +1,10 @@
+[package]
+name = "spirivia-paths"
+description = "Where Spirivia's files live on each platform, and the platform services some targets lack. A leaf: std and dirs only."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+dirs = { workspace = true }
