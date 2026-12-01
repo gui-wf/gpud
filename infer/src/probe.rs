@@ -253,14 +253,13 @@ pub(crate) fn fma_mode(dev: &mut Device) -> Result<crate::caps::Fma, Error> {
 /// integer RTE (1). An activation last (`None`) is not probed: 1.
 pub(crate) fn f16_store(dev: &mut Device, gemv: bool, last: Option<crate::caps::Last>) -> Result<u32, Error> {
     let Some(l) = last else { return Ok(1) };
-    for cvt in [2, 4] {
-        if !f16_fuses_at(dev, cvt, Some((gemv, l)))?.fuses(gemv, l) { return Ok(cvt); }
-    }
-    Ok(1)
+    // both hardware candidates in one program: one plan, one recording, one submission per op
+    let r = f16_fuses_at(dev, &[2, 4], Some((gemv, l)))?;
+    Ok([2, 4].into_iter().zip(r).find(|(_, f)| !f.fuses(gemv, l)).map_or(1, |(c, _)| c))
 }
 
 /// `f16_fuses_at` over every (kernel, last op).
-pub fn f16_fuses(dev: &mut Device, cvt: u32) -> Result<crate::caps::F16Fuses, Error> { f16_fuses_at(dev, cvt, None) }
+pub fn f16_fuses(dev: &mut Device, cvt: u32) -> Result<crate::caps::F16Fuses, Error> { Ok(f16_fuses_at(dev, &[cvt], None)?[0]) }
 
 /// Where the f32 -> f16 store F16_CVT = `cvt` keeps SPIR-V's two roundings. Each Exact kernel runs
 /// with it (2, 4: the hardware converts; 1 and 3 are for the probe's own test)
@@ -273,19 +272,22 @@ pub fn f16_fuses(dev: &mut Device, cvt: u32) -> Result<crate::caps::F16Fuses, Er
 /// 0x3c01; anything else is refused. gemm_fma runs TM = TN = 1; gemv_rows runs every store shape it has:
 /// SG 4 with RMAX 1 (the convert after the row loop) and RMAX 8 (> SG: in the loop), and SG 64 with
 /// RMAX 8 (after the loop, behind RMAX masked candidates). A kernel fuses after `l` if any shape does.
-/// `only`: probe just that (kernel is gemv, last op); the other bits read as not fused.
-fn f16_fuses_at(dev: &mut Device, cvt: u32, only: Option<(bool, crate::caps::Last)>) -> Result<crate::caps::F16Fuses, Error> {
+/// `only`: probe just that (kernel is gemv, last op); the other bits read as not fused. One result per
+/// entry of `cvts`, all measured in one program. The ops are single elements, so they run uncalibrated
+/// (one op per submission, each still measured against the ceiling).
+fn f16_fuses_at(dev: &mut Device, cvts: &[u32], only: Option<(bool, crate::caps::Last)>) -> Result<Vec<crate::caps::F16Fuses>, Error> {
     use crate::caps::{F16Fuses, Last};
     let f32b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
     let p = |e: i32| 2f32.powi(e);
     let mut b = Builder::new().aligned_for(dev);
-    // (kernel is gemv, last, output, inputs to write)
-    let mut runs: Vec<(bool, Last, T, Vec<(T, Vec<u8>)>)> = Vec::new();
+    // (cvt index, kernel is gemv, last, output, inputs to write)
+    let mut runs: Vec<(usize, bool, Last, T, Vec<(T, Vec<u8>)>)> = Vec::new();
+    for (ci, &cvt) in cvts.iter().enumerate() {
     for last in Last::ALL {
         let (s, alpha) = match last { Last::Mul => (1.0 + p(-12), 1.0 + p(-12)), Last::Bias => (1.0 + p(-11), 1.0), _ => (p(-11) + p(-30), 1.0) };
         let (has_bias, has_res, res_f32) = (last == Last::Bias, matches!(last, Last::Res16 | Last::Res32), last == Last::Res32);
         let res_bytes = if res_f32 { f32b(&[1.0]) } else { vec![0x00, 0x3c, 0, 0] };
-        let tag = format!("{last:?}");
+        let tag = format!("c{cvt}.{last:?}");
         // gemm_fma
         if only.is_none_or(|o| o == (false, last)) {
             let ta = b.tensor(&format!("{tag}.ga"), Kind::Input, 8);
@@ -297,7 +299,7 @@ fn f16_fuses_at(dev: &mut Device, cvt: u32, only: Option<(bool, crate::caps::Las
             let gp = GemmFmaPush { M: 1, N: 1, K: 2, lda: 2, ldb: 2, ldc: 1, ldr: 1, sa: 0, sb: 0, sc: 0, sr: 0, alpha };
             let spec = GemmFmaSpec { F16_CVT: cvt, GT: 0, TM: 1, TN: 1, PARTS: 1, ACT: 0, HAS_BIAS: has_bias, HAS_RES: has_res, RES_FIRST: false, OUT_F32: false, RES_F32: res_f32, A_F32: true, B_F32: true };
             ops::forced::gemm(&mut b, &format!("f16.gemm.{tag}"), GemmKernel::Fma(spec), gp, 1, ta, tw, tc, tb, tr)?;
-            runs.push((false, last, tc, ins));
+            runs.push((ci, false, last, tc, ins));
         }
         // gemv_rows (HW 0: the shared-memory realization runs on every device; the store is the same code)
         for (sg, rmax) in [(4u32, 1u32), (4, 8), (64, 8)] {
@@ -311,22 +313,22 @@ fn f16_fuses_at(dev: &mut Device, cvt: u32, only: Option<(bool, crate::caps::Las
             let tr = has_res.then(|| { let t = b.tensor(&format!("{id}.r"), Kind::Input, 4); ins.push((t, res_bytes.clone())); t });
             let spec = GemvRowsSpec { F16_CVT: cvt, W_F32: true, WG_X: sg, SG: sg, HW: 0, RMAX: rmax, ACT: 0, HAS_BIAS: has_bias, HAS_RES: has_res, RES_FIRST: false, OUT_F32: false, RES_F32: res_f32, X_F32: true, W_I8: false };
             ops::forced::gemv(&mut b, &format!("f16.gemv.{id}"), spec, GemvRowsPush { R: 1, N: 1, K: 4, ldx: 4, ldy: 1, ldr: 1, alpha }, tx, tw, ty, tb, tr, None)?;
-            runs.push((true, last, ty, ins));
+            runs.push((ci, true, last, ty, ins));
         }
     }
-    let mut prog = b.finish(dev)?;
-    for (_, _, _, ins) in &runs { for (t, d) in ins { prog.write(dev, *t, 0, d)?; } }
-    prog.calibrate(dev, crate::plan::DEFAULT_SLICE_MS)?;
+    }
+    let prog = b.finish(dev)?;
+    for (_, _, _, _, ins) in &runs { for (t, d) in ins { prog.write(dev, *t, 0, d)?; } }
     prog.run(dev)?;
-    let mut out = F16Fuses::NONE;
+    let mut out = vec![F16Fuses::NONE; cvts.len()];
     let mut bad = Vec::new();
-    for (gemv, last, t, _) in &runs {
+    for (ci, gemv, last, t, _) in &runs {
         let v = u16::from_le_bytes(prog.read(dev, *t, 0, 2)?.try_into().unwrap());
-        let m = if *gemv { &mut out.gemv } else { &mut out.gemm };
-        match v { 0x3c00 => {} 0x3c01 => *m |= 1 << *last as u8, _ => bad.push(format!("{} {last:?}: {v:04x}", if *gemv { "gemv_rows" } else { "gemm_fma" })) }
+        let m = if *gemv { &mut out[*ci].gemv } else { &mut out[*ci].gemm };
+        match v { 0x3c00 => {} 0x3c01 => *m |= 1 << *last as u8, _ => bad.push(format!("F16_CVT {} {} {last:?}: {v:04x}", cvts[*ci], if *gemv { "gemv_rows" } else { "gemm_fma" })) }
     }
     prog.free(dev);
-    if !bad.is_empty() { return Err(Error::NoDevice(format!("f16 store probe (F16_CVT {cvt}): {bad:?}, neither two roundings (3c00) nor one (3c01)"))); }
+    if !bad.is_empty() { return Err(Error::NoDevice(format!("f16 store probe: {bad:?}, neither two roundings (3c00) nor one (3c01)"))); }
     Ok(out)
 }
 
