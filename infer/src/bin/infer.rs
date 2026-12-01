@@ -38,6 +38,15 @@
 //!                                                embed a JSON list of texts (CLS + L2, as spirivia-embed);
 //!                                                --one embeds them one call per text (the query lane);
 //!                                                prints CPU-s (load, warm-up, work) and GPU-s
+//!   spirivia-infer pack-granite-lm <model dir> <out.blob>
+//!                                                granite-4.2-3b int8 blob from the HF checkpoint shards
+//!   spirivia-infer granite-lm --blob B --model-dir M --in IN.jsonl --out OUT.jsonl [--dec k3i8|k15]
+//!                     [--max-new N] [--steps] [--cache DIR] [--validate]
+//!                                                greedy generation per line of IN ({"id", "messages":
+//!                                                [[role, content], ...]} or {"id", "ids"}, optional
+//!                                                "forced" ids: teacher forcing); OUT gets the prompt ids,
+//!                                                tokens, text, per-step top-5 logits with --steps and the
+//!                                                cost per line; stdout only accounting
 
 use spirivia_infer::ops::{self, GemmKernel};
 use spirivia_infer::plan::{Builder, Kind, Program, DEFAULT_SLICE_MS};
@@ -71,6 +80,8 @@ fn main() {
         Some("transcribe") => transcribe(&args),
         Some("pack-granite") => pack_granite(&args),
         Some("granite-embed") => granite_embed(&args),
+        Some("pack-granite-lm") => pack_granite_lm(&args),
+        Some("granite-lm") => granite_lm(&args),
         _ => { eprintln!("usage: spirivia-infer facts | verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate] | bench [--rounds N] [--json FILE] | pack-w2v SAFETENSORS BLOB | align --blob BLOB --req REQ.json [--precision f16|split] [--batch N] [--out OUT.json] [--validate]"); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e}"); std::process::exit(1); }
@@ -619,6 +630,65 @@ fn granite_embed(args: &[String]) -> Result<(), Error> {
         "validation_messages": msgs.len(), "backend": backend,
     }));
     if !msgs.is_empty() { eprintln!("validation:\n{}", msgs.join("\n")); }
+    g.free(&mut dev);
+    Ok(())
+}
+
+fn pack_granite_lm(args: &[String]) -> Result<(), Error> {
+    use spirivia_infer::models::granite_lm;
+    let (Some(dir), Some(out)) = (args.get(2), args.get(3)) else { return Err(Error::Input("pack-granite-lm <model dir> <out.blob>".into())) };
+    let t0 = std::time::Instant::now();
+    let sh = granite_lm::shards(std::path::Path::new(dir))?;
+    granite_lm::pack(&sh, std::path::Path::new(out))?;
+    let b = blob::Blob::open(std::path::Path::new(out))?;
+    b.verify()?;
+    println!("{}", serde_json::json!({"entries": b.entries.len(), "wall_s": t0.elapsed().as_secs_f64(), "cpu_s": cpu_s()}));
+    Ok(())
+}
+
+fn granite_lm(args: &[String]) -> Result<(), Error> {
+    use spirivia_infer::models::granite_lm::{self, DecKernel, GraniteLm};
+    let need = |k: &str| arg(args, k).ok_or_else(|| Error::Input(format!("granite-lm needs {k}")));
+    let t0 = std::time::Instant::now();
+    let c0 = cpu_s();
+    let dec = match arg(args, "--dec").as_deref() { None | Some("k3i8") => DecKernel::Gemv, Some("k15") => DecKernel::I8Gemm, Some(o) => return Err(Error::Input(format!("--dec {o}"))) };
+    let max_new: usize = arg(args, "--max-new").and_then(|s| s.parse().ok()).unwrap_or(48);
+    let keep = args.iter().any(|a| a == "--steps");
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(need("--in")?)?.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).map_err(|e| Error::Input(e.to_string()))).collect::<Result<_, _>>()?;
+    let mut dev = Device::open(DeviceOptions { validation: args.iter().any(|a| a == "--validate"), cache_dir: arg(args, "--cache").map(PathBuf::from) })?;
+    let md = PathBuf::from(need("--model-dir")?);
+    let mut g = GraniteLm::load(&mut dev, &md, std::path::Path::new(&need("--blob")?), dec, granite_lm::SLICE_MS)?;
+    let c_load = cpu_s();
+    let gpu_load = g.gpu_s;
+    let wall_load = t0.elapsed().as_secs_f64();
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(std::fs::File::create(need("--out")?)?);
+    let (mut cw, mut gw, mut ww, mut ptok, mut ntok) = (0.0, 0.0, 0.0, 0usize, 0usize);
+    for l in &lines {
+        let ids: Vec<u32> = if let Some(a) = l["ids"].as_array() { a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect() } else {
+            let msgs: Vec<(String, String)> = l["messages"].as_array().ok_or_else(|| Error::Input("a line needs messages or ids".into()))?.iter()
+                .map(|m| (m[0].as_str().unwrap_or_default().to_string(), m[1].as_str().unwrap_or_default().to_string())).collect();
+            g.encode(&granite_lm::render(&msgs)?)?
+        };
+        let forced: Option<Vec<u32>> = l["forced"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect());
+        let (a, tw) = (cpu_s(), std::time::Instant::now());
+        let run = g.generate(&mut dev, ids.clone(), max_new, forced, keep)?;
+        let (cpu, wall) = (cpu_s() - a, tw.elapsed().as_secs_f64());
+        cw += cpu; gw += run.cost.gpu_s; ww += wall; ptok += ids.len(); ntok += run.tokens.len();
+        let steps: Vec<serde_json::Value> = run.steps.iter().map(|s| serde_json::json!({"top": s.top.iter().map(|(i, v)| serde_json::json!([i, v])).collect::<Vec<_>>(), "lse": s.lse})).collect();
+        writeln!(out, "{}", serde_json::json!({"id": l["id"], "prompt_ids": ids, "tokens": run.tokens, "text": g.text(&run), "steps": steps,
+            "cpu_s": cpu, "engine_cpu_s": run.cost.cpu_s, "gpu_s": run.cost.gpu_s, "wall_s": wall}))?;
+        out.flush()?;
+        eprintln!("granite-lm: line {} pt={} gen={} cpu={cpu:.2} gpu={:.2} wall={wall:.2} max_slice={:.1}ms", l["id"], ids.len(), run.tokens.len(), run.cost.gpu_s, g.max_slice_ms);
+    }
+    let msgs = dev.take_messages();
+    println!("{}", serde_json::json!({
+        "lines": lines.len(), "prompt_tokens": ptok, "gen_tokens": ntok, "dec": dec.name(), "buckets": g.prefill_buckets(),
+        "cpu_load_s": c_load - c0, "gpu_load_s": gpu_load, "wall_load_s": wall_load,
+        "cpu_work_s": cw, "gpu_work_s": gw, "wall_work_s": ww, "cpu_total_s": cpu_s() - c0, "max_slice_ms": g.max_slice_ms,
+        "validation_messages": msgs.len(), "backend": g.backend(&dev).hex(),
+    }));
+    if !msgs.is_empty() { eprintln!("validation:\n{}", msgs.iter().take(20).cloned().collect::<Vec<_>>().join("\n")); }
     g.free(&mut dev);
     Ok(())
 }

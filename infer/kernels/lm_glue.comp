@@ -1,0 +1,74 @@
+#version 460
+// K20 lm_glue: the small ops between the decoder LMs' GEMMs (f32 in, f16 out unless noted).
+//   MODE 0 RMSNORM  one workgroup per row of W: y = (x * rsqrt(mean(x^2) + eps)) * g (HF LlamaRMSNorm
+//                   order in f32: the normalised value, then the weight). The sum of squares is a
+//                   strided per-thread fma chain then the fixed TREE_SUM of WG. OUT_F32 selects f32 y.
+//   MODE 1 ROPE_KV  one thread per (row, column) of a fused q|k|v row [QW | KW | KW] (ldi): q columns
+//                   rotated (HF rotate_half, heads of 64) into q16 [rows, QW] (ldo); k columns rotated
+//                   into the cache row kc[pos[r]] and v copied into vc[pos[r]] ([CTX, KW] f16). The
+//                   table (binding 2, f32 [CTX, 64]) holds cos in [0, 32) and sin in [32, 64) per
+//                   position. out = x * cos + other * sin, each product rounded, then the sum.
+//   MODE 2 SWIGLU   one thread per (row, column) of W: y = silu(gu[r, c]) * gu[r, W + c] (gate | up).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const bool OUT_F32 = false;
+
+layout(std430, binding = 0) readonly buffer BufI { float xi[]; };
+layout(std430, binding = 1) writeonly buffer BufO16 { float16_t o16[]; };
+layout(std430, binding = 1) writeonly buffer BufO32 { float o32[]; };
+layout(std430, binding = 2) readonly buffer BufG { float gt[]; };
+layout(std430, binding = 3) readonly buffer BufPos { uint pos[]; };
+layout(std430, binding = 4) writeonly buffer BufK { float16_t kc[]; };
+layout(std430, binding = 5) writeonly buffer BufV { float16_t vc[]; };
+
+layout(push_constant) uniform Push { uint rows; uint W; uint ldi; uint ldo; uint QW; uint KW; float eps; } p;
+
+shared float red[256];
+
+void main() {
+    if (MODE == 0u) {
+        const uint tid = gl_LocalInvocationID.x;
+        const uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        if (row >= p.rows) return;
+        precise float s = 0.0;
+        for (uint i = tid; i < p.W; i += 256u) { float v = xi[row * p.ldi + i]; s = fma(v, v, s); }
+        red[tid] = s;
+        barrier();
+        TREE_SUM(red, tid, 256u)
+        const float inv = rsqrt_acc(div_acc(red[0], float(p.W)) + p.eps);
+        for (uint i = tid; i < p.W; i += 256u) {
+            precise float t = xi[row * p.ldi + i] * inv;
+            precise float y = t * gt[i];
+            uint k = row * p.ldo + i;
+            if (OUT_F32) o32[k] = y; else o16[k] = float16_t(y);
+        }
+        return;
+    }
+    const uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u;
+    if (MODE == 1u) {
+        const uint cols = p.QW + 2u * p.KW;
+        if (gid >= p.rows * cols) return;
+        const uint r = gid / cols, c = gid % cols;
+        const uint base = r * p.ldi;
+        const uint ps = pos[r];
+        if (c >= p.QW + p.KW) { vc[ps * p.KW + (c - p.QW - p.KW)] = float16_t(xi[base + c]); return; }
+        const uint d = c % 64u, j = d % 32u;
+        const float cs = gt[ps * 64u + j], sn = gt[ps * 64u + 32u + j];
+        const float x = xi[base + c];
+        const float other = d < 32u ? -xi[base + c + 32u] : xi[base + c - 32u];
+        precise float t1 = x * cs;
+        precise float t2 = other * sn;
+        precise float y = t1 + t2;
+        if (c < p.QW) o16[r * p.ldo + c] = float16_t(y);
+        else kc[ps * p.KW + (c - p.QW)] = float16_t(y);
+        return;
+    }
+    if (gid >= p.rows * p.W) return;
+    const uint r = gid / p.W, c = gid % p.W;
+    const float g = xi[r * p.ldi + c], u = xi[r * p.ldi + p.W + c];
+    precise float y = act_apply(ACT_SILU, g) * u;
+    if (OUT_F32) o32[r * p.ldo + c] = y; else o16[r * p.ldo + c] = float16_t(y);
+}

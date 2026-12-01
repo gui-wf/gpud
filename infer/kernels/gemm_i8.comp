@@ -1,0 +1,132 @@
+#version 460
+// K15 gemm_i8: C[m, n] = (A[m, :] . Wq[n, :]) * scale[n] (+ R[m, n]) on the matrix units, for the
+// decoder LMs' prefill. A is f16 row-major (lda), the weights int8 rows with an f32 scale per row (the
+// blob's I8Rows layout, the same bytes K3 W_I8 reads), C f32 or f16, R an optional f32 residual.
+// The K1 blocked structure: SGM x SGN subgroups share one (SGM*WM*16) x (SGN*WN*16) block, the A and B
+// tiles of each KSTEPS*16-wide K step are staged once in shared memory (B's int8 converted to f16,
+// exact: every int8 is an f16 integer), then each subgroup multiplies its WM x WN tiles. Every
+// output's sum is the sequence of 16x16x16 coopMatMulAdd over k tiles 0, 1, 2, ... in order; the scale
+// is applied once to the finished sum, then the residual is added. A row's bits depend on K and the
+// spec only, never on M, the row's block or its neighbours. K % 16 == 0 (checked by the manifest).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;               // = SG * SGM * SGN //@tile
+layout(constant_id = 1) const uint SG = 32; //@tile
+layout(constant_id = 2) const uint WM = 2; //@tile
+layout(constant_id = 3) const uint WN = 2; //@tile
+layout(constant_id = 4) const uint SGM = 2; //@tile
+layout(constant_id = 5) const uint SGN = 2; //@tile
+layout(constant_id = 6) const uint KSTEPS = 2;   // 16-wide k tiles per shared-memory stage //@tile
+layout(constant_id = 7) const bool OUT_F32 = true;
+layout(constant_id = 8) const bool HAS_RES = false;
+// DIRECT_C: the accumulators are stored straight into C (f32, full tiles only: M % BM == 0 and
+// N % BN == 0, checked by the manifest) and the epilogue rescales them in place, so the BM x BN f32
+// staging is gone and larger tiles fit. The epilogue's arithmetic is unchanged.
+layout(constant_id = 9) const bool DIRECT_C = false; //@tile
+
+layout(std430, binding = 0) readonly buffer BufA { float16_t a[]; };
+layout(std430, binding = 0) readonly buffer BufA4 { uvec4 a4[]; };
+layout(std430, binding = 1) readonly buffer BufB4 { uvec4 b4[]; };
+layout(std430, binding = 2) writeonly buffer BufC16 { float16_t c16[]; };
+layout(std430, binding = 2) writeonly buffer BufC32 { float c32[]; };
+layout(std430, binding = 2) coherent buffer BufC32rw { float c32rw[]; };
+layout(std430, binding = 3) readonly buffer BufS { float wscale[]; };
+layout(std430, binding = 4) readonly buffer BufR { float r32[]; };
+
+layout(push_constant) uniform Push { uint M; uint N; uint K; uint lda; uint ldc; uint ldr; } p;
+
+const uint BM = SGM * WM * 16u;
+const uint BN = SGN * WN * 16u;
+const uint KS = KSTEPS * 16u; // K per stage
+const uint KP = KS + 8u;      // padded row stride in shared (elements)
+shared float16_t sA[BM * KP];
+shared float16_t sB[BN * KP];
+shared float sC[DIRECT_C ? 1u : BM * BN];
+
+void stage_a(uint m0, uint k0) {
+    const uint WG = gl_WorkGroupSize.x;
+    for (uint e = gl_LocalInvocationID.x; e < BM * (KS / 8u); e += WG) {
+        const uint r = e / (KS / 8u), c = (e % (KS / 8u)) * 8u;
+        const uint g = m0 + r, gk = k0 + c;
+        const uint so = r * KP + c;
+        const uint idx = g * p.lda + gk;
+        if (g < p.M && gk + 8u <= p.K && (idx & 7u) == 0u) {
+            uvec4 v = a4[idx / 8u];
+            uint w[4] = uint[4](v.x, v.y, v.z, v.w);
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                f16vec2 h = unpackFloat2x16(w[q]);
+                sA[so + 2u * q] = h.x;
+                sA[so + 2u * q + 1u] = h.y;
+            }
+        } else {
+            [[unroll]] for (uint q = 0u; q < 8u; ++q) sA[so + q] = (g < p.M && gk + q < p.K) ? a[idx + q] : float16_t(0.0);
+        }
+    }
+}
+
+// 16 int8 weights per 16-byte load (K % 16 == 0, rows start on 16-byte boundaries).
+void stage_b(uint n0, uint k0) {
+    const uint WG = gl_WorkGroupSize.x;
+    for (uint e = gl_LocalInvocationID.x; e < BN * (KS / 16u); e += WG) {
+        const uint r = e / (KS / 16u), c = (e % (KS / 16u)) * 16u;
+        const uint g = n0 + r, gk = k0 + c;
+        const uint so = r * KP + c;
+        uvec4 v = uvec4(0u);
+        if (g < p.N && gk < p.K) v = b4[(g * p.K + gk) / 16u];
+        uint w[4] = uint[4](v.x, v.y, v.z, v.w);
+        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+            f16vec4 h = f16vec4(unpack8(int(w[q])));
+            [[unroll]] for (uint t = 0u; t < 4u; ++t) sB[so + 4u * q + t] = h[t];
+        }
+    }
+}
+
+void main() {
+    const uint sgid = gl_SubgroupID;
+    const uint sgm = sgid / SGN, sgn = sgid % SGN;
+    const uint m0 = gl_WorkGroupID.x * BM;
+    const uint n0 = gl_WorkGroupID.y * BN;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[WM * WN];
+    [[unroll]] for (uint i = 0u; i < WM * WN; ++i) acc[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[WM];
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+
+    const uint KT = p.K / 16u;
+    for (uint k0 = 0u; k0 < p.K; k0 += KS) {
+        barrier();
+        stage_a(m0, k0);
+        stage_b(n0, k0);
+        barrier();
+        [[unroll]] for (uint kk = 0u; kk < KSTEPS; ++kk) {
+            if (k0 / 16u + kk >= KT) break;
+            [[unroll]] for (uint i = 0u; i < WM; ++i) coopMatLoad(ma[i], sA, (sgm * WM * 16u + i * 16u) * KP + kk * 16u, KP, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0u; j < WN; ++j) {
+                coopMatLoad(mb, sB, (sgn * WN * 16u + j * 16u) * KP + kk * 16u, KP, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint i = 0u; i < WM; ++i) acc[i * WN + j] = coopMatMulAdd(ma[i], mb, acc[i * WN + j]);
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < WM; ++i) {
+        [[unroll]] for (uint j = 0u; j < WN; ++j) {
+            if (DIRECT_C) coopMatStore(acc[i * WN + j], c32rw, (m0 + sgm * WM * 16u + i * 16u) * p.ldc + n0 + sgn * WN * 16u + j * 16u, p.ldc, gl_CooperativeMatrixLayoutRowMajor);
+            else coopMatStore(acc[i * WN + j], sC, (sgm * WM * 16u + i * 16u) * BN + sgn * WN * 16u + j * 16u, BN, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    if (DIRECT_C) memoryBarrierBuffer();
+    barrier();
+    const uint WG = gl_WorkGroupSize.x;
+    for (uint e = gl_LocalInvocationID.x; e < BM * BN; e += WG) {
+        uint r = e / BN, c = e % BN;
+        uint gm = m0 + r, gn = n0 + c;
+        if (gm >= p.M || gn >= p.N) continue;
+        uint ci = gm * p.ldc + gn;
+        precise float y = (DIRECT_C ? c32rw[ci] : sC[e]) * wscale[gn];
+        if (HAS_RES) y = y + r32[gm * p.ldr + gn];
+        if (DIRECT_C) c32rw[ci] = y; else if (OUT_F32) c32[ci] = y; else c16[ci] = float16_t(y);
+    }
+}

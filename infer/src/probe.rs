@@ -174,6 +174,40 @@ fn build(caps: &crate::caps::Caps) -> Result<Bat, Error> {
     let tc = s.in32("lstmseq.c", (2 * nb * h) as usize, 0.0);
     let to = s.out("lstmseq.out", (nb * st * 2 * h) as u64 * 4);
     ops::forced::lstm_seq(&mut s.b, "k17", LstmSeqSpec { H: h, WG_X: 4 * h, SEQ: 4 }, LstmSeqPush { B: nb, T: st, ldz: 8 * h, ldo: 2 * h, s0: 0, ns: 0, init: 1 }, tz, tw, th, tc, to)?;
+    // the decoder LMs: K15 int8 GEMM, K18 flash and K19 row GQA attention (5 query heads on the one
+    // KV head of the K5 cache above, [24, 1, 64]), K20 RMSNORM, ROPE_KV and SWIGLU
+    let (g5, hd, ctx) = (5u32, 64u32, 24u32); // ctx: the K5 cache's positions
+    if coopmat {
+        let (mi, ni, ki) = (32u32, 64u32, 64u32);
+        let ta = s.in16("i8.a", (mi * ki) as usize, 1.0);
+        let tw = { let d: Vec<u8> = (0..ni * ki).map(|_| (s.g.next() >> 56) as u8).collect(); s.inp("i8.w", d) };
+        let tsc = s.in32("i8.scale", ni as usize, 0.01);
+        let to = s.out("gemm_i8", (mi * ni * 4) as u64);
+        ops::forced::gemm_i8(&mut s.b, "k15", GemmI8Spec { WG_X: 64, SG: 32, WM: 2, WN: 2, SGM: 1, SGN: 2, KSTEPS: 2, OUT_F32: true, HAS_RES: false, DIRECT_C: false },
+            GemmI8Push { M: mi, N: ni, K: ki, lda: ki, ldc: ni, ldr: ni }, ta, tw, tsc, to, None)?;
+    }
+    let tq5 = s.in16("gqa.q", (16 * g5 * hd) as usize, 1.0);
+    if coopmat && caps.can_require(32) {
+        let tl = s.inp("flash.rowlen", u32b(&(0..16).map(|i| 9 + i).collect::<Vec<u32>>()));
+        let to = s.out("attn_flash", (16 * g5 * hd * 4) as u64);
+        ops::forced::attn_flash(&mut s.b, "k18", AttnFlashSpec { WG_X: 32 * g5, SG: 32, G: g5, OUT_F32: true },
+            AttnFlashPush { R: 16, HKV: 1, CTX: ctx, q_st: g5 * hd, o_st: g5 * hd, scale: 0.125 }, g5, tq5, tk, tv, to, tl)?;
+    }
+    let tl = s.inp("gqa.rowlen", u32b(&[24, 9]));
+    let to = s.out("attn_gqa", (2 * g5 * hd * 4) as u64);
+    ops::forced::attn_gqa(&mut s.b, "k19", AttnGqaSpec { WG_X: 64, D: hd, CH: 8, MAXCH: 4, OUT_F32: true, G: g5 },
+        AttnGqaPush { HKV: 1, CTX: ctx, q_st: g5 * hd, o_st: g5 * hd, scale: 0.125 }, 2, g5, tq5, tk, tv, to, tl)?;
+    let tx = s.in32("glue.x", 4 * 3 * hd as usize, 1.0);
+    let tg = s.in32("glue.g", hd as usize, 1.0);
+    let to = s.out("lm_glue.rmsnorm", (4 * hd * 4) as u64);
+    ops::rmsnorm(&mut s.b, "k20a", true, LmGluePush { rows: 4, W: hd, ldi: 3 * hd, ldo: hd, QW: 0, KW: 0, eps: 1e-5 }, tx, to, tg)?;
+    // a two-position cache, both rows written (in swapped order), so every output byte is defined
+    let ttab = s.in32("glue.table", 2 * 64, 1.0);
+    let tpos = s.inp("glue.pos", u32b(&[1, 0]));
+    let (tq, tkc, tvc) = (s.out("lm_glue.rope.q", 2 * hd as u64 * 2), s.out("lm_glue.rope.k", 2 * hd as u64 * 2), s.out("lm_glue.rope.v", 2 * hd as u64 * 2));
+    ops::rope_kv(&mut s.b, "k20b", LmGluePush { rows: 2, W: 0, ldi: 3 * hd, ldo: hd, QW: hd, KW: hd, eps: 0.0 }, 2, tx, tq, ttab, tpos, tkc, tvc)?;
+    let to = s.out("lm_glue.swiglu", 2 * hd as u64 * 2);
+    ops::swiglu(&mut s.b, "k20c", LmGluePush { rows: 2, W: hd, ldi: 3 * hd, ldo: hd, QW: 0, KW: 0, eps: 0.0 }, tx, to)?;
     Ok(s)
 }
 
