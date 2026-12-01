@@ -1,0 +1,668 @@
+//! granite-4.2-3b (ibm-granite/granite-4.2-3b, the describe stage's text model) on the kernel library:
+//! greedy generation with a KV cache, chunked prefill and a one-row decode step.
+//!
+//! Architecture (the checkpoint's config.json, `GraniteForCausalLM`, and the GGUF's metadata agree):
+//! a dense decoder, no Mamba/SSM layers. 40 layers, width 2560, 40 query heads and 8 KV heads of 64
+//! (GQA, 5 query heads per KV head), SwiGLU FFN 8192, RMSNorm eps 1e-5 (pre-norm), RoPE (HF rotate_half,
+//! all 64 dims, theta 1e7), no biases, attention scale `attention_multiplier` 1/64 (not 1/sqrt(64)),
+//! embedding, residual and logits multipliers 1.0, untied lm_head, vocabulary 100352.
+//!
+//! Weights: every matrix int8 rows with an f32 scale per row (symmetric absmax, packed once from the
+//! bf16 checkpoint); norms f32; the embedding table f16 rows, read on the host (one row per token, never
+//! uploaded). q|k|v are fused into one [3584, 2560] matrix and gate|up into one [16384, 2560].
+//!
+//! Programs:
+//! - prefill, one per chunk bucket of C rows: per layer K20 RMSNORM, K15 q|k|v (f32), K20 ROPE_KV
+//!   (rotated q, rotated k and v straight into the cache rows of their positions), K18 causal flash GQA
+//!   attention over the cache, K15 o + residual, RMSNORM, K15 gate|up (f32), K20 SWIGLU, K15 down +
+//!   residual. The last layer stops after its K/V: nothing else of it is read. No head.
+//! - decode, one row: the same layers on K3 W_I8 (the same int8 bytes), final RMSNORM, K3 head to
+//!   f32 logits read back; argmax and top-k on the host (K9 takes at most 65536 ids).
+//! A prompt of n tokens prefills tokens 0..n-2 in chunks and feeds token n-1 to the decode step, whose
+//! logits give the first generated token.
+//!
+//! Invariance: every op is row-independent except attention, and a row attends exactly its own
+//! positions 0..pos (the cache rows written by earlier chunks or this one). On K18 a row's bits also
+//! depend on the keys its 16-row tile stages (those below the tile's longest row; the matrix units'
+//! sums are not exact in the zero products), and tiles are sequence rows 16t .. 16t + 15 in every
+//! chunking (buckets are multiples of 16, chunks start at 0); padding rows attend one key, so they
+//! never widen a tile. Padding rows of a chunk sit at the scratch position CTX - 1 (never
+//! live: a sequence holds at most CTX - 1 positions), so a prompt's tokens do not depend on how it was
+//! chunked (tests check it).
+
+use crate::backend::Backend;
+use crate::blob::{self, Blob, Format};
+use crate::ops;
+use crate::plan::{Builder, Kind, Program, RunStats, T};
+use crate::vk::*;
+use crate::Error;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+pub const D: usize = 2560;
+pub const HEADS: usize = 40;
+pub const HKV: usize = 8;
+pub const HD: usize = 64;
+pub const QW: usize = HEADS * HD;
+pub const KW: usize = HKV * HD;
+pub const QKV: usize = QW + 2 * KW;
+pub const FF: usize = 8192;
+pub const LAYERS: usize = 40;
+pub const VOCAB: usize = 100352;
+/// Context of the cache (llama-server's `-c 4096` in the describe stage).
+pub const CTX: usize = 4096;
+pub const ROPE_THETA: f64 = 1e7;
+pub const EPS: f32 = 1e-5;
+pub const ATTN_SCALE: f32 = 0.015625;
+/// `<|im_end|>` (config eos_token_id) and `<|end_of_text|>`: generation stops at either.
+pub const STOP: [u32; 2] = [100257, 100256];
+/// Prefill chunk buckets (rows); a chunk's tokens do not depend on the bucket.
+pub const CHUNKS: [u32; 3] = [32, 128, 512];
+/// The buckets built: CHUNKS, or GRANITE_LM_CHUNKS="32,128" (tests and benches).
+pub fn chunk_buckets() -> Vec<u32> {
+    std::env::var("GRANITE_LM_CHUNKS").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect::<Vec<u32>>()).filter(|v| !v.is_empty()).unwrap_or_else(|| CHUNKS.to_vec())
+}
+/// Slice target in ms of GPU time per submission (as the other models).
+pub const SLICE_MS: f64 = 4.0;
+pub const PRECISION: &str = "granite-lm-i8rows-f16act-f32res-v1";
+/// Pack options: they enter the blob's content address.
+pub const PACK_OPTIONS: &str = "granite-4.2-3b i8rows+f16embed+f32norm v1";
+
+fn cpu_now() -> f64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+}
+fn f32b(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
+fn u32b(v: &[u32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
+
+// ------------------------------------------------------------------------------------------- packing
+
+/// The checkpoint's safetensors shards (model.safetensors.index.json), sorted: the pack's sources.
+pub fn shards(model_dir: &Path) -> Result<Vec<PathBuf>, Error> {
+    let ix: serde_json::Value = serde_json::from_slice(&std::fs::read(model_dir.join("model.safetensors.index.json"))?).map_err(|e| Error::Input(e.to_string()))?;
+    let mut v: Vec<PathBuf> = ix["weight_map"].as_object().ok_or_else(|| Error::Input("index: no weight_map".into()))?.values().filter_map(|f| f.as_str()).map(|f| model_dir.join(f)).collect();
+    v.sort();
+    v.dedup();
+    Ok(v)
+}
+
+/// (blob name, shape, sources concatenated along dim 0, format).
+fn pack_specs() -> Vec<(String, Vec<u64>, Vec<String>, Format)> {
+    let (d, f) = (D as u64, FF as u64);
+    let m = |s: &str| format!("model.{s}");
+    let mut v = vec![("embed".to_string(), vec![VOCAB as u64, d], vec![m("embed_tokens.weight")], Format::F16Rows)];
+    for l in 0..LAYERS {
+        let p = |s: &str| m(&format!("layers.{l}.{s}"));
+        v.push((format!("l{l}.qkv"), vec![QKV as u64, d], vec![p("self_attn.q_proj.weight"), p("self_attn.k_proj.weight"), p("self_attn.v_proj.weight")], Format::I8Rows));
+        v.push((format!("l{l}.o"), vec![d, QW as u64], vec![p("self_attn.o_proj.weight")], Format::I8Rows));
+        v.push((format!("l{l}.gu"), vec![2 * f, d], vec![p("mlp.gate_proj.weight"), p("mlp.up_proj.weight")], Format::I8Rows));
+        v.push((format!("l{l}.down"), vec![d, f], vec![p("mlp.down_proj.weight")], Format::I8Rows));
+        v.push((format!("l{l}.n1"), vec![d], vec![p("input_layernorm.weight")], Format::F32));
+        v.push((format!("l{l}.n2"), vec![d], vec![p("post_attention_layernorm.weight")], Format::F32));
+    }
+    v.push(("norm".into(), vec![d], vec![m("norm.weight")], Format::F32));
+    v.push(("head".into(), vec![VOCAB as u64, d], vec!["lm_head.weight".into()], Format::I8Rows));
+    v
+}
+
+/// Pack the bf16 checkpoint (its shards) into the blob at `out`, one tensor at a time.
+pub fn pack(shards: &[PathBuf], out: &Path) -> Result<(), Error> {
+    let maps: Vec<memmap2::Mmap> = shards.iter().map(|p| { let f = std::fs::File::open(p)?; Ok(unsafe { memmap2::Mmap::map(&f)? }) }).collect::<Result<_, Error>>()?;
+    let sts: Vec<safetensors::SafeTensors> = maps.iter().map(|m| safetensors::SafeTensors::deserialize(m).map_err(|e| Error::Blob(format!("safetensors: {e}")))).collect::<Result<_, _>>()?;
+    let specs = pack_specs();
+    let names: Vec<(String, Vec<u64>)> = specs.iter().map(|(n, s, _, _)| (n.clone(), s.clone())).collect();
+    let fmt: HashMap<String, Format> = specs.iter().map(|(n, _, _, f)| (n.clone(), *f)).collect();
+    blob::write_with(out, &names, |i| {
+        let mut v = Vec::new();
+        for src in &specs[i].2 {
+            let t = sts.iter().find_map(|s| s.tensor(src).ok()).ok_or_else(|| Error::Blob(format!("no tensor {src}")))?;
+            v.extend(blob::tensor_f32(&t)?);
+        }
+        Ok(v)
+    }, |n, _| fmt.get(n).copied())?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------- weights
+
+pub struct Weights {
+    pub address: [u8; 32],
+    blob: Blob,
+    /// name -> (buffer, int8 scale offset)
+    bufs: HashMap<String, (Buffer, u64)>,
+}
+
+impl Weights {
+    pub fn load(dev: &mut Device, blob_path: &Path) -> Result<Weights, Error> {
+        let b = Blob::open(blob_path)?;
+        let mut bufs = HashMap::new();
+        for (name, e) in &b.entries {
+            if name == "embed" { continue; }
+            bufs.insert(name.clone(), (b.upload(dev, name, Residence::Gtt)?, e.scale_offset));
+        }
+        Ok(Weights { address: b.index_hash, blob: b, bufs })
+    }
+    fn get(&self, name: &str) -> Result<(BufRef, u64), Error> {
+        self.bufs.get(name).map(|(b, s)| (Device::handle(b), *s)).ok_or_else(|| Error::Blob(format!("no weight {name}")))
+    }
+    /// The f32 embedding of each token (host lookup of the f16 table).
+    pub fn embed(&self, ids: &[u32]) -> Result<Vec<f32>, Error> {
+        let t = self.blob.bytes("embed")?;
+        let mut v = Vec::with_capacity(ids.len() * D);
+        for &id in ids {
+            if id as usize >= VOCAB { return Err(Error::Input(format!("token {id} outside the vocabulary"))); }
+            let row = &t[id as usize * D * 2..(id as usize + 1) * D * 2];
+            v.extend(row.chunks_exact(2).map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32()));
+        }
+        Ok(v)
+    }
+    pub fn free(self, dev: &mut Device) { for (_, (b, _)) in self.bufs { dev.free(b); } }
+}
+
+/// The KV cache of one sequence ([CTX, 512] f16 per layer, k and v) and the RoPE table [CTX, 64] f32.
+pub struct Cache { k: Vec<Buffer>, v: Vec<Buffer>, table: Buffer }
+
+/// HF's default RoPE: inv_freq[j] = 1 / theta^(2j / 64) in f32, angle = f32(pos) * inv_freq (one f32
+/// product, as the f32 matmul of positions by inv_freq), cos and sin of the f32 angle rounded to f32.
+pub fn rope_table() -> Vec<f32> {
+    let inv: Vec<f32> = (0..HD / 2).map(|j| { let p = (ROPE_THETA as f32 as f64).powf((2 * j) as f32 as f64 / HD as f64) as f32; 1.0f32 / p }).collect();
+    let mut t = vec![0f32; CTX * HD];
+    for pos in 0..CTX {
+        for j in 0..HD / 2 {
+            let a = (pos as f32 * inv[j]) as f64;
+            t[pos * HD + j] = a.cos() as f32;
+            t[pos * HD + HD / 2 + j] = a.sin() as f32;
+        }
+    }
+    t
+}
+
+impl Cache {
+    pub fn new(dev: &mut Device) -> Result<Cache, Error> {
+        let bytes = (CTX * KW * 2) as u64;
+        let mut k = Vec::new();
+        let mut v = Vec::new();
+        // zeroed: calibration reads the whole cache (finite values, the same work every time)
+        let zero = vec![0u8; bytes as usize];
+        for _ in 0..LAYERS {
+            let (kb, vb) = (dev.alloc(Residence::Gtt, bytes)?, dev.alloc(Residence::Gtt, bytes)?);
+            dev.upload(&kb, 0, &zero)?;
+            dev.upload(&vb, 0, &zero)?;
+            k.push(kb);
+            v.push(vb);
+        }
+        let table = dev.alloc(Residence::Gtt, (CTX * HD * 4) as u64)?;
+        dev.upload(&table, 0, &f32b(&rope_table()))?;
+        Ok(Cache { k, v, table })
+    }
+    pub fn free(self, dev: &mut Device) {
+        for b in self.k.into_iter().chain(self.v) { dev.free(b); }
+        dev.free(self.table);
+    }
+}
+
+// ------------------------------------------------------------------------------------------ programs
+
+/// Projections of the decode row: K3 (one row), or K15 (the prefill GEMM on a 16-row tile).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecKernel { Gemv, I8Gemm }
+pub const DEFAULT_DEC: DecKernel = DecKernel::Gemv;
+impl DecKernel { pub fn name(self) -> &'static str { match self { DecKernel::Gemv => "k3i8", DecKernel::I8Gemm => "k15" } } }
+
+/// Prefill attention on K18 (the matrix units) where the device has them, unless GRANITE_LM_ATTN=k19
+/// (the A/B measure); else K19. The two accumulate differently, so the choice is in `Backend` (through
+/// the pipelines) like every other.
+fn flash(dev: &Device) -> bool { dev.caps().has_k1() && std::env::var("GRANITE_LM_ATTN").map(|v| v != "k19").unwrap_or(true) }
+
+/// The int8 GEMM's contract: f32 C, with or without the f32 residual. Its tile is the device's schedule
+/// (on the 860M the shipped table holds the MEASURED best: 2x2 MMA tiles per subgroup, 4x2 subgroups,
+/// 4 k-steps per stage and the direct store where the rows fill 128-row blocks, else 2x4 tiles, 1x2
+/// subgroups staged; 512-row prefill GEMM ms per chunk: staged 1747, direct 2,4,2,2,4 1534, 4,4,2,2,4
+/// 1927, 2,4,4,2,4 1819, 4,4,2,2,2 1512, 2,2,4,2,4 1435).
+fn i8c(res: bool) -> GemmI8Contract { GemmI8Contract { OUT_F32: true, HAS_RES: res } }
+
+struct Ctx<'a> { b: Builder, w: &'a Weights, ext: HashMap<String, T>, rows: usize }
+
+impl<'a> Ctx<'a> {
+    fn ext(&mut self, name: &str) -> Result<T, Error> {
+        if let Some(t) = self.ext.get(name) { return Ok(*t); }
+        let (r, _) = self.w.get(name)?;
+        let t = self.b.external(name, Kind::Weight, r);
+        self.ext.insert(name.into(), t);
+        Ok(t)
+    }
+    /// (int8 matrix view, scale view) of an I8Rows entry of n rows of k.
+    fn mat(&mut self, name: &str, n: usize, k: usize) -> Result<(T, T), Error> {
+        let key = format!("{name}#q");
+        if let (Some(q), Some(s)) = (self.ext.get(&key).copied(), self.ext.get(&format!("{name}#s")).copied()) { return Ok((q, s)); }
+        let (_, so) = self.w.get(name)?;
+        let t = self.ext(name)?;
+        let q = self.b.view(&key, t, 0, (n * k) as u64)?;
+        let s = self.b.view(&format!("{name}#s"), t, so, (n * 4) as u64)?;
+        self.ext.insert(key, q);
+        self.ext.insert(format!("{name}#s"), s);
+        Ok((q, s))
+    }
+    fn inter(&mut self, name: &str, bytes: usize) -> T { self.b.tensor(name, Kind::Intermediate, bytes as u64) }
+    fn norm(&mut self, label: &str, x: T, g: &str, out32: bool) -> Result<T, Error> {
+        let gt = self.ext(g)?;
+        let y = self.inter(&format!("{label}.y"), self.rows * D * if out32 { 4 } else { 2 });
+        ops::rmsnorm(&mut self.b, label, out32, LmGluePush { rows: self.rows as u32, W: D as u32, ldi: D as u32, ldo: D as u32, QW: 0, KW: 0, eps: EPS }, x, y, gt)?;
+        Ok(y)
+    }
+    /// y = x . W^T * scale (+ res): K15 for chunks, K3 or K15 for the decode row.
+    #[allow(clippy::too_many_arguments)]
+    fn lin(&mut self, label: &str, x: T, k: usize, wname: &str, n: usize, res: Option<T>, dec: Option<DecKernel>, out: Option<T>) -> Result<T, Error> {
+        let (q, s) = self.mat(wname, n, k)?;
+        let y = match out { Some(y) => y, None => self.inter(&format!("{label}.y"), self.rows * n * 4) };
+        let r = self.rows as u32;
+        match dec {
+            Some(DecKernel::Gemv) => ops::gemv(&mut self.b, label, GemvRowsContract { RMAX: 1, ACT: 0, HAS_BIAS: false, HAS_RES: res.is_some(), RES_FIRST: false, OUT_F32: true, RES_F32: true, X_F32: false, W_I8: true, W_F32: false },
+                GemvRowsPush { R: r, N: n as u32, K: k as u32, ldx: k as u32, ldy: n as u32, ldr: n as u32, alpha: 1.0 }, x, q, y, None, res, Some(s))?,
+            _ => ops::gemm_i8(&mut self.b, label, i8c(res.is_some()), GemmI8Push { M: r, N: n as u32, K: k as u32, lda: k as u32, ldc: n as u32, ldr: n as u32 }, x, q, s, y, res)?,
+        }
+        Ok(y)
+    }
+}
+
+/// One program: a prefill chunk (`dec` None, rows = the bucket) or the decode row.
+pub struct LmProg {
+    pub prog: Program,
+    pub rows: u32,
+    x: T, pos: T, len: T,
+    logits: Option<T>,
+}
+
+pub fn build(dev: &mut Device, w: &Weights, cache: &Cache, rows: u32, dec: Option<DecKernel>) -> Result<LmProg, Error> {
+    let r = rows as usize;
+    let flash = flash(dev);
+    let mut c = Ctx { b: Builder::for_device(dev), w, ext: HashMap::new(), rows: r };
+    let x0 = c.b.tensor("x", Kind::Input, (r * D * 4) as u64);
+    let pos = c.b.tensor("pos", Kind::Input, (r * 4) as u64);
+    let len = c.b.tensor("len", Kind::Input, (r * 4) as u64);
+    let table = c.b.external("rope", Kind::Weight, Device::handle(&cache.table));
+    let mut x = x0;
+    for l in 0..LAYERS {
+        let p = format!("l{l}");
+        let kc = c.b.external(&format!("kc{l}"), Kind::Cache, Device::handle(&cache.k[l]));
+        let vc = c.b.external(&format!("vc{l}"), Kind::Cache, Device::handle(&cache.v[l]));
+        let h = c.norm(&format!("{p}.n1"), x, &format!("{p}.n1"), false)?;
+        let qkv = c.lin(&format!("{p}.qkv"), h, D, &format!("{p}.qkv"), QKV, None, dec, None)?;
+        let q = c.inter(&format!("{p}.q"), r * QW * 2);
+        ops::rope_kv(&mut c.b, &format!("{p}.rope"), LmGluePush { rows, W: 0, ldi: QKV as u32, ldo: QW as u32, QW: QW as u32, KW: KW as u32, eps: 0.0 }, CTX as u32, qkv, q, table, pos, kc, vc)?;
+        if dec.is_none() && l == LAYERS - 1 { break; }
+        let att = c.inter(&format!("{p}.att"), r * QW * 2);
+        if dec.is_none() && flash {
+            ops::attn_flash(&mut c.b, &format!("{p}.attn"), AttnFlashContract { G: (HEADS / HKV) as u32, OUT_F32: false },
+                AttnFlashPush { R: rows, HKV: HKV as u32, CTX: CTX as u32, q_st: QW as u32, o_st: QW as u32, scale: ATTN_SCALE }, HEADS as u32, q, kc, vc, att, len)?;
+        } else {
+        ops::attn_gqa(&mut c.b, &format!("{p}.attn"), AttnGqaContract { D: HD as u32, MAXCH: (CTX as u32).div_ceil(32), OUT_F32: false, G: (HEADS / HKV) as u32 },
+            AttnGqaPush { HKV: HKV as u32, CTX: CTX as u32, q_st: QW as u32, o_st: QW as u32, scale: ATTN_SCALE }, rows, HEADS as u32, q, kc, vc, att, len)?;
+        }
+        let x2 = c.lin(&format!("{p}.o"), att, QW, &format!("{p}.o"), D, Some(x), dec, None)?;
+        let h2 = c.norm(&format!("{p}.n2"), x2, &format!("{p}.n2"), false)?;
+        let gu = c.lin(&format!("{p}.gu"), h2, D, &format!("{p}.gu"), 2 * FF, None, dec, None)?;
+        let a = c.inter(&format!("{p}.act"), r * FF * 2);
+        ops::swiglu(&mut c.b, &format!("{p}.swiglu"), LmGluePush { rows, W: FF as u32, ldi: (2 * FF) as u32, ldo: FF as u32, QW: 0, KW: 0, eps: 0.0 }, gu, a)?;
+        x = c.lin(&format!("{p}.down"), a, FF, &format!("{p}.down"), D, Some(x2), dec, None)?;
+    }
+    let mut logits = None;
+    if dec.is_some() {
+        let hf = c.norm("norm", x, "norm", false)?;
+        let lg = c.b.tensor("logits", Kind::Output, (r * VOCAB * 4) as u64);
+        c.lin("head", hf, D, "head", VOCAB, None, dec, Some(lg))?;
+        logits = Some(lg);
+    }
+    let prog = c.b.finish(dev)?;
+    let p = LmProg { prog, rows, x: x0, pos, len, logits };
+    p.write_worst(dev)?;
+    Ok(p)
+}
+
+impl LmProg {
+    /// The inputs `calibrate` measures (GPU SAFETY): every row at the scratch position (never live, so a
+    /// sequence's cache is untouched) attending the whole cache, CTX - 1 keys, the most any run reads.
+    /// Calibrated on padding rows (one key each) attention measured nearly free, and slices packed on
+    /// that would overrun on a long prompt.
+    pub fn write_worst(&self, dev: &mut Device) -> Result<(), Error> {
+        let r = self.rows as usize;
+        self.prog.write(dev, self.x, 0, &f32b(&vec![0f32; r * D]))?;
+        self.prog.write(dev, self.pos, 0, &u32b(&vec![(CTX - 1) as u32; r]))?;
+        self.prog.write(dev, self.len, 0, &u32b(&vec![(CTX - 1) as u32; r]))?;
+        Ok(())
+    }
+    /// Rows 0..n: embeddings `x` at positions p0.. ; padding rows at the scratch position CTX - 1.
+    fn write(&self, dev: &mut Device, x: &[f32], p0: usize, _ids: &[u32]) -> Result<(), Error> {
+        let r = self.rows as usize;
+        let n = x.len() / D;
+        if n > r || (n > 0 && p0 + n > CTX - 1) { return Err(Error::Input(format!("{n} rows at {p0} (bucket {r}, context {CTX})"))); }
+        let mut xs = vec![0f32; r * D];
+        xs[..x.len()].copy_from_slice(x);
+        let pos: Vec<u32> = (0..r).map(|i| if i < n { (p0 + i) as u32 } else { (CTX - 1) as u32 }).collect();
+        let len: Vec<u32> = (0..r).map(|i| if i < n { (p0 + i + 1) as u32 } else { 1 }).collect();
+        self.prog.write(dev, self.x, 0, &f32b(&xs))?;
+        self.prog.write(dev, self.pos, 0, &u32b(&pos))?;
+        self.prog.write(dev, self.len, 0, &u32b(&len))?;
+        Ok(())
+    }
+    pub fn run(&self, dev: &mut Device, x: &[f32], p0: usize) -> Result<RunStats, Error> {
+        self.write(dev, x, p0, &[])?;
+        self.prog.run(dev)
+    }
+    pub fn logits(&self, dev: &mut Device) -> Result<Vec<f32>, Error> {
+        let t = self.logits.ok_or_else(|| Error::Plan("a prefill program has no logits".into()))?;
+        Ok(self.prog.read(dev, t, 0, (VOCAB * 4) as u64)?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    }
+    pub fn free(self, dev: &mut Device) { self.prog.free(dev); }
+}
+
+// ------------------------------------------------------------------------------------------- engine
+
+/// GRANITE_LM_PROFILE=1: calibrated GPU ms by op kind (label without layer and split index).
+fn profile(what: &str, p: &Program) {
+    if std::env::var_os("GRANITE_LM_PROFILE").is_none() { return; }
+    let Some(m) = &p.measured else { return };
+    let mut by: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    for (t, l) in m.iter().zip(p.op_labels()) {
+        let k: String = l.split('#').next().unwrap_or("").split('.').filter(|x| !x.starts_with('l') || x.len() == 1 || !x[1..].chars().all(|c| c.is_ascii_digit())).collect::<Vec<_>>().join(".");
+        let e = by.entry(k).or_default();
+        e.0 += t * 1e3;
+        e.1 += 1;
+    }
+    let total: f64 = m.iter().sum::<f64>() * 1e3;
+    let mx = m.iter().cloned().fold(0.0, f64::max) * 1e3;
+    eprintln!("profile {what}: {} ops, {} slices, {total:.1} ms, max op {mx:.2} ms; {:?}", m.len(), p.slices.len(), by.iter().map(|(k, (t, n))| format!("{k} {t:.1}ms/{n}")).collect::<Vec<_>>());
+}
+
+/// The chunk plan of a prefill of n rows: the largest bucket that the rest fills, else the smallest
+/// bucket (the last chunk), so at most one chunk is padded.
+pub fn chunk_plan(n: usize, buckets: &[u32]) -> Vec<(u32, usize)> {
+    let mut b: Vec<u32> = buckets.to_vec();
+    b.sort();
+    let mut out = Vec::new();
+    let mut left = n;
+    while left > 0 {
+        let c = b.iter().rev().copied().find(|&c| c as usize <= left).unwrap_or(b[0]);
+        let take = (c as usize).min(left);
+        out.push((c, take));
+        left -= take;
+    }
+    out
+}
+
+/// One step's candidates: the top-k (id, logit) by logit descending then id ascending, and the
+/// log-sum-exp of the row (logprob = logit - lse).
+#[derive(Clone, Debug)]
+pub struct Step { pub top: Vec<(u32, f32)>, pub lse: f32 }
+
+pub fn top_k(logits: &[f32], k: usize) -> Step {
+    let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+    let mut mx = f32::NEG_INFINITY;
+    for (i, &l) in logits.iter().enumerate() {
+        mx = mx.max(l);
+        if top.len() < k || l > top[top.len() - 1].1 {
+            let at = top.iter().position(|&(_, t)| l > t).unwrap_or(top.len());
+            top.insert(at, (i as u32, l));
+            top.truncate(k);
+        }
+    }
+    let s: f64 = logits.iter().map(|&l| ((l - mx) as f64).exp()).sum();
+    Step { top, lse: mx + s.ln() as f32 }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Cost { pub cpu_s: f64, pub gpu_s: f64 }
+
+/// Decode options of a request. temperature 0 is greedy (argmax, ties to the lowest id). Otherwise
+/// the host samples from softmax(logits / temperature) restricted to the top_k ids (0: all) and then
+/// to the smallest prefix whose mass reaches top_p, in f64, with a draw keyed by (seed, step): the
+/// same request gives the same tokens. Stop strings end the text before their first occurrence.
+#[derive(Clone, Debug)]
+pub struct Sampling { pub temperature: f32, pub top_k: usize, pub top_p: f32, pub seed: u64, pub stop: Vec<String> }
+impl Default for Sampling { fn default() -> Self { Sampling { temperature: 0.0, top_k: 0, top_p: 1.0, seed: 0, stop: Vec::new() } } }
+
+/// Why a run ended: a stop token or stop string, or max_new.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finish { Stop, Length }
+impl Finish { pub fn name(self) -> &'static str { match self { Finish::Stop => "stop", Finish::Length => "length" } } }
+
+/// splitmix64 of (seed, step) to a uniform in [0, 1) (53 bits).
+fn draw(seed: u64, step: u64) -> f64 {
+    let mut z = seed ^ step.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0xD1B5_4A32_D192_ED03);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// The next token of `logits` under `s` at decode step `step`.
+pub fn sample(logits: &[f32], s: &Sampling, step: u64) -> u32 {
+    if s.temperature <= 0.0 {
+        let mut best = 0usize;
+        for (i, &l) in logits.iter().enumerate() { if l > logits[best] { best = i; } }
+        return best as u32;
+    }
+    let mut ids: Vec<u32> = (0..logits.len() as u32).collect();
+    ids.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]).then(a.cmp(&b)));
+    if s.top_k > 0 { ids.truncate(s.top_k); }
+    let t = s.temperature as f64;
+    let mx = logits[ids[0] as usize] as f64;
+    let w: Vec<f64> = ids.iter().map(|&i| ((logits[i as usize] as f64 - mx) / t).exp()).collect();
+    let total: f64 = w.iter().sum();
+    let mut keep = ids.len();
+    if s.top_p < 1.0 {
+        let mut acc = 0.0;
+        for (k, x) in w.iter().enumerate() { acc += x / total; if acc >= s.top_p as f64 { keep = k + 1; break; } }
+    }
+    let mass: f64 = w[..keep].iter().sum();
+    let u = draw(s.seed, step) * mass;
+    let mut acc = 0.0;
+    for k in 0..keep { acc += w[k]; if u < acc { return ids[k]; } }
+    ids[keep - 1]
+}
+
+/// A generation in progress: the device advances it one unit (a prefill chunk or a decode step) at a time.
+pub struct Run {
+    pub prompt: Vec<u32>,
+    pub max_new: usize,
+    /// Teacher forcing: feed these tokens instead of the argmax (equivalence tests).
+    pub forced: Option<Vec<u32>>,
+    pub keep_steps: bool,
+    plan: Vec<(u32, usize)>,
+    next_chunk: usize,
+    pos: usize,
+    pub tokens: Vec<u32>,
+    pub steps: Vec<Step>,
+    pub done: bool,
+    pub cost: Cost,
+    pub sampling: Sampling,
+    pub finish: Finish,
+    feed: u32,
+}
+
+pub struct GraniteLm {
+    pub weights: Weights,
+    cache: Cache,
+    prefill: BTreeMap<u32, LmProg>,
+    decode: LmProg,
+    pub dec: DecKernel,
+    pub tokenizer: tokenizers::Tokenizer,
+    pub gpu_s: f64,
+    pub max_slice_ms: f64,
+    /// a sequence is using the cache
+    busy: bool,
+}
+
+pub fn tokenizer(model_dir: &Path) -> Result<tokenizers::Tokenizer, Error> {
+    let mut t = tokenizers::Tokenizer::from_file(model_dir.join("tokenizer.json")).map_err(|e| Error::Input(e.to_string()))?;
+    t.with_padding(None);
+    t.with_truncation(None).map_err(|e| Error::Input(e.to_string()))?;
+    Ok(t)
+}
+
+/// The describe stage's prompt as llama-server renders it with the checkpoint's chat template and
+/// `--reasoning off` (enable_thinking false): system and user turns, then the generation prompt with
+/// an empty think block. Only plain system/user/assistant turns are accepted.
+pub fn render(messages: &[(String, String)]) -> Result<String, Error> {
+    let mut s = String::new();
+    let (sys, rest) = match messages.first() { Some((r, c)) if r == "system" => (c.as_str(), &messages[1..]), _ => ("", messages) };
+    s += "<|im_start|>system\n";
+    s += sys;
+    s += "<|im_end|>\n";
+    for (role, content) in rest {
+        if role != "user" && role != "assistant" { return Err(Error::Input(format!("role {role}: only system, user and assistant turns"))); }
+        s += &format!("<|im_start|>{role}\n{content}<|im_end|>\n");
+    }
+    s += "<|im_start|>assistant\n<think></think>";
+    Ok(s)
+}
+
+impl GraniteLm {
+    pub fn load(dev: &mut Device, model_dir: &Path, blob_path: &Path, dec: DecKernel, slice_ms: f64) -> Result<GraniteLm, Error> {
+        let weights = Weights::load(dev, blob_path)?;
+        let cache = Cache::new(dev)?;
+        let mut prefill = BTreeMap::new();
+        for c in chunk_buckets() {
+            let mut p = build(dev, &weights, &cache, c, None)?;
+            p.prog.calibrate(dev, slice_ms)?;
+            profile(&format!("prefill {c}"), &p.prog);
+            prefill.insert(c, p);
+        }
+        let mut decode = build(dev, &weights, &cache, 1, Some(dec))?;
+        decode.prog.calibrate(dev, slice_ms)?;
+        profile("decode", &decode.prog);
+        Ok(GraniteLm { weights, cache, prefill, decode, dec, tokenizer: tokenizer(model_dir)?, gpu_s: 0.0, max_slice_ms: 0.0, busy: false })
+    }
+
+    pub fn encode(&self, prompt: &str) -> Result<Vec<u32>, Error> {
+        Ok(self.tokenizer.encode(prompt, false).map_err(|e| Error::Input(e.to_string()))?.get_ids().to_vec())
+    }
+    pub fn decode_text(&self, ids: &[u32]) -> String {
+        self.tokenizer.decode(ids, true).unwrap_or_default()
+    }
+
+    pub fn start(&mut self, prompt: Vec<u32>, max_new: usize, forced: Option<Vec<u32>>, keep_steps: bool) -> Result<Run, Error> {
+        let b = self.prefill_buckets();
+        self.start_with(prompt, max_new, forced, keep_steps, &b)
+    }
+
+    /// `start` with the prefill chunked over a subset of the built buckets (T4: chunking changes no bit).
+    pub fn start_with(&mut self, prompt: Vec<u32>, max_new: usize, forced: Option<Vec<u32>>, keep_steps: bool, buckets: &[u32]) -> Result<Run, Error> {
+        if buckets.is_empty() || buckets.iter().any(|b| !self.prefill.contains_key(b)) { return Err(Error::Input(format!("buckets {buckets:?} not built"))); }
+        if prompt.is_empty() { return Err(Error::Input("empty prompt".into())); }
+        let max_new = forced.as_ref().map(|f| f.len()).unwrap_or(max_new);
+        if prompt.len() + max_new > CTX - 1 { return Err(Error::Input(format!("{} prompt tokens + {max_new} exceed the context of {}", prompt.len(), CTX - 1))); }
+        if self.busy { return Err(Error::Input("granite-lm: one sequence at a time".into())); }
+        self.busy = true;
+        let plan = chunk_plan(prompt.len() - 1, buckets);
+        let feed = *prompt.last().unwrap();
+        Ok(Run { prompt, max_new, forced, keep_steps, plan, next_chunk: 0, pos: 0, tokens: Vec::new(), steps: Vec::new(), done: max_new == 0, cost: Cost::default(), sampling: Sampling::default(), finish: Finish::Length, feed })
+    }
+
+    /// Advance a run by one unit. The run is done when `run.done`.
+    pub fn step(&mut self, dev: &mut Device, run: &mut Run) -> Result<(), Error> {
+        if run.done { return Ok(()); }
+        let c0 = cpu_now();
+        let st = if run.next_chunk < run.plan.len() {
+            let (b, n) = run.plan[run.next_chunk];
+            let x = self.weights.embed(&run.prompt[run.pos..run.pos + n])?;
+            let st = self.prefill[&b].run(dev, &x, run.pos)?;
+            run.pos += n;
+            run.next_chunk += 1;
+            st
+        } else {
+            let x = self.weights.embed(&[run.feed])?;
+            let st = self.decode.run(dev, &x, run.pos)?;
+            run.pos += 1;
+            let lg = self.decode.logits(dev)?;
+            let s = top_k(&lg, 5);
+            let i = run.tokens.len();
+            let tok = match &run.forced { Some(f) => f[i], None => sample(&lg, &run.sampling, i as u64) };
+            if run.keep_steps { run.steps.push(s); }
+            run.tokens.push(tok);
+            run.feed = tok;
+            if run.forced.is_none() && (STOP.contains(&tok) || self.stop_at(run).is_some()) { run.done = true; run.finish = Finish::Stop; }
+            else if run.tokens.len() >= run.max_new { run.done = true; }
+            st
+        };
+        self.gpu_s += st.gpu_s;
+        self.max_slice_ms = self.max_slice_ms.max(st.max_slice_ms());
+        run.cost.gpu_s += st.gpu_s;
+        run.cost.cpu_s += cpu_now() - c0;
+        if run.done { self.busy = false; }
+        Ok(())
+    }
+
+    /// Drop a run (cancel): the cache is free again.
+    pub fn abandon(&mut self, _run: Run) { self.busy = false; }
+
+    /// Generate to the end in one call (the bench and the tests).
+    pub fn generate(&mut self, dev: &mut Device, prompt: Vec<u32>, max_new: usize, forced: Option<Vec<u32>>, keep_steps: bool) -> Result<Run, Error> {
+        let mut run = self.start(prompt, max_new, forced, keep_steps)?;
+        while !run.done {
+            if let Err(e) = self.step(dev, &mut run) { self.busy = false; return Err(e); }
+        }
+        Ok(run)
+    }
+
+    /// The generated text: tokens before a stop token, special tokens skipped, cut before the first
+    /// stop string.
+    pub fn text(&self, run: &Run) -> String {
+        let end = run.tokens.iter().position(|t| STOP.contains(t)).unwrap_or(run.tokens.len());
+        let t = self.decode_text(&run.tokens[..end]);
+        match self.stop_at_text(&t, &run.sampling.stop) { Some(k) => t[..k].to_string(), None => t }
+    }
+
+    fn stop_at_text(&self, t: &str, stop: &[String]) -> Option<usize> {
+        stop.iter().filter(|x| !x.is_empty()).filter_map(|x| t.find(x.as_str())).min()
+    }
+
+    /// Byte offset of the first stop string in the text so far (stop strings only).
+    fn stop_at(&self, run: &Run) -> Option<usize> {
+        if run.sampling.stop.is_empty() { return None; }
+        self.stop_at_text(&self.decode_text(&run.tokens), &run.sampling.stop)
+    }
+
+    pub fn backend(&self, dev: &Device) -> Backend {
+        let mut pipes: Vec<&Pipeline> = self.prefill.values().flat_map(|p| p.prog.pipelines()).collect();
+        pipes.extend(self.decode.prog.pipelines());
+        Backend::derive(&self.weights.address, PRECISION, &format!("greedy dec={}", self.dec.name()), &pipes, dev.facts())
+    }
+
+    pub fn prefill_buckets(&self) -> Vec<u32> { self.prefill.keys().copied().collect() }
+
+    pub fn free(self, dev: &mut Device) {
+        for (_, p) in self.prefill { p.free(dev); }
+        self.decode.free(dev);
+        self.cache.free(dev);
+        self.weights.free(dev);
+    }
+}
+
+#[cfg(test)]
+mod sampling {
+    use super::*;
+
+    #[test]
+    fn greedy_and_sampled_decoding() {
+        let lg = [0.5f32, 2.0, 2.0, -1.0, 1.9];
+        let g = Sampling::default();
+        assert_eq!(sample(&lg, &g, 0), 1, "greedy: argmax, ties to the lowest id");
+        let s = Sampling { temperature: 1.0, seed: 42, ..Sampling::default() };
+        let a: Vec<u32> = (0..64).map(|t| sample(&lg, &s, t)).collect();
+        let b: Vec<u32> = (0..64).map(|t| sample(&lg, &s, t)).collect();
+        assert_eq!(a, b, "same seed and step, same token");
+        assert!(a.iter().any(|&t| t != a[0]), "sampling draws more than one id");
+        let other: Vec<u32> = (0..64).map(|t| sample(&lg, &Sampling { seed: 43, ..s.clone() }, t)).collect();
+        assert_ne!(a, other, "another seed, another draw");
+        let k1 = Sampling { top_k: 1, ..s.clone() };
+        assert!((0..64).all(|t| sample(&lg, &k1, t) == 1), "top_k 1 is greedy");
+        let k2 = Sampling { top_k: 2, ..s.clone() };
+        assert!((0..256).all(|t| matches!(sample(&lg, &k2, t), 1 | 2)), "top_k 2 keeps the two best");
+        let p = Sampling { top_p: 1e-6, ..s.clone() };
+        assert!((0..64).all(|t| sample(&lg, &p, t) == 1), "a tiny top_p keeps the best id only");
+        let cold = Sampling { temperature: 1e-3, ..s };
+        assert!((0..64).all(|t| matches!(sample(&lg, &cold, t), 1 | 2)), "near-zero temperature keeps the tied best");
+    }
+}

@@ -5,7 +5,7 @@
 //! (16 kHz mono) on requests and f32 LE vectors on embedding replies. The first frame of a connection
 //! is `{"op": "hello", "version": 1}`; another version is refused, not guessed.
 //!
-//! Requests (`op`): transcribe, align, diarize, embed_speakers, embed_text, vad (work, tagged with the
+//! Requests (`op`): transcribe, align, diarize, embed_speakers, embed_text, vad, generate (work, tagged with the
 //! caller's `job`), status, cancel, pause, resume. A work request is answered by `part` frames in
 //! order (transcribe: one per window as it finishes), then one `done` frame carrying the `Backend`
 //! stamp that decided the bits and the request's `cost` {cpu_s, gpu_s}; or one `error` frame of kind
@@ -30,12 +30,11 @@
 //! not depend on the batch). Models idle for `idle_s` are evicted; with nothing loaded and no
 //! connection for `exit_s` the process exits (socket activation starts it again).
 
-use crate::models::{align, granite, nemotron, parakeet, pyannote, resnet293, wav2vec2 as w2v, whisper};
+use crate::models::{align, granite, granite_lm, nemotron, parakeet, pyannote, resnet293, wav2vec2 as w2v, whisper};
 use crate::vk::{Device, DeviceOptions};
 use crate::{blob, probe, Error};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -43,17 +42,21 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL: u64 = 1;
+pub use spirivia_infer_client::{Cost, Fail, PROTOCOL, MAX_FRAME, default_socket, f32_bytes, f32s, read_frame, write_frame};
+use spirivia_infer_client::{GenerateRequest, Generated};
 pub const WHISPER: &str = "whisper-large-v3-turbo";
 pub const PARAKEET: &str = "parakeet-tdt-0.6b-v3";
 pub const W2V: &str = "wav2vec2-xlsr-53-pt";
 pub const RESNET: &str = "resnet293";
 pub const NEMOTRON: &str = "nemotron-3-diarization";
 pub const GRANITE: &str = "granite-embedding-107m";
+/// The text model of `generate` (session descriptions, and any caller that needs local text generation).
+pub const GRANITE_LM: &str = "granite-4.2-3b";
+#[cfg(test)]
+const MAX_GEN: usize = spirivia_infer_client::GENERATE_MAX_TOKENS as usize;
 /// whisperx's VAD: the pyannote segmentation model (whisperx/assets/pytorch_model.bin) plus its cut.
 pub const VAD: &str = "pyannote-segmentation-vad";
 /// Frames larger than this are refused (an hour of audio is 230 MB).
-const MAX_FRAME: usize = 1 << 30;
 /// Pause before a request whose run met the slice ceiling is retried.
 const SLICE_RETRY_S: u64 = 2;
 
@@ -78,12 +81,14 @@ pub struct ModelPaths {
     pub parakeet_tokenizer: Option<PathBuf>,
     /// granite-embedding-107m: the spirivia-embed model dir (model.onnx, tokenizer.json).
     pub granite_dir: Option<PathBuf>,
+    /// granite-4.2-3b: the HF snapshot dir (safetensors shards, index, tokenizer.json).
+    pub granite_lm_dir: Option<PathBuf>,
     /// whisperx's VAD checkpoint (whisperx/assets/pytorch_model.bin, a torch.save zip).
     pub vad_checkpoint: Option<PathBuf>,
 }
 
 /// The config keys of `ModelPaths`, in its order.
-pub const MODEL_KEYS: [&str; 9] = ["whisper_dir", "w2v_checkpoint", "w2v_vocab", "resnet_onnx", "nemotron_checkpoint", "parakeet_checkpoint", "parakeet_tokenizer", "granite_dir", "vad_checkpoint"];
+pub const MODEL_KEYS: [&str; 10] = ["whisper_dir", "w2v_checkpoint", "w2v_vocab", "resnet_onnx", "nemotron_checkpoint", "parakeet_checkpoint", "parakeet_tokenizer", "granite_dir", "vad_checkpoint", "granite_lm_dir"];
 
 #[derive(Clone, Debug)]
 pub struct ServeConfig {
@@ -162,13 +167,6 @@ pub fn resolve_hf(v: &str) -> PathBuf {
     match file { Some(f) => snap.join(f), None => snap }
 }
 
-/// $SPIRIVIA_GPU_SOCKET, else $XDG_RUNTIME_DIR/spirivia/gpu.sock.
-pub fn default_socket() -> PathBuf {
-    if let Some(p) = std::env::var_os("SPIRIVIA_GPU_SOCKET") { return PathBuf::from(p); }
-    let run = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    run.join("spirivia/gpu.sock")
-}
-
 impl ServeConfig {
     /// The JSON config the Nix module writes (every key optional; paths absolute).
     pub fn from_json(v: &Value) -> Result<ServeConfig, Error> {
@@ -198,40 +196,13 @@ impl ServeConfig {
             whisper_dir: mp("whisper_dir"), w2v_checkpoint: mp("w2v_checkpoint"), w2v_vocab: mp("w2v_vocab"),
             resnet_onnx: mp("resnet_onnx"), nemotron_checkpoint: mp("nemotron_checkpoint"), parakeet_checkpoint: mp("parakeet_checkpoint"),
             parakeet_tokenizer: mp("parakeet_tokenizer"), granite_dir: mp("granite_dir"), vad_checkpoint: mp("vad_checkpoint"),
+            granite_lm_dir: mp("granite_lm_dir"),
         };
         Ok(c)
     }
 }
 
 // ------------------------------------------------------------------------------------------ frames
-
-pub fn write_frame(w: &mut impl Write, j: &Value, bin: &[u8]) -> std::io::Result<()> {
-    let js = serde_json::to_vec(j).map_err(std::io::Error::other)?;
-    let mut head = [0u8; 8];
-    head[..4].copy_from_slice(&(js.len() as u32).to_le_bytes());
-    head[4..].copy_from_slice(&(bin.len() as u32).to_le_bytes());
-    w.write_all(&head)?;
-    w.write_all(&js)?;
-    w.write_all(bin)?;
-    w.flush()
-}
-
-pub fn read_frame(r: &mut impl Read) -> std::io::Result<(Value, Vec<u8>)> {
-    let mut head = [0u8; 8];
-    r.read_exact(&mut head)?;
-    let jl = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
-    let bl = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
-    if jl > MAX_FRAME || bl > MAX_FRAME { return Err(std::io::Error::other("frame too large")); }
-    let mut js = vec![0u8; jl];
-    r.read_exact(&mut js)?;
-    let mut bin = vec![0u8; bl];
-    r.read_exact(&mut bin)?;
-    let j = serde_json::from_slice(&js).map_err(std::io::Error::other)?;
-    Ok((j, bin))
-}
-
-pub fn f32s(b: &[u8]) -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
-pub fn f32_bytes(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
 
 fn thread_cpu() -> f64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -255,14 +226,6 @@ pub fn psi_some_avg10(psi: &Path) -> Option<f64> {
 
 // ------------------------------------------------------------------------------------ domain types
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Cost { pub cpu_s: f64, pub gpu_s: f64 }
-
-impl Cost {
-    fn add(&mut self, o: Cost) { self.cpu_s += o.cpu_s; self.gpu_s += o.gpu_s; }
-    fn json(&self) -> Value { json!({"cpu_s": self.cpu_s, "gpu_s": self.gpu_s}) }
-}
-
 /// What the device thread sends back to a connection.
 enum Reply {
     Part(Value, Vec<u8>),
@@ -270,28 +233,12 @@ enum Reply {
     Fail(Fail),
 }
 
-#[derive(Clone, Debug)]
-pub enum Fail {
-    Busy { retry_after_s: u64, why: String },
-    Paused,
-    DeviceLost,
-    Cancelled,
-    Input(String),
-}
-
-impl Fail {
-    fn json(&self) -> Value {
-        match self {
-            Fail::Busy { retry_after_s, why } => json!({"type": "error", "kind": "busy", "retry_after_s": retry_after_s, "message": why}),
-            Fail::Paused => json!({"type": "error", "kind": "paused", "message": "the job is paused"}),
-            Fail::DeviceLost => json!({"type": "error", "kind": "device_lost", "message": "the GPU device was lost; the worker restarts, retry by window"}),
-            Fail::Cancelled => json!({"type": "error", "kind": "cancelled", "message": "the job was cancelled"}),
-            Fail::Input(m) => json!({"type": "error", "kind": "input", "message": m}),
-        }
-    }
-}
 
 /// A validated work request.
+/// `generate`'s input: chat turns rendered with the model's template, or a raw prompt tokenized as is.
+#[derive(Clone, Debug)]
+enum GenInput { Messages(Vec<(String, String)>), Prompt(String) }
+
 enum Work {
     Transcribe { model: String, audio: Arc<Vec<f32>>, windows: Vec<(usize, usize)>, lang: Option<String>, decode: whisper::Decode },
     Align { audio: Arc<Vec<f32>>, segs: Vec<align::SegIn>, spans: Vec<Vec<(usize, usize)>> },
@@ -299,11 +246,12 @@ enum Work {
     EmbedSpeakers { audio: Arc<Vec<f32>>, spans: Vec<(usize, usize)> },
     EmbedText { texts: Vec<String> },
     Vad { audio: Arc<Vec<f32>> },
+    Generate { input: GenInput, max_new: usize, sampling: granite_lm::Sampling },
 }
 
 impl Work {
     fn model(&self) -> &str {
-        match self { Work::Transcribe { model, .. } => model, Work::Align { .. } => W2V, Work::Diarize { .. } => NEMOTRON, Work::EmbedSpeakers { .. } => RESNET, Work::EmbedText { .. } => GRANITE, Work::Vad { .. } => VAD }
+        match self { Work::Transcribe { model, .. } => model, Work::Align { .. } => W2V, Work::Diarize { .. } => NEMOTRON, Work::EmbedSpeakers { .. } => RESNET, Work::EmbedText { .. } => GRANITE, Work::Vad { .. } => VAD, Work::Generate { .. } => GRANITE_LM }
     }
 }
 
@@ -373,6 +321,18 @@ fn parse_work(j: &Value, bin: &[u8]) -> Result<Work, String> {
         "vad" => Ok(Work::Vad { audio: audio() }),
         "embed_speakers" => { let a = audio(); let spans = pairs(&j["spans"], "spans", a.len())?; Ok(Work::EmbedSpeakers { audio: a, spans }) }
         "embed_text" => Ok(Work::EmbedText { texts: j["texts"].as_array().ok_or("texts: a list of strings")?.iter().map(|t| t.as_str().map(str::to_string).ok_or("texts: strings")).collect::<Result<_, _>>()? }),
+        "generate" => {
+            let g: GenerateRequest = serde_json::from_value(j.clone()).map_err(|e| format!("generate: {e}"))?;
+            g.validate()?;
+            if g.model != GRANITE_LM { return Err(format!("generate: unknown model {} ({GRANITE_LM})", g.model)); }
+            let input = match (g.messages, g.prompt) {
+                (Some(ms), None) => GenInput::Messages(ms.into_iter().map(|m| (m.role, m.content)).collect()),
+                (None, Some(p)) => GenInput::Prompt(p),
+                _ => unreachable!("validate: exactly one of messages or prompt"),
+            };
+            let sampling = granite_lm::Sampling { temperature: g.temperature, top_k: g.top_k as usize, top_p: g.top_p, seed: g.seed, stop: g.stop };
+            Ok(Work::Generate { input, max_new: g.max_tokens as usize, sampling })
+        }
         other => Err(format!("unknown op {other}")),
     }
 }
@@ -411,6 +371,7 @@ enum Loaded {
     Nemotron(Box<nemotron::Nemotron>),
     Granite(Box<granite::Granite>),
     Vad(Box<pyannote::Vad>),
+    GraniteLm(Box<granite_lm::GraniteLm>),
 }
 
 impl Loaded {
@@ -423,6 +384,7 @@ impl Loaded {
             Loaded::Nemotron(m) => m.free(dev),
             Loaded::Granite(m) => m.free(dev),
             Loaded::Vad(m) => m.free(dev),
+            Loaded::GraniteLm(m) => m.free(dev),
         }
     }
     fn gpu_s(&self) -> f64 {
@@ -434,6 +396,7 @@ impl Loaded {
             Loaded::Nemotron(m) => m.gpu_s,
             Loaded::Granite(m) => m.gpu_s,
             Loaded::Vad(m) => m.gpu_s,
+            Loaded::GraniteLm(m) => m.gpu_s,
         }
     }
 }
@@ -460,11 +423,13 @@ enum Item {
     Texts { req: u64, texts: Vec<String> },
     /// One batch of VAD chunks [c0, c0 + batch) of a record; the last one also cuts the windows.
     VadBatch { req: u64, audio: Arc<Vec<f32>>, c0: u64 },
+    /// One generation (granite-4.2-3b); it runs as units of one prefill chunk or one decode step.
+    Gen { req: u64, input: GenInput, max_new: usize, sampling: granite_lm::Sampling },
 }
 
 impl Item {
     fn req(&self) -> u64 {
-        match self { Item::Window { req, .. } | Item::AlignAll { req, .. } | Item::Spans { req, .. } | Item::File { req, .. } | Item::Texts { req, .. } | Item::VadBatch { req, .. } => *req }
+        match self { Item::Window { req, .. } | Item::AlignAll { req, .. } | Item::Spans { req, .. } | Item::File { req, .. } | Item::Texts { req, .. } | Item::VadBatch { req, .. } | Item::Gen { req, .. } => *req }
     }
 }
 
@@ -496,9 +461,11 @@ struct DeviceState {
     lost: bool,
     /// VAD chunk scores gathered so far, per request (batches run in queue order)
     vad_acc: HashMap<u64, Vec<f32>>,
+    /// The generation on the device (one sequence at a time: the model has one KV cache).
+    lm_run: Option<(u64, granite_lm::Run)>,
 }
 
-const MODELS: [&str; 7] = [WHISPER, W2V, NEMOTRON, RESNET, PARAKEET, GRANITE, VAD];
+const MODELS: [&str; 8] = [WHISPER, W2V, NEMOTRON, RESNET, PARAKEET, GRANITE, VAD, GRANITE_LM];
 
 /// ESTIMATED resident MiB of a model (weights blob + its programs' arenas at the default buckets),
 /// used to decide whether a load fits before it is attempted; the real figure comes from the memory
@@ -523,6 +490,9 @@ fn load_estimate_mb(cfg: &ServeConfig, model: &str) -> u64 {
         GRANITE => size(&m.granite_dir.as_ref().map(|d| d.join("model.onnx"))) + 200,
         // blob 6 MB; one 32-chunk program (arena about 150 MiB, MEASURED by Program::arena_bytes)
         VAD => size(&m.vad_checkpoint) + 200,
+        // blob 3.74 GiB (int8 matrices; the f16 embedding table stays on the host), KV cache 320 MiB,
+        // prefill arenas (512 rows: about 60 MiB) and the decode program (MEASURED by Program::arena_bytes)
+        GRANITE_LM => 3740 + 320 + 200,
         _ => 0,
     }
 }
@@ -549,6 +519,7 @@ fn source(model: &str, m: &ModelPaths) -> Result<(&'static str, Vec<PathBuf>, &'
         PARAKEET => ("parakeet", vec![need(&m.parakeet_checkpoint, "parakeet_checkpoint")?], "parakeet-tdt-0.6b-v3 f16hi+lo+f32 v1"),
         GRANITE => ("granite", vec![need(&m.granite_dir, "granite_dir")?.join("model.onnx")], granite::PACK_OPTIONS),
         VAD => ("pyannote-vad", vec![need(&m.vad_checkpoint, "vad_checkpoint")?], pyannote::PACK_OPTIONS),
+        GRANITE_LM => ("granite-lm", granite_lm::shards(&need(&m.granite_lm_dir, "granite_lm_dir")?)?, granite_lm::PACK_OPTIONS),
         other => return Err(Error::Input(format!("unknown model {other}"))),
     })
 }
@@ -566,6 +537,7 @@ pub fn model_blob(cfg: &ServeConfig, model: &str) -> Result<PathBuf, Error> {
         PARAKEET => parakeet::pack(&s, out).map(drop),
         GRANITE => granite::pack_onnx(&s, out).map(drop),
         VAD => pyannote::pack(&s, out).map(drop),
+        GRANITE_LM => granite_lm::pack(&src, out),
         _ => unreachable!(),
     })
 }
@@ -586,6 +558,10 @@ impl DeviceState {
             w.lang.remove(&req);
         }
         for d in self.diar.iter_mut() { if d.as_ref().is_some_and(|x| x.req == req) { *d = None; } }
+        if self.lm_run.as_ref().is_some_and(|(r, _)| *r == req) {
+            let (_, run) = self.lm_run.take().unwrap();
+            if let Some(Loaded::GraniteLm(m)) = self.loaded.get_mut(GRANITE_LM) { m.abandon(run); }
+        }
     }
 
     fn publish(&mut self) {
@@ -627,12 +603,14 @@ impl DeviceState {
         self.queues.get(model).is_some_and(|q| !q.is_empty())
             || (model == WHISPER && self.wrun.as_ref().is_some_and(|w| !w.stream.is_idle()))
             || (model == NEMOTRON && self.diar.iter().any(Option::is_some))
+            || (model == GRANITE_LM && self.lm_run.is_some())
     }
 
     fn unload(&mut self, model: &str) {
         if let Some(l) = self.loaded.remove(model) {
             if model == WHISPER { self.wrun = None; }
             if model == NEMOTRON { self.diar.clear(); }
+            if model == GRANITE_LM { self.lm_run = None; }
             l.free(&mut self.dev);
             eprintln!("spirivia-gpud: evicted {model}");
         }
@@ -670,6 +648,7 @@ impl DeviceState {
                 Loaded::Granite(Box::new(granite::Granite::new(w, granite::tokenizer(&need(&m.granite_dir, "granite_dir")?)?, granite::SLICE_MS)))
             }
             VAD => { let b = blob::Blob::open(&bp)?; Loaded::Vad(Box::new(pyannote::Vad::load(dev, &b)?)) }
+            GRANITE_LM => Loaded::GraniteLm(Box::new(granite_lm::GraniteLm::load(dev, &need(&m.granite_lm_dir, "granite_lm_dir")?, &bp, granite_lm::DEFAULT_DEC, granite_lm::SLICE_MS)?)),
             other => return Err(Error::Input(format!("unknown model {other}"))),
         };
         eprintln!("spirivia-gpud: loaded {model} in {:.1} s", t0.elapsed().as_secs_f64());
@@ -706,6 +685,7 @@ impl DeviceState {
                 (0, n)
             }
             Work::EmbedText { texts } => { items.push(Item::Texts { req, texts }); (0, 0) }
+            Work::Generate { input, max_new, sampling } => { items.push(Item::Gen { req, input, max_new, sampling }); (0, 0) }
             Work::Vad { audio } => {
                 let total = pyannote::Vad::total_chunks(audio.len());
                 let per = match self.loaded.get(VAD) { Some(Loaded::Vad(m)) => m.batch() as u64, _ => pyannote::BATCH as u64 };
@@ -751,6 +731,7 @@ impl DeviceState {
             Some(Loaded::Nemotron(m)) => m.backend(&self.dev).stamp(),
             Some(Loaded::Granite(m)) => m.backend(&self.dev).stamp(),
             Some(Loaded::Vad(m)) => m.backend().stamp(),
+            Some(Loaded::GraniteLm(m)) => m.backend(&self.dev).stamp(),
             None => String::new(),
         }
     }
@@ -804,7 +785,8 @@ impl DeviceState {
             let model = MODELS[(self.rr + k) % MODELS.len()];
             let has = self.queues.get(model).is_some_and(|q| q.iter().any(|i| self.runnable(i)))
                 || (model == WHISPER && self.wrun.as_ref().is_some_and(|w| !w.stream.is_idle()))
-                || (model == NEMOTRON && self.diar.iter().flatten().any(|d| self.reqs.get(&d.req).is_some_and(|r| !self.paused.contains(&r.job))));
+                || (model == NEMOTRON && self.diar.iter().flatten().any(|d| self.reqs.get(&d.req).is_some_and(|r| !self.paused.contains(&r.job))))
+                || (model == GRANITE_LM && self.lm_run.as_ref().is_some_and(|(q, _)| self.reqs.get(q).is_some_and(|r| !self.paused.contains(&r.job))));
             if !has { continue; }
             self.rr = (self.rr + k + 1) % MODELS.len();
             if let Err(f) = self.ensure(model) {
@@ -817,6 +799,7 @@ impl DeviceState {
             match model {
                 WHISPER => self.unit_whisper()?,
                 NEMOTRON => self.unit_nemotron()?,
+                GRANITE_LM => self.unit_lm()?,
                 _ => self.unit_simple(model)?,
             }
             return Ok(true);
@@ -1029,6 +1012,33 @@ impl DeviceState {
         Ok(())
     }
 
+    /// One unit of the generation on the device (a prefill chunk or a decode step); a new one starts
+    /// from the queue when none runs. A paused job's run waits in place (it holds the cache).
+    fn unit_lm(&mut self) -> Result<(), Error> {
+        if self.lm_run.is_none() {
+            let Some(Item::Gen { req, input, max_new, sampling }) = self.take_next(GRANITE_LM) else { return Ok(()) };
+            let Some(Loaded::GraniteLm(m)) = self.loaded.get_mut(GRANITE_LM) else { return Ok(()) };
+            let c0 = thread_cpu();
+            let ids = match &input { GenInput::Messages(ms) => granite_lm::render(ms), GenInput::Prompt(p) => Ok(p.clone()) }.and_then(|p| m.encode(&p));
+            match ids.and_then(|ids| m.start(ids, max_new, None, false)) {
+                Ok(mut run) => { run.sampling = sampling; run.cost.cpu_s += thread_cpu() - c0; self.lm_run = Some((req, run)); }
+                Err(Error::Input(e)) => { self.fail_req(req, Fail::Input(e)); return Ok(()); }
+                Err(e) => return Err(e),
+            }
+        }
+        let Some((req, run)) = self.lm_run.as_mut() else { return Ok(()) };
+        if self.reqs.get(req).is_some_and(|r| self.paused.contains(&r.job)) { return Ok(()); }
+        let Some(Loaded::GraniteLm(m)) = self.loaded.get_mut(GRANITE_LM) else { return Ok(()) };
+        m.step(&mut self.dev, run)?;
+        if !run.done { return Ok(()); }
+        let (req, run) = self.lm_run.take().unwrap();
+        let text = m.text(&run);
+        let cost = Cost { cpu_s: run.cost.cpu_s, gpu_s: run.cost.gpu_s };
+        if let Some(q) = self.reqs.get_mut(&req) { q.extra = serde_json::to_value(Generated { text, finish_reason: run.finish.name().into(), tokens: run.tokens, prompt_tokens: run.prompt.len() }).unwrap_or(Value::Null); }
+        self.part(req, cost, None);
+        Ok(())
+    }
+
     /// Idle eviction (time and pressure).
     fn housekeeping(&mut self) {
         let now = Instant::now();
@@ -1063,7 +1073,7 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
         }
         Err(e) => { eprintln!("spirivia-gpud: probe: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx); }
     }
-    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new() };
+    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new(), lm_run: None };
     st.publish();
     let mut last_house = Instant::now();
     loop {
@@ -1199,7 +1209,7 @@ fn handle(mut s: UnixStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> std
 /// Each model's one plan (precision, decoder kernel): part of the identity.
 pub fn plans() -> Value {
     json!({WHISPER: format!("f16 dec={}", whisper::DEFAULT_DEC.name()), PARAKEET: parakeet::Precision::F32FmaTree.name(), W2V: w2v::Precision::F32Split.name(),
-        RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name(), VAD: pyannote::PRECISION})
+        RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name(), VAD: pyannote::PRECISION, GRANITE_LM: granite_lm::PRECISION})
 }
 
 /// The socket systemd passed (LISTEN_PID/LISTEN_FDS, fd 3), if any.
@@ -1248,4 +1258,37 @@ pub fn serve(cfg: ServeConfig) -> Result<i32, Error> {
     }
     let code = device_thread(cfg, shared, rx, conns, last_conn, t0);
     Ok(code)
+}
+
+#[cfg(test)]
+mod generate_request {
+    use super::*;
+    fn parse(v: Value) -> Result<Work, String> { parse_work(&v, &[]) }
+
+    #[test]
+    fn messages_or_prompt_with_decode_options() {
+        let w = parse(json!({"op": "generate", "model": GRANITE_LM, "prompt": "Notes:", "max_tokens": 900, "temperature": 0.7, "top_p": 0.9, "top_k": 40, "seed": 7, "stop": ["\n\n"]})).unwrap();
+        let Work::Generate { input: GenInput::Prompt(p), max_new, sampling } = w else { panic!("not a prompt request") };
+        assert_eq!((p.as_str(), max_new, sampling.top_k, sampling.seed, sampling.stop.len()), ("Notes:", 900, 40, 7, 1));
+        assert!((sampling.temperature - 0.7).abs() < 1e-6 && (sampling.top_p - 0.9).abs() < 1e-6);
+        let w = parse(json!({"op": "generate", "model": GRANITE_LM, "messages": [{"role": "user", "content": "hi"}], "stop": "END"})).unwrap();
+        let Work::Generate { input: GenInput::Messages(m), max_new, sampling } = w else { panic!("not a chat request") };
+        assert_eq!((m.len(), max_new, sampling.temperature, sampling.stop), (1, 256, 0.0, vec!["END".to_string()]));
+    }
+
+    #[test]
+    fn malformed_requests_are_input_errors() {
+        let base = json!({"op": "generate", "model": GRANITE_LM, "prompt": "x"});
+        let with = |k: &str, v: Value| { let mut j = base.clone(); j[k] = v; parse(j) };
+        assert!(parse(json!({"op": "generate", "prompt": "x"})).is_err(), "model is required");
+        assert!(with("model", json!("other")).is_err());
+        assert!(with("messages", json!([{"role": "user", "content": "x"}])).is_err(), "both messages and prompt");
+        assert!(parse(json!({"op": "generate", "model": GRANITE_LM})).is_err(), "neither");
+        assert!(with("prompt", json!("")).is_err());
+        assert!(with("max_tokens", json!(0)).is_err());
+        assert!(with("max_tokens", json!(MAX_GEN + 1)).is_err());
+        assert!(with("temperature", json!(-1)).is_err());
+        assert!(with("top_p", json!(0)).is_err());
+        assert!(with("stop", json!(3)).is_err());
+    }
 }

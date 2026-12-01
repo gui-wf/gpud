@@ -18,6 +18,8 @@ use crate::vk::*;
 use std::rc::Rc;
 
 pub use forced::{grid1d, ConvA, GemmKernel, Offs, SHARED_MAX, blk_shared_bytes, wmma_shared_bytes};
+// K20 (lm_glue) has no device choice: its three modes run at once, from their arguments
+pub use forced::{rmsnorm, rope_kv, swiglu};
 
 // ------------------------------------------------------------------------------------ shared helpers
 
@@ -59,6 +61,9 @@ pub fn candidates(family: &str) -> Option<Candidates> {
         "attn_relpos" => attn_relpos_candidates,
         "attn_cached" | "attn_cross" => attn_split_candidates,
         "lstm_seq" => lstm_seq_candidates,
+        "gemm_i8" => gemm_i8_candidates,
+        "attn_flash" => attn_flash_candidates,
+        "attn_gqa" => attn_gqa_candidates,
         _ => return None,
     })
 }
@@ -438,6 +443,95 @@ pub fn lstm_seq(b: &mut Builder, label: &str, c: LstmSeqContract, p: LstmSeqPush
     Ok(())
 }
 
+// --------------------------------------------------------------------------- K15, K18, K19 (contract)
+
+/// Shared memory of a K15 tile (kernels/gemm_i8.comp).
+fn i8_shared_bytes(bm: u64, bn: u64, ks: u64, direct: bool) -> u64 { (bm + bn) * (ks * 16 + 8) * 2 + if direct { 4 } else { bm * bn * 4 } }
+
+/// Candidates for gemm_i8 (K15): no order (each output is the sequence of 16x16x16 MMAs over its k tiles
+/// in order, whatever the tile); tiles are the K1 blocked tiles, K steps per stage and, when the rows
+/// and columns fill whole blocks and C is f32, the direct store. Needs the K1 matrix shape.
+pub fn gemm_i8_candidates(caps: &Caps, k: &Key, rows: u32, fixed: Option<&(Kernel, Vec<(u32, u32)>)>) -> Vec<Schedule> {
+    let (c, d) = key_parts(k);
+    let (out_f32, n) = (cv(&c, 7) == 1, dim(&d, 0));
+    let mut out = Vec::new();
+    if !caps.has_k1() || !keeps(fixed, Kernel::GemmI8, &[]) { return out; }
+    for sg in k1_sgs(caps) {
+        for (sgm, sgn) in [(4u32, 2u32), (1, 2), (2, 2), (2, 4), (4, 4), (1, 4), (2, 1), (4, 1), (1, 1)] {
+            let wg = sg * sgm * sgn;
+            if wg > caps.max_invocations { continue; }
+            for (wm, wn) in [(2u32, 2u32), (2, 4), (4, 4), (4, 2), (1, 2), (2, 1), (1, 1)] {
+                for ks in [4u32, 2, 1] {
+                    let (bm, bn) = (sgm * wm * 16, sgn * wn * 16);
+                    let directs: &[bool] = if out_f32 && rows % bm == 0 && n % bn == 0 { &[true, false] } else { &[false] };
+                    for &dc in directs {
+                        if i8_shared_bytes(bm as u64, bn as u64, ks as u64, dc) > caps.shared_bytes.min(SHARED_MAX) { continue; }
+                        out.push(schedule(Kernel::GemmI8, vec![], vec![(0, wg), (1, sg), (2, wm), (3, wn), (4, sgm), (5, sgn), (6, ks), (9, dc as u32)]));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// C = (A . Wq^T) * scale (+ R) on int8 rows (see `forced::gemm_i8`); the device picks the tile.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_i8(b: &mut Builder, label: &str, c: GemmI8Contract, p: GemmI8Push, a: T, w: T, scale: T, cc: T, res: Option<T>) -> Result<(), Error> {
+    let ce = c.entries();
+    let lab = label.to_string();
+    let realize: Realize = Rc::new(move |b, s| forced::gemm_i8(b, &lab, GemmI8Spec::from_entries(&s.entries(&ce)), p, a, w, scale, cc, res));
+    b.scheduled(label, Key::new("gemm_i8", &c.entries(), &[p.N, p.K]), p.M, gemm_i8_candidates, realize);
+    Ok(())
+}
+
+/// Shared memory of K18 with G query heads per KV head (kernels/attn_flash.comp).
+fn flash_shared_bytes(g: u64) -> u64 { 2 * 32 * 72 * 2 + g * 16 * (36 * 4 + 72 * 2 + 64 * 4 + 40 * 2 + 3 * 4) + 16 * 4 }
+
+/// Candidates for attn_flash (K18): one subgroup of 32 per query head (its lanes map to 16 rows x two
+/// 16-key halves), so the only schedule is a workgroup of 32 * G at a required subgroup of 32, offered
+/// when the device has the K1 matrix shape at that size and the shared memory.
+pub fn attn_flash_candidates(caps: &Caps, k: &Key, _rows: u32, fixed: Option<&(Kernel, Vec<(u32, u32)>)>) -> Vec<Schedule> {
+    let (c, _) = key_parts(k);
+    let g = cv(&c, 2);
+    if !caps.has_k1() || !k1_sgs(caps).contains(&32) || 32 * g > caps.max_invocations || flash_shared_bytes(g as u64) > caps.shared_bytes || !keeps(fixed, Kernel::AttnFlash, &[]) { return vec![]; }
+    vec![schedule(Kernel::AttnFlash, vec![], vec![(0, 32 * g), (1, 32)])]
+}
+
+/// Causal GQA attention of a prefill chunk on the matrix units (see `forced::attn_flash`).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_flash(b: &mut Builder, label: &str, c: AttnFlashContract, p: AttnFlashPush, heads: u32, q: T, kc: T, vc: T, o: T, rowlen: T) -> Result<(), Error> {
+    let ce = c.entries();
+    let lab = label.to_string();
+    let realize: Realize = Rc::new(move |b, s| forced::attn_flash(b, &lab, AttnFlashSpec::from_entries(&s.entries(&ce)), p, heads, q, kc, vc, o, rowlen));
+    b.scheduled(label, Key::new("attn_flash", &c.entries(), &[p.CTX, p.HKV]), p.R, attn_flash_candidates, realize);
+    Ok(())
+}
+
+/// Candidates for attn_gqa (K19): the key chunk (an order: it splits each row's softmax) within MAXCH,
+/// and the workgroup width (a tile), as for attn_cached.
+pub fn attn_gqa_candidates(caps: &Caps, k: &Key, _rows: u32, fixed: Option<&(Kernel, Vec<(u32, u32)>)>) -> Vec<Schedule> {
+    let (c, d) = key_parts(k);
+    let (dd, maxch, ctx) = (cv(&c, 1), cv(&c, 3), dim(&d, 0));
+    let mut out = Vec::new();
+    if (maxch as u64) * (dd as u64 + 2) * 4 > caps.shared_bytes { return out; }
+    for ch in [32u32, 16, 64] {
+        if maxch * ch < ctx || !keeps(fixed, Kernel::AttnGqa, &[(2, ch)]) { continue; }
+        for wg in widths(caps, &[64, 128, 32, 256]) { out.push(schedule(Kernel::AttnGqa, vec![(2, ch)], vec![(0, wg)])); }
+    }
+    out
+}
+
+/// Causal GQA attention of decoder rows over one sequence's cache (see `forced::attn_gqa`).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_gqa(b: &mut Builder, label: &str, c: AttnGqaContract, p: AttnGqaPush, rows: u32, heads: u32, q: T, kc: T, vc: T, o: T, rowlen: T) -> Result<(), Error> {
+    let ce = c.entries();
+    let lab = label.to_string();
+    let realize: Realize = Rc::new(move |b, s| forced::attn_gqa(b, &lab, AttnGqaSpec::from_entries(&s.entries(&ce)), p, rows, heads, q, kc, vc, o, rowlen));
+    b.scheduled(label, Key::new("attn_gqa", &c.entries(), &[p.CTX, p.HKV]), rows, attn_gqa_candidates, realize);
+    Ok(())
+}
+
 // --------------------------------------------------------------------- kernels without device choices
 
 #[allow(clippy::too_many_arguments)]
@@ -495,7 +589,7 @@ pub fn sincnet(b: &mut Builder, label: &str, c: SincnetContract, p: SincnetPush,
 }
 
 /// Kernels whose constructors above run at once, from their contract: they have no device choice.
-pub const PLAIN: &[Kernel] = &[Kernel::Conv1d, Kernel::Conv2d, Kernel::Features, Kernel::Vocab, Kernel::Gather, Kernel::LstmCell, Kernel::Pool, Kernel::Eltwise, Kernel::Tdt, Kernel::Probe, Kernel::Sincnet];
+pub const PLAIN: &[Kernel] = &[Kernel::Conv1d, Kernel::Conv2d, Kernel::Features, Kernel::Vocab, Kernel::Gather, Kernel::LstmCell, Kernel::Pool, Kernel::Eltwise, Kernel::Tdt, Kernel::Probe, Kernel::Sincnet, Kernel::LmGlue];
 
 /// Spec-level constructors: the realizations schedules run through. Tuner, T0 and bench only.
 pub mod forced {
@@ -1625,6 +1719,168 @@ pub fn lstm_seq(b: &mut Builder, label: &str, s: LstmSeqSpec, p: LstmSeqPush, z:
         let lab = if ns < t { format!("{label}#{part}") } else { label.to_string() };
         b.op(&lab, &s, &pp, [p.B.div_ceil(s.SEQ), 2, 1], &[Bind::r(0, z), Bind::r(1, whh), Bind::rw(2, h), Bind::rw(3, c), Bind::w(4, out)], step(n))?;
         s0 += n;
+        part += 1;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------ K15, K18-K20 (LMs)
+
+/// K15's pre-flight rate: twice the device's blocked-WMMA rate (on the 860M 0.6 TFLOP/s, half the
+/// slowest K15 dispatch MEASURED at the model's shapes, 1.16 to 1.6 TFLOP/s).
+fn i8_flops(rt: &crate::plan::Rates) -> f64 { 2.0 * rt.blk_flops }
+
+/// K15: C = (A . Wq^T) * scale (+ R), A f16 M x K (lda), Wq int8 rows N x K with f32 scales (the blob's
+/// I8Rows bytes: `w` the int8 part, `scale` the scales), C f32/f16 (ldc), R f32 (ldr). Split along M,
+/// then N, under half the pre-flight cap (a row's and a column's bits do not depend on the dispatch).
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_i8(b: &mut Builder, label: &str, s: GemmI8Spec, p: GemmI8Push, a: T, w: T, scale: T, c: T, res: Option<T>) -> Result<(), Error> {
+    if s.WG_X != s.SG * s.SGM * s.SGN { return Err(Error::Plan(format!("{label}: WG_X must be SG * SGM * SGN"))); }
+    if p.K % 16 != 0 || p.M == 0 || p.N == 0 { return Err(Error::Plan(format!("{label}: int8 GEMM needs K % 16 == 0 and a non-empty shape"))); }
+    if s.HAS_RES != res.is_some() { return Err(Error::Plan(format!("{label}: res binding disagrees with spec"))); }
+    let (bm, bn) = ((s.SGM * s.WM * 16) as u64, (s.SGN * s.WN * 16) as u64);
+    let kp = s.KSTEPS as u64 * 16 + 8;
+    let shared = (bm + bn) * kp * 2 + if s.DIRECT_C { 4 } else { bm * bn * 4 };
+    if shared > SHARED_MAX { return Err(Error::Plan(format!("{label}: K15 needs {shared} bytes of shared memory"))); }
+    let (m, n, k) = (p.M as u64, p.N as u64, p.K as u64);
+    if s.DIRECT_C && (!s.OUT_F32 || m % bm != 0 || n % bn != 0) { return Err(Error::Plan(format!("{label}: DIRECT_C needs f32 C and full {bm}x{bn} tiles (M {m}, N {n})"))); }
+    need(b, label, a, extent(&[(m, p.lda as u64)], k) * 2)?;
+    need(b, label, w, n * k)?;
+    need(b, label, scale, n * 4)?;
+    need(b, label, c, extent(&[(m, p.ldc as u64)], n) * e(s.OUT_F32))?;
+    if let Some(r) = res { need(b, label, r, extent(&[(m, p.ldr as u64)], n) * 4)?; }
+    let kpad = k.div_ceil(16 * s.KSTEPS as u64) * 16 * s.KSTEPS as u64;
+    let rt = b.rates;
+    let rate = i8_flops(&rt);
+    let t_of = |rows: u64, cols: u64| 2.0 * (rows * cols * kpad) as f64 / rate + ((rows * k * 2 + cols * k + rows * cols * 4) as f64) / rt.bytes_per_s;
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let mut rows = m.div_ceil(bm) * bm;
+    let mut cols = n.div_ceil(bn) * bn;
+    while rows > bm && t_of(rows, cols) > cap { rows = (rows / 2).div_ceil(bm) * bm; }
+    let rows = b.aligned_chunk(rows, m, bm, &[p.lda as u64 * 2, p.ldc as u64 * e(s.OUT_F32), p.ldr as u64 * 4]);
+    while cols > bn && t_of(rows, cols) > cap { cols = (cols / 2).div_ceil(bn) * bn; }
+    let cols = b.aligned_chunk(cols, n, bn, &[k, e(s.OUT_F32), 4]);
+    let split = rows < m || cols < n;
+    let mut part = 0;
+    let mut r0 = 0u64;
+    while r0 < m {
+        let mr = rows.min(m - r0);
+        let mut c0 = 0u64;
+        while c0 < n {
+            let nc = cols.min(n - c0);
+            let mut pp = p;
+            pp.M = mr as u32;
+            pp.N = nc as u32;
+            let mut binds = vec![Bind::r(0, a).at(r0 * p.lda as u64 * 2, 0), Bind::r(1, w).at(c0 * k, nc * k), Bind::w(2, c).at((r0 * p.ldc as u64 + c0) * e(s.OUT_F32), 0), Bind::r(3, scale).at(c0 * 4, nc * 4)];
+            if let Some(r) = res { binds.push(Bind::r(4, r).at((r0 * p.ldr as u64 + c0) * 4, 0)); }
+            let lab = if split { format!("{label}#{part}") } else { label.to_string() };
+            b.op(&lab, &s, &pp, [mr.div_ceil(bm) as u32, nc.div_ceil(bn) as u32, 1], &binds, t_of(mr, nc))?;
+            part += 1;
+            c0 += nc;
+        }
+        r0 += mr;
+    }
+    Ok(())
+}
+
+/// K19: causal GQA attention of `rows` rows (query heads `heads`, KV heads p.HKV, heads % HKV == 0,
+/// G = heads / HKV) over a single-sequence cache [CTX, HKV, D]; rowlen u32 per row.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_gqa(b: &mut Builder, label: &str, s: AttnGqaSpec, p: AttnGqaPush, rows: u32, heads: u32, q: T, kc: T, vc: T, o: T, rowlen: T) -> Result<(), Error> {
+    if s.MAXCH * s.CH < p.CTX { return Err(Error::Plan(format!("{label}: MAXCH * CH < CTX"))); }
+    if p.HKV == 0 || heads % p.HKV != 0 || s.G != heads / p.HKV { return Err(Error::Plan(format!("{label}: G must be heads / HKV"))); }
+    let (r, h, hk, d, ctx) = (rows as u64, heads as u64, p.HKV as u64, s.D as u64, p.CTX as u64);
+    need(b, label, q, extent(&[(r, p.q_st as u64), (h, d)], d) * 2)?;
+    need(b, label, kc, ctx * hk * d * 2)?;
+    need(b, label, vc, ctx * hk * d * 2)?;
+    need(b, label, o, extent(&[(r, p.o_st as u64), (h, d)], d) * e(s.OUT_F32))?;
+    need(b, label, rowlen, r * 4)?;
+    // the estimate assumes every row attends the whole cache (the pessimistic bound of a chunk); rows
+    // split under half the pre-flight cap (a row's bits depend only on its own keys)
+    let rt = b.rates;
+    let t_of = |n: u64| rt.est((n * h * ctx * (4 * d + 30)) as f64, (n * hk * ctx * d * 4) as f64);
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let mut per = r;
+    while per > 1 && t_of(per) > cap { per = per.div_ceil(2); }
+    let per = b.aligned_chunk(per, r, 1, &[p.q_st as u64 * 2, p.o_st as u64 * e(s.OUT_F32), 4]);
+    let (eo, mut r0, mut part) = (e(s.OUT_F32), 0u64, 0);
+    while r0 < r {
+        let n = per.min(r - r0);
+        let binds = [Bind::r(0, q).at(r0 * p.q_st as u64 * 2, 0), Bind::r(1, kc), Bind::r(2, vc), Bind::w(3, o).at(r0 * p.o_st as u64 * eo, 0), Bind::r(4, rowlen).at(r0 * 4, n * 4)];
+        let lab = if per < r { format!("{label}#{part}") } else { label.to_string() };
+        b.op(&lab, &s, &p, [n as u32, heads, 1], &binds, t_of(n))?;
+        r0 += n;
+        part += 1;
+    }
+    Ok(())
+}
+
+/// K20 RMSNORM: rows of p.W f32 (ldi) to f16/f32 (ldo), weight g f32 [W].
+pub fn rmsnorm(b: &mut Builder, label: &str, out_f32: bool, p: LmGluePush, x: T, y: T, g: T) -> Result<(), Error> {
+    let (r, w) = (p.rows as u64, p.W as u64);
+    need(b, label, x, extent(&[(r, p.ldi as u64)], w) * 4)?;
+    need(b, label, y, extent(&[(r, p.ldo as u64)], w) * e(out_f32))?;
+    need(b, label, g, w * 4)?;
+    let gx = p.rows.min(65535);
+    b.op(label, &LmGlueSpec { MODE: 0, OUT_F32: out_f32 }, &p, [gx, p.rows.div_ceil(gx), 1], &[Bind::r(0, x), Bind::w(1, y), Bind::r(2, g)], b.rates.est((r * w * 6) as f64, (r * w * 8) as f64))
+}
+
+/// K20 ROPE_KV: fused q|k|v rows f32 [rows, QW + 2 KW] (ldi) -> rotated q f16 [rows, QW] (ldo), the
+/// rotated k and the v of row r into cache row pos[r] of kc / vc [ctx, KW] f16; table [ctx, 64] f32.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_kv(b: &mut Builder, label: &str, p: LmGluePush, ctx: u32, qkv: T, q: T, table: T, pos: T, kc: T, vc: T) -> Result<(), Error> {
+    let (r, cols) = (p.rows as u64, (p.QW + 2 * p.KW) as u64);
+    if p.QW % 64 != 0 || p.KW % 64 != 0 { return Err(Error::Plan(format!("{label}: heads of 64"))); }
+    need(b, label, qkv, extent(&[(r, p.ldi as u64)], cols) * 4)?;
+    need(b, label, q, extent(&[(r, p.ldo as u64)], p.QW as u64) * 2)?;
+    need(b, label, table, ctx as u64 * 64 * 4)?;
+    need(b, label, pos, r * 4)?;
+    need(b, label, kc, ctx as u64 * p.KW as u64 * 2)?;
+    need(b, label, vc, ctx as u64 * p.KW as u64 * 2)?;
+    let binds = [Bind::r(0, qkv), Bind::w(1, q), Bind::r(2, table), Bind::r(3, pos), Bind::w(4, kc), Bind::w(5, vc)];
+    b.op(label, &LmGlueSpec { MODE: 1, OUT_F32: false }, &p, grid1d(r * cols), &binds, b.rates.est((r * cols * 4) as f64, (r * cols * 8) as f64))
+}
+
+/// K20 SWIGLU: gate|up rows f32 [rows, 2 W] (ldi) -> silu(gate) * up, f16 [rows, W] (ldo).
+pub fn swiglu(b: &mut Builder, label: &str, p: LmGluePush, gu: T, y: T) -> Result<(), Error> {
+    let (r, w) = (p.rows as u64, p.W as u64);
+    need(b, label, gu, extent(&[(r, p.ldi as u64)], 2 * w) * 4)?;
+    need(b, label, y, extent(&[(r, p.ldo as u64)], w) * 2)?;
+    b.op(label, &LmGlueSpec { MODE: 2, OUT_F32: false }, &p, grid1d(r * w), &[Bind::r(0, gu), Bind::w(1, y)], b.rates.est((r * w * 40) as f64, (r * w * 10) as f64))
+}
+
+/// K18's pre-flight rate: the device's K1 GEMM rate (on the 860M 0.1 TFLOP/s, ESTIMATED and kept low:
+/// a 16-row tile on the whole cache estimates 6.7 ms; MEASURED dispatches stay under 2.4 ms).
+fn flash_flops(rt: &crate::plan::Rates) -> f64 { rt.gemm_flops }
+
+/// K18 attn_flash: causal GQA attention of a prefill chunk (rows % 16 == 0, heads = p.HKV * G) over a
+/// single-sequence cache [CTX, HKV, 64] on the matrix units; rowlen u32 per row. Split by 16-row tiles
+/// under half the pre-flight cap, at K15's rate on the whole cache (a row's bits depend only on its keys).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_flash(b: &mut Builder, label: &str, s: AttnFlashSpec, p: AttnFlashPush, heads: u32, q: T, kc: T, vc: T, o: T, rowlen: T) -> Result<(), Error> {
+    if s.WG_X != s.SG * s.G || p.HKV * s.G != heads { return Err(Error::Plan(format!("{label}: WG_X = SG * G and heads = HKV * G"))); }
+    if p.R == 0 || p.R % 16 != 0 { return Err(Error::Plan(format!("{label}: rows {} not a multiple of 16", p.R))); }
+    let (r, h, hk, ctx) = (p.R as u64, heads as u64, p.HKV as u64, p.CTX as u64);
+    need(b, label, q, extent(&[(r, p.q_st as u64), (h, 64)], 64) * 2)?;
+    need(b, label, kc, ctx * hk * 64 * 2)?;
+    need(b, label, vc, ctx * hk * 64 * 2)?;
+    need(b, label, o, extent(&[(r, p.o_st as u64), (h, 64)], 64) * e(s.OUT_F32))?;
+    need(b, label, rowlen, r * 4)?;
+    let rt = b.rates;
+    let t_of = |n: u64| (n * h * ctx * 64 * 4) as f64 / flash_flops(&rt) + (n.div_ceil(16) * hk * ctx * 64 * 4) as f64 / rt.bytes_per_s;
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let mut per = r;
+    while per > 16 && t_of(per) > cap { per = (per / 2).div_ceil(16) * 16; }
+    let per = b.aligned_chunk(per, r, 16, &[p.q_st as u64 * 2, p.o_st as u64 * e(s.OUT_F32), 4]);
+    let (eo, mut r0, mut part) = (e(s.OUT_F32), 0u64, 0);
+    while r0 < r {
+        let n = per.min(r - r0);
+        let mut pp = p;
+        pp.R = n as u32;
+        let binds = [Bind::r(0, q).at(r0 * p.q_st as u64 * 2, 0), Bind::r(1, kc), Bind::r(2, vc), Bind::w(3, o).at(r0 * p.o_st as u64 * eo, 0), Bind::r(4, rowlen).at(r0 * 4, n * 4)];
+        let lab = if per < r { format!("{label}#{part}") } else { label.to_string() };
+        b.op(&lab, &s, &pp, [(n / 16) as u32, p.HKV, 1], &binds, t_of(n))?;
+        r0 += n;
         part += 1;
     }
     Ok(())

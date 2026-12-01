@@ -1,0 +1,170 @@
+#version 460
+// K18 attn_flash: causal grouped-query attention of a prefill chunk over one sequence's KV cache
+// [CTX, HKV, 64] (f16) on the matrix units. One workgroup per (16-row tile, KV head); its G subgroups
+// each own one of the KV head's query heads (h = kvh * G + subgroup), so a block of keys and values is
+// staged in shared memory once for all of them. Row r attends keys 0..len[r]-1.
+// Per block of 32 keys, in key order from key 0: S = q . k (16x16x16 MMAs over the 64 dims, a fresh
+// accumulator), s = S * scale; m' = max(m, s over the row's valid keys), corr = exp(m - m'),
+// p = exp(s - m') rounded to f16 (0 for keys at or past len[r]), l = l * corr + sum(p) (the f16 p
+// values, so numerator and denominator see the same weights), PV = p . v (a fresh accumulator),
+// O = O * corr + PV; at the end out = O / l. A block with no valid key for a row is an exact no-op for
+// it (corr = 1, p = 0, PV = 0). The matrix units' sums are not exact functions of the nonzero products
+// alone (MEASURED: a V row whose p was 0 moved a result by 1 ulp), so a row's bits depend on its own
+// keys and on the K/V of the keys its tile stages, which are the keys below the tile's longest row
+// (keys past it stage as +0.0). Tiles are rows 16t .. 16t + 15 of the sequence in every chunking (the
+// chunk buckets are multiples of 16 and chunks start at position 0), so a row's tile, and its bits, do
+// not depend on the chunking (T4 checks it, and T0 that stale cache past the tile changes nothing).
+// Rows: R % 16 == 0 (the chunk buckets; checked by the manifest).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;               // = SG * G //@tile
+layout(constant_id = 1) const uint SG = 32; //@tile
+layout(constant_id = 2) const uint G = 5;
+layout(constant_id = 3) const bool OUT_F32 = false;
+
+layout(std430, binding = 0) readonly buffer BufQ { float16_t q[]; };
+layout(std430, binding = 1) readonly buffer BufK { float16_t kc[]; };
+layout(std430, binding = 2) readonly buffer BufV { float16_t vc[]; };
+layout(std430, binding = 3) writeonly buffer BufO16 { float16_t o16[]; };
+layout(std430, binding = 3) writeonly buffer BufO32 { float o32[]; };
+layout(std430, binding = 4) readonly buffer BufLen { uint rowlen[]; };
+
+layout(push_constant) uniform Push { uint R; uint HKV; uint CTX; uint q_st; uint o_st; float scale; } p;
+
+const uint D = 64u;
+const uint KB = 32u;          // keys per block
+const uint KP = D + 8u;       // padded row stride of the K/V block (elements)
+const uint SP = KB + 4u;      // f32 scratch row stride (S 16 x 32, then one 16 x 16 PV tile)
+const uint QP = D + 8u;       // f16 Q row stride
+const uint PP = KB + 8u;      // f16 P row stride
+shared float16_t sK[KB * KP];
+shared float16_t sV[KB * KP];
+shared float sS[G * 16u * SP];
+// Q is staged here with ordinary loads: a cooperative-matrix load straight from the storage buffer read
+// as a write to the synchronization validator (a WRITE_AFTER_WRITE between the row-split dispatches
+// that share the q tensor), so every matrix load comes from shared memory, as in K1 and K15
+shared float16_t sQ[G * 16u * QP];
+shared float sO[G * 16u * D];
+shared float16_t sP[G * 16u * PP];
+shared float sM[G * 16u];
+shared float sL[G * 16u];
+shared float sC[G * 16u];
+shared uint sN[16];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint WG = gl_WorkGroupSize.x;
+    const uint r0 = gl_WorkGroupID.x * 16u;
+    const uint kvh = gl_WorkGroupID.y;
+    const uint h = kvh * G + sg;
+    const uint sb = sg * 16u;
+
+    if (tid < 16u) sN[tid] = min(rowlen[r0 + tid], p.CTX);
+    for (uint e = lane; e < 16u * D; e += SG) sO[sb * D + e] = 0.0;
+    if (lane < 16u) { sM[sb + lane] = F_NINF; sL[sb + lane] = 0.0; }
+    barrier();
+    uint nmax = 0u;
+    for (uint i = 0u; i < 16u; ++i) nmax = max(nmax, sN[i]);
+
+    for (uint e = lane; e < 16u * D; e += SG) { const uint rr = e / D, d = e % D; sQ[(sb + rr) * QP + d] = q[(r0 + rr) * p.q_st + h * D + d]; }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mq[4];
+    [[unroll]] for (uint ks = 0u; ks < 4u; ++ks) coopMatLoad(mq[ks], sQ, sb * QP + ks * 16u, QP, gl_CooperativeMatrixLayoutRowMajor);
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+
+    // lane -> (row, hf): rows 0..15, columns [hf * 16, hf * 16 + 16) of a 32-key block
+    const uint row = lane / 2u, hf = lane % 2u;
+    const uint nrow = sN[row];
+
+    for (uint k0 = 0u; k0 < nmax; k0 += KB) {
+        barrier();
+        for (uint e = tid; e < KB * (D / 8u); e += WG) {
+            const uint j = e / (D / 8u), c = (e % (D / 8u)) * 8u;
+            const uint g = ((k0 + j) * p.HKV + kvh) * D + c;
+            // keys at or past the tile's longest row stage as +0.0: the matrix units' sums are not
+            // exact (their result moved by 1 ulp with the V of a key whose p was 0), so no byte the
+            // tile does not own may enter them
+            const bool live = k0 + j < nmax;
+            [[unroll]] for (uint t = 0u; t < 8u; ++t) { sK[j * KP + c + t] = live ? kc[g + t] : float16_t(0.0); sV[j * KP + c + t] = live ? vc[g + t] : float16_t(0.0); }
+        }
+        barrier();
+        // S = q . k for keys k0 .. k0 + 31
+        [[unroll]] for (uint t = 0u; t < 2u; ++t) {
+            acc = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            [[unroll]] for (uint ks = 0u; ks < 4u; ++ks) {
+                coopMatLoad(mb, sK, (t * 16u) * KP + ks * 16u, KP, gl_CooperativeMatrixLayoutColumnMajor);
+                acc = coopMatMulAdd(mq[ks], mb, acc);
+            }
+            coopMatStore(acc, sS, sb * SP + t * 16u, SP, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        // online softmax: each lane 16 keys of its row, the pair combined by one xor shuffle
+        float sv[16];
+        float mx = F_NINF;
+        [[unroll]] for (uint c = 0u; c < 16u; ++c) {
+            const uint j = k0 + hf * 16u + c;
+            precise float s = sS[(sb + row) * SP + hf * 16u + c] * p.scale;
+            sv[c] = s;
+            if (j < nrow) mx = max(mx, s);
+        }
+        mx = max(mx, subgroupShuffleXor(mx, 1u));
+        const float mold = sM[sb + row];
+        const float mnew = max(mold, mx);
+        const float corr = mnew == mold ? 1.0 : exp_acc(mold - mnew);
+        precise float ps = 0.0;
+        [[unroll]] for (uint c = 0u; c < 16u; ++c) {
+            const uint j = k0 + hf * 16u + c;
+            float16_t pv = j < nrow ? float16_t(exp_acc(sv[c] - mnew)) : float16_t(0.0);
+            sP[(sb + row) * PP + hf * 16u + c] = pv;
+            ps = ps + float(pv);
+        }
+        const float other = subgroupShuffleXor(ps, 1u);
+        precise float psum = hf == 0u ? ps + other : other + ps;
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        if (hf == 0u) {
+            precise float l = sL[sb + row] * corr + psum;
+            sL[sb + row] = l;
+            sM[sb + row] = mnew;
+            sC[sb + row] = corr;
+        }
+        // PV = p . v, one fresh accumulator per 16 output dims, each folded into O as it is done
+        [[unroll]] for (uint ct = 0u; ct < 4u; ++ct) {
+            acc = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
+                coopMatLoad(ma, sP, sb * PP + kk * 16u, PP, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mb, sV, (kk * 16u) * KP + ct * 16u, KP, gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(ma, mb, acc);
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            coopMatStore(acc, sS, sb * SP, SP, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint e = lane; e < 16u * 16u; e += SG) {
+                const uint rr = e / 16u, d = ct * 16u + e % 16u;
+                precise float o = sO[(sb + rr) * D + d] * sC[sb + rr] + sS[(sb + rr) * SP + e % 16u];
+                sO[(sb + rr) * D + d] = o;
+            }
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+    }
+    for (uint e = lane; e < 16u * D; e += SG) {
+        const uint rr = e / D, d = e % D;
+        const float y = div_acc(sO[(sb + rr) * D + d], sL[sb + rr]);
+        const uint oi = (r0 + rr) * p.o_st + h * D + d;
+        if (OUT_F32) o32[oi] = y; else o16[oi] = float16_t(y);
+    }
+}

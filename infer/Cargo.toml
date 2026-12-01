@@ -16,6 +16,7 @@ libc = "0.2"
 flate2 = "1"
 safetensors = "0.4"
 serde_json = { workspace = true }
+spirivia-infer-client.workspace = true
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 
 [build-dependencies]
