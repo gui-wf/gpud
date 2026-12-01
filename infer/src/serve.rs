@@ -1090,11 +1090,12 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
         let ran = match st.unit() {
             Ok(r) => r,
             Err(Error::DeviceLost) => return lost(&mut st),
-            // A submission measured over the 50 ms ceiling: the run stopped at that slice (no larger
-            // slice is ever submitted). On this shared APU the timestamps include time the queue was
-            // preempted by other contexts and clock dips (verdict run: 3 of 26 lab jobs hit 56-60 ms on
-            // slices calibrated at <= 4 ms), so it is the GPU's contention, not the request's input: the
-            // requests are told busy and retry after a pause (the client retries by window).
+            // Submissions measured over the 50 ms ceiling MAX_OVERRUNS times in one run: `Program::run`
+            // already absorbed the earlier ones (stop at the refused slice, pause, resume re-split at half
+            // the budget). On this shared APU the timestamps include time the queue was preempted by other
+            // contexts and clock dips (verdict run: 3 of 26 lab jobs hit 56-60 ms on slices calibrated at
+            // <= 4 ms), so it is the GPU's persistent contention, not the request's input: the requests are
+            // told busy and retry after a pause (the client retries by window).
             Err(Error::SliceBudget(m)) => {
                 eprintln!("spirivia-gpud: slice over budget: {m}");
                 let reqs: Vec<u64> = st.reqs.keys().copied().collect();

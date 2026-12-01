@@ -138,6 +138,9 @@ pub struct Device {
     next_id: u64,
     live: HashMap<u64, (vk::Buffer, vk::DeviceMemory)>,
     live_queries: Vec<vk::QueryPool>,
+    /// Test hook (`inject_overrun_for_test`): ordinals, counted over `run_slices_until` submissions from
+    /// the call, whose measured time reads as 1.15 x the ceiling (after they really ran), and the count.
+    test_overrun: (Vec<u64>, u64),
     /// This device's schedules (shipped table, stored records, tuned in-process).
     pub(crate) schedules: crate::schedule::Schedules,
 }
@@ -401,7 +404,7 @@ impl Device {
         let schedules = crate::schedule::Schedules::open(&facts.caps, cache_dir.as_deref())?;
         Ok(Device {
             _entry: entry, instance, phys, dev, queue, pool, push_desc, exec_props, binfns, debug, messages, facts, types,
-            cache_dir, pipelines: HashMap::new(), layouts: HashMap::new(), modules: HashMap::new(), fence, next_id: 1, live: HashMap::new(), live_queries: Vec::new(), schedules,
+            cache_dir, pipelines: HashMap::new(), layouts: HashMap::new(), modules: HashMap::new(), fence, next_id: 1, live: HashMap::new(), live_queries: Vec::new(), test_overrun: (Vec::new(), 0), schedules,
         })
     }
 
@@ -759,6 +762,33 @@ impl Device {
         }
         Ok(out)
     }
+
+    /// Submit the recording's command buffers from `first` on, each waited for, and stop after the first
+    /// one measured over the ceiling: no further submission follows a refused one. Returns the measured
+    /// seconds of every submission made and whether the last one was refused.
+    pub fn run_slices_until(&mut self, rec: &Recording, first: usize) -> Result<(Vec<f64>, bool), Error> {
+        let ceiling = self.facts.caps.ceiling;
+        let mut out = Vec::with_capacity(rec.cmds.len().saturating_sub(first));
+        for i in first..rec.cmds.len() {
+            self.submit_wait(&[rec.cmds[i]])?;
+            let mut ts = [0u64; 2];
+            unsafe { self.dev.get_query_pool_results(rec.queries, (2 * i) as u32, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }.map_err(vkerr("query"))?;
+            let mask = if self.facts.timestamp_bits >= 64 { u64::MAX } else { (1u64 << self.facts.timestamp_bits) - 1 };
+            let d = ts[1].wrapping_sub(ts[0]) & mask;
+            let mut t = d as f64 * self.facts.timestamp_period_ns as f64 * 1e-9;
+            let k = self.test_overrun.1;
+            self.test_overrun.1 += 1;
+            if let (true, Some(c)) = (self.test_overrun.0.contains(&k), ceiling.ms()) { t = t.max(c * 1.15e-3); }
+            out.push(t);
+            if !ceiling.admits(t * 1e3) { return Ok((out, true)); }
+        }
+        Ok((out, false))
+    }
+
+    /// Test hook: the `ordinals`-th `run_slices_until` submissions from now (0 = the next) measure as a
+    /// stall over the ceiling, as a preempted submission does on the shared APU. They still run in full;
+    /// only the reading is replaced, so the refusal path runs without stalling a real display.
+    pub fn inject_overrun_for_test(&mut self, ordinals: Vec<u64>) { self.test_overrun = (ordinals, 0); }
 
     /// A buffer handle for binding (no ownership).
     pub fn handle(b: &Buffer) -> BufRef { BufRef { buf: b.buf, bytes: b.bytes, id: b.id } }
