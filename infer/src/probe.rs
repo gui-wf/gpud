@@ -256,8 +256,9 @@ pub fn f16_store_key(caps: &crate::caps::Caps) -> String {
     use crate::vk::Kernel;
     let f = caps.flavor as usize;
     let mut h = blake3::Hasher::new();
-    h.update(&Kernel::GemmFma.spirv_hash_of(f));
-    h.update(&Kernel::GemvRows.spirv_hash_of(f));
+    // the probe's pipelines have ACT 0: the SPIRIVIA_NOACT modules
+    h.update(&Kernel::GemmFma.spirv_hash_noact_of(f));
+    h.update(&Kernel::GemvRows.spirv_hash_noact_of(f));
     let w = blake3::Hash::from(caps.driver_build_witness()).to_hex();
     format!("{}-{}-{}", caps.device_key(), &w[..16], &h.finalize().to_hex()[..16])
 }

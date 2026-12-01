@@ -164,29 +164,44 @@ fn main() {
     let mut arms_bind = String::new();
     let mut arms_push = String::new();
     let mut arms_axes = String::new();
+    let mut arms_spv_na = String::new();
+    let mut arms_hash_na = String::new();
+    let mut arms_act = String::new();
     let mut structs = String::new();
     for n in &names {
         let src_path = kdir.join(format!("{n}.comp"));
-        let spv_path = out.join(format!("{n}.raw.spv"));
-        let st = Command::new(&glslang).args(["-V", "--target-env", "vulkan1.3"]).arg(format!("-I{}", kdir.display())).arg(&src_path).arg("-o").arg(&spv_path).output().expect("glslangValidator not found (use the repo gpu dev shell)");
+        // two modules per kernel: the full one (variant ""), and one built with SPIRIVIA_NOACT (".na"), whose
+        // act_apply is the identity; a pipeline with ACT 0 runs the second (see common.glsl)
+        let mut hashes_by: Vec<Vec<[u8; 32]>> = Vec::new();
+        for (var, defs) in [("", vec![]), (".na", vec!["-DSPIRIVIA_NOACT"])] {
+        let spv_path = out.join(format!("{n}{var}.raw.spv"));
+        let st = Command::new(&glslang).args(["-V", "--target-env", "vulkan1.3"]).args(&defs).arg(format!("-I{}", kdir.display())).arg(&src_path).arg("-o").arg(&spv_path).output().expect("glslangValidator not found (use the repo gpu dev shell)");
         if !st.status.success() { panic!("glslang failed for {n}:\n{}{}", String::from_utf8_lossy(&st.stdout), String::from_utf8_lossy(&st.stderr)); }
         let raw = words(&fs::read(&spv_path).unwrap());
         let mut hashes = Vec::new();
         for fl in 0..3u32 {
             let patched = patch_float_controls(&raw, fl);
             let bytes: Vec<u8> = patched.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let fin = out.join(format!("{n}.f{fl}.spv"));
+            let fin = out.join(format!("{n}{var}.f{fl}.spv"));
             fs::write(&fin, &bytes).unwrap();
             let v = Command::new("spirv-val").args(["--target-env", "vulkan1.3"]).arg(&fin).output().expect("spirv-val not found");
-            if !v.status.success() { panic!("spirv-val failed for {n} flavor {fl}: {}{}", String::from_utf8_lossy(&v.stdout), String::from_utf8_lossy(&v.stderr)); }
+            if !v.status.success() { panic!("spirv-val failed for {n}{var} flavor {fl}: {}{}", String::from_utf8_lossy(&v.stdout), String::from_utf8_lossy(&v.stderr)); }
             hashes.push(*blake3::hash(&bytes).as_bytes());
         }
+        hashes_by.push(hashes);
+        }
+        let hashes = hashes_by[0].clone();
         let c = camel(n);
         let (spec, bindings, push) = parse(&fs::read_to_string(&src_path).unwrap());
         variants += &format!("    {c},\n");
         arms_name += &format!("            Kernel::{c} => \"{n}\",\n");
         arms_spv += &format!("            Kernel::{c} => [&include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.f0.spv\"))[..], &include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.f1.spv\"))[..], &include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.f2.spv\"))[..]],\n");
         arms_hash += &format!("            Kernel::{c} => [{:?}, {:?}, {:?}],\n", hashes[0], hashes[1], hashes[2]);
+        let hn = &hashes_by[1];
+        arms_spv_na += &format!("            Kernel::{c} => [&include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.na.f0.spv\"))[..], &include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.na.f1.spv\"))[..], &include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.na.f2.spv\"))[..]],\n");
+        arms_hash_na += &format!("            Kernel::{c} => [{:?}, {:?}, {:?}],\n", hn[0], hn[1], hn[2]);
+        let act = spec.iter().find(|f| f.name == "ACT" && f.default.trim_end_matches('u') == "0").map(|f| format!("Some({})", f.id)).unwrap_or_else(|| "None".into());
+        arms_act += &format!("            Kernel::{c} => {act},\n");
         let axes: Vec<String> = spec.iter().filter(|f| f.axis == 1 || f.axis == 2).map(|f| format!("({}, {})", f.id, if f.axis == 1 { "Axis::Order" } else { "Axis::Tile" })).collect();
         arms_axes += &format!("            Kernel::{c} => &[{}],\n", axes.join(", "));
         arms_bind += &format!("            Kernel::{c} => {bindings},\n");
@@ -238,6 +253,10 @@ fn main() {
     code += &format!("    pub fn name(self) -> &'static str {{ match self {{\n{arms_name}        }} }}\n");
     code += &format!("    /// SPIR-V of one flavor (0 Strict, 1 NoDenorm, 2 Portable).\n    pub fn spirv_of(self, flavor: usize) -> &'static [u8] {{ (match self {{\n{arms_spv}        }})[flavor] }}\n");
     code += &format!("    pub fn spirv_hash_of(self, flavor: usize) -> [u8; 32] {{ (match self {{\n{arms_hash}        }})[flavor] }}\n");
+    code += &format!("    /// SPIR-V built with SPIRIVIA_NOACT (act_apply is the identity): the module of a pipeline whose ACT is 0.\n    pub fn spirv_noact_of(self, flavor: usize) -> &'static [u8] {{ (match self {{\n{arms_spv_na}        }})[flavor] }}\n");
+    code += &format!("    pub fn spirv_hash_noact_of(self, flavor: usize) -> [u8; 32] {{ (match self {{\n{arms_hash_na}        }})[flavor] }}\n");
+    code += &format!("    /// The ACT spec constant id (default 0), if the kernel has one.\n    pub fn act_id(self) -> Option<u32> {{ match self {{\n{arms_act}        }} }}\n");
+    code += &format!("    /// Whether a pipeline with these entries runs the SPIRIVIA_NOACT module (its ACT is 0).\n    pub fn noact(self, entries: &[(u32, u32)]) -> bool {{ self.act_id().is_some_and(|id| entries.iter().rev().find(|e| e.0 == id).map_or(0, |e| e.1) == 0) }}\n");
     code += "    /// The Strict flavor (today's SPIR-V).\n    pub fn spirv(self) -> &'static [u8] { self.spirv_of(0) }\n    pub fn spirv_hash(self) -> [u8; 32] { self.spirv_hash_of(0) }\n";
     code += &format!("    /// Device-choice constants by id: //@order (moves bits, chosen without rows) or //@tile (does not).\n    pub fn axes(self) -> &'static [(u32, Axis)] {{ match self {{\n{arms_axes}        }} }}\n");
     code += &format!("    pub fn bindings(self) -> u32 {{ match self {{\n{arms_bind}        }} }}\n");

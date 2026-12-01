@@ -255,6 +255,13 @@ float cos_acc(float x) {
 
 float sigmoid_acc(float x) { return rcp_acc(1.0 + exp_acc(-x)); }
 
+// SPIRIVIA_NOACT: the module build.rs compiles for pipelines whose ACT is 0 (ACT_NONE). ACT is a spec
+// constant, so in the full module every activation (and the exp, erf, tanh and division seeds below them)
+// is live SPIR-V that the driver compiles before specialization removes it; act_apply(0, x) is x in
+// both modules, so the bits are the same.
+#ifdef SPIRIVIA_NOACT
+float act_apply(uint act, float x) { return x; }
+#else
 float act_apply(uint act, float x) {
     if (act == ACT_GELU_ERF) { precise float e = erf_acc(x * 0.70710678118654752440); return (0.5 * x) * (1.0 + e); }
     if (act == ACT_SILU) return div_acc(x, 1.0 + exp_acc(-x));
@@ -266,6 +273,7 @@ float act_apply(uint act, float x) {
     if (act == ACT_SIGMOID) return sigmoid_acc(x);
     return x;
 }
+#endif
 
 // Epilogue shared by every GEMM-like kernel: y = act(acc*alpha + bias) + res, or act(acc*alpha + bias + res).
 float epilogue(float acc, float alpha, bool has_bias, float bias, bool has_res, float res, uint act, bool res_first) {

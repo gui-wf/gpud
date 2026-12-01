@@ -133,7 +133,7 @@ pub struct Device {
     cache_dir: Option<PathBuf>,
     pipelines: HashMap<Vec<u8>, Pipeline>,
     layouts: HashMap<Kernel, (vk::DescriptorSetLayout, vk::PipelineLayout)>,
-    modules: HashMap<Kernel, vk::ShaderModule>,
+    modules: HashMap<(Kernel, bool), vk::ShaderModule>,
     fence: vk::Fence,
     next_id: u64,
     live: HashMap<u64, (vk::Buffer, vk::DeviceMemory)>,
@@ -520,11 +520,12 @@ impl Device {
         }
     }
 
-    fn module(&mut self, k: Kernel) -> Result<vk::ShaderModule, Error> {
-        if let Some(m) = self.modules.get(&k) { return Ok(*m); }
-        let code = ash::util::read_spv(&mut std::io::Cursor::new(k.spirv_of(self.facts.caps.flavor as usize))).map_err(|e| Error::Vulkan(format!("spv: {e}")))?;
+    fn module(&mut self, k: Kernel, noact: bool) -> Result<vk::ShaderModule, Error> {
+        if let Some(m) = self.modules.get(&(k, noact)) { return Ok(*m); }
+        let f = self.facts.caps.flavor as usize;
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(if noact { k.spirv_noact_of(f) } else { k.spirv_of(f) })).map_err(|e| Error::Vulkan(format!("spv: {e}")))?;
         let m = unsafe { self.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(vkerr("module"))?;
-        self.modules.insert(k, m);
+        self.modules.insert((k, noact), m);
         Ok(m)
     }
 
@@ -573,7 +574,8 @@ impl Device {
         if let Some(p) = self.pipelines.get(&key) { return Ok(p.clone()); }
         if matches!(kernel, Kernel::GemmWmma | Kernel::GemmWmmaBlk) && !self.facts.coopmat_f16 { return Err(Error::NoDevice("K1 needs 16x16x16 f16 cooperative matrices".into())); }
         let (_, layout) = self.layout(kernel)?;
-        let module = self.module(kernel)?;
+        let noact = kernel.noact(entries);
+        let module = self.module(kernel, noact)?;
         let map: Vec<vk::SpecializationMapEntry> = entries.iter().enumerate().map(|(i, (id, _))| vk::SpecializationMapEntry { constant_id: *id, offset: (i * 4) as u32, size: 4 }).collect();
         let data: Vec<u8> = entries.iter().flat_map(|(_, v)| v.to_le_bytes()).collect();
         let si = vk::SpecializationInfo::default().map_entries(&map).data(&data);
@@ -585,7 +587,7 @@ impl Device {
         if let Some(want) = subgroup {
             if !self.facts.caps.can_require(want) { return Err(Error::NoDevice(format!("{kernel:?}: subgroup {want} cannot be required on this device"))); }
         }
-        let spirv_hash = kernel.spirv_hash_of(self.facts.caps.flavor as usize);
+        let spirv_hash = if noact { kernel.spirv_hash_noact_of(self.facts.caps.flavor as usize) } else { kernel.spirv_hash_of(self.facts.caps.flavor as usize) };
         if self.binfns.is_none() {
             // no VK_KHR_pipeline_binary: plain create; the driver build stands in for the ISA (caps.rs)
             let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
