@@ -103,7 +103,7 @@ fn parse(src: &str) -> (Vec<SpecField>, u32, Vec<(String, String)>) {
     let mut bindings = 0u32;
     for line in src.lines() {
         let l = line.split("//").next().unwrap().trim();
-        let axis = if line.contains("//@order") { 1 } else if line.contains("//@tile") { 2 } else { 0 };
+        let axis = if line.contains("//@order") { 1 } else if line.contains("//@tile") { 2 } else if line.contains("//@device") { 3 } else { 0 };
         if let Some(p) = l.find("local_size_x_id") {
             let rest = &l[p..];
             let id: u32 = rest.split('=').nth(1).unwrap().trim().trim_end_matches(|c: char| !c.is_ascii_digit()).split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap();
@@ -187,7 +187,7 @@ fn main() {
         arms_name += &format!("            Kernel::{c} => \"{n}\",\n");
         arms_spv += &format!("            Kernel::{c} => [&include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.f0.spv\"))[..], &include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.f1.spv\"))[..], &include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{n}.f2.spv\"))[..]],\n");
         arms_hash += &format!("            Kernel::{c} => [{:?}, {:?}, {:?}],\n", hashes[0], hashes[1], hashes[2]);
-        let axes: Vec<String> = spec.iter().filter(|f| f.axis > 0).map(|f| format!("({}, {})", f.id, if f.axis == 1 { "Axis::Order" } else { "Axis::Tile" })).collect();
+        let axes: Vec<String> = spec.iter().filter(|f| f.axis == 1 || f.axis == 2).map(|f| format!("({}, {})", f.id, if f.axis == 1 { "Axis::Order" } else { "Axis::Tile" })).collect();
         arms_axes += &format!("            Kernel::{c} => &[{}],\n", axes.join(", "));
         arms_bind += &format!("            Kernel::{c} => {bindings},\n");
         arms_push += &format!("            Kernel::{c} => {},\n", push.len() * 4);

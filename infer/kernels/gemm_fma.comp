@@ -22,6 +22,7 @@ layout(constant_id = 10) const bool B_F32 = false;
 // GT > 0 (with PARTS = K tiles): three levels, a tile summed from zero, GT consecutive tile sums added
 // in order into a group sum from zero, the group sums added in order (depth 16 + GT + K / 16 / GT).
 layout(constant_id = 11) const uint GT = 0; //@order
+layout(constant_id = 12) const uint F16_CVT = 0; //@device
 
 layout(std430, binding = 0) readonly buffer BufA16 { float16_t a16[]; };
 layout(std430, binding = 0) readonly buffer BufA32 { float a32[]; };
@@ -128,7 +129,7 @@ void main() {
             }
             float y = epilogue(tot[i * TN + j], p.alpha, HAS_BIAS, bv, HAS_RES, rv, ACT, RES_FIRST);
             uint ci = z * p.sc + gm * p.ldc + gn;
-            if (OUT_F32) c32[ci] = y; else c16[ci] = store_f16(y);
+            if (OUT_F32) c32[ci] = y; else c16[ci] = store_f16_as(y, F16_CVT);
         }
     }
 }

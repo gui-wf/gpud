@@ -97,7 +97,7 @@ fn gv_dev(dev: &mut Device, c: &GvCase, d: &GvData, sg: u32, hw: u32, wg: u32) -
     let tb = c.bias.then(|| b.tensor("bias", Kind::Weight, n * 4));
     let tr = c.res.then(|| b.tensor("res", Kind::Input, r * n * er));
     let ts = (c.w == Wk::I8).then(|| b.tensor("scale", Kind::Weight, n * 4));
-    let s = GemvRowsSpec { WG_X: wg, SG: sg, HW: hw, RMAX: 8, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: c.out32, RES_F32: c.res32, X_F32: c.x32, W_I8: c.w == Wk::I8, W_F32: c.w == Wk::F32 };
+    let s = GemvRowsSpec { F16_CVT: 0, WG_X: wg, SG: sg, HW: hw, RMAX: 8, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: c.out32, RES_F32: c.res32, X_F32: c.x32, W_I8: c.w == Wk::I8, W_F32: c.w == Wk::F32 };
     let p = GemvRowsPush { R: c.r as u32, N: c.n as u32, K: c.k as u32, ldx: c.k as u32, ldy: c.n as u32, ldr: c.n as u32, alpha: c.alpha };
     ops::forced::gemv(&mut b, "gemv", s, p, tx, tw, ty, tb, tr, ts).unwrap();
     let (prog, _) = build_run(dev, b, |dv, p| {
@@ -215,7 +215,7 @@ fn f16_store_is_rte_on_ties() {
     let tx = b.tensor("x", Kind::Input, 16);
     let tw = b.tensor("w", Kind::Weight, (n * 16) as u64);
     let ty = b.tensor("y", Kind::Output, (n * 2) as u64);
-    let s = GemvRowsSpec { WG_X: 64, SG: 4, HW: 0, RMAX: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, X_F32: true, W_I8: false, W_F32: true };
+    let s = GemvRowsSpec { F16_CVT: 0, WG_X: 64, SG: 4, HW: 0, RMAX: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, X_F32: true, W_I8: false, W_F32: true };
     let p = GemvRowsPush { R: 1, N: n as u32, K: 4, ldx: 4, ldy: n as u32, ldr: 0, alpha: 1.0 };
     ops::forced::gemv(&mut b, "store", s, p, tx, tw, ty, None, None, None).unwrap();
     let (prog, _) = build_run(&mut dev, b, |d, p| { p.write(d, tx, 0, &f32s(&x)).unwrap(); p.write(d, tw, 0, &f32s(&w)).unwrap(); });
@@ -273,7 +273,7 @@ fn gm_dev(dev: &mut Device, c: &GmCase, d: &GmData, parts: u32, gt: u32, tm: u32
     let tc = b.tensor("c", Kind::Output, z * m * n * ey);
     let tb = c.bias.then(|| b.tensor("bias", Kind::Weight, n * 4));
     let tr = c.res.then(|| b.tensor("res", Kind::Input, z * m * n * 2));
-    let s = GemmFmaSpec { GT: gt, TM: tm, TN: tn, PARTS: parts, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: c.out32, RES_F32: false, A_F32: c.a32, B_F32: c.b32 };
+    let s = GemmFmaSpec { F16_CVT: 0, GT: gt, TM: tm, TN: tn, PARTS: parts, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: c.out32, RES_F32: false, A_F32: c.a32, B_F32: c.b32 };
     ops::forced::gemm(&mut b, "gemm", GemmKernel::Fma(s), gm_push(c), c.z as u32, ta, tw, tc, tb, tr).unwrap();
     let (prog, _) = build_run(dev, b, |dv, p| {
         p.write(dv, ta, 0, &if c.a32 { f32s(&d.a32) } else { b16(&d.a16) }).unwrap();
@@ -358,3 +358,31 @@ fn gemm_fma_bytes_equal_emu() {
     assert_eq!(mut_caught, mut_tried, "emu under another order matched the device");
 }
 
+
+/// The f16 store probe (`probe::f16_fuses`) against known answers, run through the same kernels and
+/// inputs the device uses: the integer RTE store (F16_CVT 1) must read as two roundings everywhere, and
+/// the mutant (F16_CVT 3: ties away from zero, the bits a fused single rounding gives on the probe's
+/// inputs) must read as fused everywhere. So the probe can report fusing, and does not invent it. The
+/// stores the device chose (for the pipelines built so far) must follow from the plain and fenced reads.
+#[test]
+#[ignore]
+fn f16_store_probe_detects_fusing() {
+    use spirivia_infer::caps::{F16Fuses, Last};
+    use spirivia_infer::probe::f16_fuses;
+    let mut dev = open();
+    assert_eq!(f16_fuses(&mut dev, 1).unwrap(), F16Fuses::NONE, "integer RTE store read as fused");
+    assert_eq!(f16_fuses(&mut dev, 3).unwrap(), F16Fuses::ALL, "single-rounding mutant not detected");
+    let (plain, fenced) = (f16_fuses(&mut dev, 2).unwrap(), f16_fuses(&mut dev, 4).unwrap());
+    eprintln!("fused bits Mul|Bias|Res16|Res32: plain {plain:?}, fenced {fenced:?}");
+    // build one f16 gemv per last op through the device-decided path
+    for (i, last) in Last::ALL.into_iter().enumerate() {
+        let (bias, res, rf) = (last == Last::Bias, matches!(last, Last::Res16 | Last::Res32), last == Last::Res32);
+        let s = GemvRowsSpec { F16_CVT: 0, W_F32: true, WG_X: 64, SG: 64, HW: 0, RMAX: 1, ACT: 0, HAS_BIAS: bias, HAS_RES: res, RES_FIRST: false, OUT_F32: false, RES_F32: rf, X_F32: true, W_I8: false };
+        let p = dev.pipeline_for(&s).unwrap();
+        let got = p.spec.iter().find(|e| e.0 == 13).unwrap().1;
+        let want = if !plain.fuses(true, last) { 2 } else if !fenced.fuses(true, last) { 4 } else { 1 };
+        eprintln!("gemv_rows after {last:?}: F16_CVT {got}");
+        assert_eq!(got, want, "gemv_rows {i}: chosen store disagrees with the probe");
+        assert_eq!(dev.caps().f16_store.gemv[i], Some(got));
+    }
+}

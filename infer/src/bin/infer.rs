@@ -171,7 +171,7 @@ fn gemv_prog(dev: &mut Device, rows: u32, n: u32, k: u32, i8w: bool) -> Result<P
     let ts = i8w.then(|| b.tensor("s", Kind::Weight, (n * 4) as u64));
     let ty = b.tensor("y", Kind::Output, (rows * n * 2) as u64);
     let rmax = rows.next_power_of_two().max(8);
-    ops::forced::gemv(&mut b, "gemv", GemvRowsSpec { W_F32: false, WG_X: 256, SG: 64, HW: 64, RMAX: rmax, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, X_F32: false, W_I8: i8w },
+    ops::forced::gemv(&mut b, "gemv", GemvRowsSpec { F16_CVT: 0, W_F32: false, WG_X: 256, SG: 64, HW: 64, RMAX: rmax, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, X_F32: false, W_I8: i8w },
         GemvRowsPush { R: rows, N: n, K: k, ldx: k, ldy: n, ldr: 0, alpha: 1.0 }, tx, tw, ty, None, None, ts)?;
     let p = b.finish(dev)?;
     fill(dev, &p, tx, (rows * k * 2) as u64, 3)?;
@@ -185,7 +185,7 @@ fn blk(wm: u32, wn: u32, sgm: u32, sgn: u32) -> GemmKernel { blk_k(wm, wn, sgm, 
 fn blk_k(wm: u32, wn: u32, sgm: u32, sgn: u32, ks: u32) -> GemmKernel { GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 32 * sgm * sgn, SG: 32, WM: wm, WN: wn, SGM: sgm, SGN: sgn, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, KSTEPS: ks, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: false, A_CONV: false }) }
 fn wmma(parts: u32) -> GemmKernel { GemmKernel::Wmma(GemmWmmaSpec { WG_X: 32 * parts, SG: 32, WM: 2, WN: 2, PARTS: parts, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, B_TILED: false }) }
 fn wmma_t(parts: u32) -> GemmKernel { match wmma(parts) { GemmKernel::Wmma(s) => GemmKernel::Wmma(GemmWmmaSpec { B_TILED: true, ..s }), k => k } }
-fn fma(tm: u32, tn: u32) -> GemmKernel { GemmKernel::Fma(GemmFmaSpec { GT: 0, TM: tm, TN: tn, PARTS: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, A_F32: false, B_F32: false }) }
+fn fma(tm: u32, tn: u32) -> GemmKernel { GemmKernel::Fma(GemmFmaSpec { F16_CVT: 0, GT: 0, TM: tm, TN: tn, PARTS: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, A_F32: false, B_F32: false }) }
 
 fn bench(args: &[String]) -> Result<(), Error> {
     let rounds: usize = arg(args, "--rounds").and_then(|s| s.parse().ok()).unwrap_or(5);

@@ -159,7 +159,7 @@ fn gemm_ref(c: &GemmCase, a: &[f32], w: &[f32], bias: &[f32], res: &[f32], zi: u
 }
 
 fn fma_spec(c: &GemmCase, parts: u32, out_f32: bool) -> GemmFmaSpec {
-    GemmFmaSpec { GT: 0, TM: 2, TN: 2, PARTS: parts, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: out_f32, RES_F32: false, A_F32: false, B_F32: false }
+    GemmFmaSpec { F16_CVT: 0, GT: 0, TM: 2, TN: 2, PARTS: parts, ACT: c.act, HAS_BIAS: c.bias, HAS_RES: c.res, RES_FIRST: c.res_first, OUT_F32: out_f32, RES_F32: false, A_F32: false, B_F32: false }
 }
 fn wmma_spec(c: &GemmCase, parts: u32, out_f32: bool, tiled: bool) -> GemmWmmaSpec { wmma_spec_t(c, parts, out_f32, tiled, 2, 2) }
 fn wmma_spec_t(c: &GemmCase, parts: u32, out_f32: bool, tiled: bool, wm: u32, wn: u32) -> GemmWmmaSpec {
@@ -287,7 +287,7 @@ fn run_gemv(dev: &mut spirivia_infer::vk::Device, rows: usize, n: usize, k: usiz
     let ts = i8w.then(|| b.tensor("scale", Kind::Weight, (n * 4) as u64));
     // 64 logical lanes (the order); the hardware realization the device can run (same bits)
     let hw = if dev.caps().can_require(64) { 64 } else { 0 };
-    let s = GemvRowsSpec { W_F32: false, WG_X: 128, SG: 64, HW: hw, RMAX: rmax, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: i8w };
+    let s = GemvRowsSpec { F16_CVT: 0, W_F32: false, WG_X: 128, SG: 64, HW: hw, RMAX: rmax, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: i8w };
     let p = GemvRowsPush { R: rows as u32, N: n as u32, K: k as u32, ldx: k as u32, ldy: n as u32, ldr: 0, alpha: 1.0 };
     ops::forced::gemv(&mut b, "gemv", s, p, tx, tw, ty, None, None, ts).unwrap();
     let (q, sc) = blob::quant_i8_rows(n, k, w);

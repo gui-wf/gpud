@@ -67,7 +67,7 @@ fn build(caps: &crate::caps::Caps) -> Result<Bat, Error> {
     let tb = s.in32("bias", nn as usize, 0.2);
     let gp = GemmFmaPush { M: m, N: nn, K: k, lda: k, ldb: k, ldc: nn, ldr: nn, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 };
     let to = s.out("gemm_fma", (m * nn * 4) as u64);
-    ops::forced::gemm(&mut s.b, "k2", GemmKernel::Fma(GemmFmaSpec { GT: 0, TM: 2, TN: 2, PARTS: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: false, B_F32: false }), gp, 1, ta, tw, to, Some(tb), None)?;
+    ops::forced::gemm(&mut s.b, "k2", GemmKernel::Fma(GemmFmaSpec { F16_CVT: 0, GT: 0, TM: 2, TN: 2, PARTS: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: false, B_F32: false }), gp, 1, ta, tw, to, Some(tb), None)?;
     if coopmat {
         let to = s.out("gemm_wmma", (m * nn * 4) as u64);
         ops::forced::gemm(&mut s.b, "k1", GemmKernel::Wmma(GemmWmmaSpec { WG_X: 64, SG: 32, WM: 2, WN: 2, PARTS: 2, ACT: 2, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, B_TILED: false }), gp, 1, ta, tw, to, Some(tb), None)?;
@@ -77,7 +77,7 @@ fn build(caps: &crate::caps::Caps) -> Result<Bat, Error> {
         ops::forced::gemm(&mut s.b, "k1blk", GemmKernel::WmmaBlk(GemmWmmaBlkSpec { WG_X: 128, SG: 32, WM: 1, WN: 1, SGM: 2, SGN: 2, ACT: 1, HAS_BIAS: true, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, KSTEPS: 2, A_SPLIT: false, B_SPLIT: false, DIRECT_C: false, EPI8: false, A_CONV: false }), gp, 1, ta, tw, to, Some(tb), None)?;
     }
     let to = s.out("gemv_rows", (4 * nn * 4) as u64);
-    ops::forced::gemv(&mut s.b, "k3", GemvRowsSpec { W_F32: false, WG_X: 128, SG: 64, HW: hw64, RMAX: 8, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: false },
+    ops::forced::gemv(&mut s.b, "k3", GemvRowsSpec { F16_CVT: 0, W_F32: false, WG_X: 128, SG: 64, HW: hw64, RMAX: 8, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: false, W_I8: false },
         GemvRowsPush { R: 4, N: nn, K: k, ldx: k, ldy: nn, ldr: 0, alpha: 1.0 }, ta, tw, to, None, None, None)?;
     // K4
     let tg = s.in32("gamma", k as usize, 1.0);
@@ -193,9 +193,9 @@ pub(crate) fn fma_mode(dev: &mut Device) -> Result<crate::caps::Fma, Error> {
     let tg = b.tensor("gemm", Kind::Output, 4);
     let tv = b.tensor("gemv", Kind::Output, 4);
     let gp = GemmFmaPush { M: 1, N: 1, K: 2, lda: 2, ldb: 2, ldc: 1, ldr: 1, sa: 0, sb: 0, sc: 0, sr: 0, alpha: 1.0 };
-    ops::forced::gemm(&mut b, "fma.gemm", GemmKernel::Fma(GemmFmaSpec { GT: 0, TM: 1, TN: 1, PARTS: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: true, B_F32: true }), gp, 1, ta, tw, tg, None, None)?;
+    ops::forced::gemm(&mut b, "fma.gemm", GemmKernel::Fma(GemmFmaSpec { F16_CVT: 0, GT: 0, TM: 1, TN: 1, PARTS: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: true, B_F32: true }), gp, 1, ta, tw, tg, None, None)?;
     // HW 0: the shared-memory realization runs on every device (same bits as any HW)
-    ops::forced::gemv(&mut b, "fma.gemv", GemvRowsSpec { W_F32: true, WG_X: 64, SG: 4, HW: 0, RMAX: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: true, W_I8: false },
+    ops::forced::gemv(&mut b, "fma.gemv", GemvRowsSpec { F16_CVT: 0, W_F32: true, WG_X: 64, SG: 4, HW: 0, RMAX: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, X_F32: true, W_I8: false },
         GemvRowsPush { R: 1, N: 1, K: 4, ldx: 4, ldy: 1, ldr: 0, alpha: 1.0 }, ta, tw, tv, None, None, None)?;
     let mut p = b.finish(dev)?;
     p.write(dev, ta, 0, &f32b(&[1.0, x1, 0.0, 0.0]))?;
@@ -212,6 +212,88 @@ pub(crate) fn fma_mode(dev: &mut Device) -> Result<crate::caps::Fma, Error> {
         [Some(a), Some(b)] if a == b => Ok(a),
         _ => Err(Error::NoDevice(format!("fma probe: gemm_fma {:?}, gemv_rows {:?} (fused {fused:e}, split {split:e}): no single fma behaviour", got[0], got[1]))),
     }
+}
+
+/// The store for one (kernel, last op) on this device (`caps::F16Store`): the plain hardware convert
+/// (2) if `f16_fuses` reads it exact there, else the fenced one (4) if that reads exact, else the
+/// integer RTE (1). An activation last (`None`) is not probed: 1.
+pub(crate) fn f16_store(dev: &mut Device, gemv: bool, last: Option<crate::caps::Last>) -> Result<u32, Error> {
+    let Some(l) = last else { return Ok(1) };
+    for cvt in [2, 4] {
+        if !f16_fuses_at(dev, cvt, Some((gemv, l)))?.fuses(gemv, l) { return Ok(cvt); }
+    }
+    Ok(1)
+}
+
+/// `f16_fuses_at` over every (kernel, last op).
+pub fn f16_fuses(dev: &mut Device, cvt: u32) -> Result<crate::caps::F16Fuses, Error> { f16_fuses_at(dev, cvt, None) }
+
+/// Where the f32 -> f16 store F16_CVT = `cvt` keeps SPIR-V's two roundings. Each Exact kernel runs
+/// with it (2, 4: the hardware converts; 1 and 3 are for the probe's own test)
+/// once per `Last`, on an input whose last f32 op rounds onto the f16 tie 1 + 2^-11 while the exact
+/// result is above it:
+/// - Mul: (1 + 2^-12) * (1 + 2^-12) = 1 + 2^-11 + 2^-24, an f32 tie that rounds to even onto 1 + 2^-11;
+/// - Bias: (1 + 2^-11) + 2^-30; Res16 / Res32: (2^-11 + 2^-30) + 1.0 read as f16 / f32.
+///
+/// Two roundings (f32, then RTE to f16 on the tie) give 0x3c00; one rounding of the exact result gives
+/// 0x3c01; anything else is refused. gemm_fma runs TM = TN = 1; gemv_rows runs every store shape it has:
+/// SG 4 with RMAX 1 (the convert after the row loop) and RMAX 8 (> SG: in the loop), and SG 64 with
+/// RMAX 8 (after the loop, behind RMAX masked candidates). A kernel fuses after `l` if any shape does.
+/// `only`: probe just that (kernel is gemv, last op); the other bits read as not fused.
+fn f16_fuses_at(dev: &mut Device, cvt: u32, only: Option<(bool, crate::caps::Last)>) -> Result<crate::caps::F16Fuses, Error> {
+    use crate::caps::{F16Fuses, Last};
+    let f32b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let p = |e: i32| 2f32.powi(e);
+    let mut b = Builder::new().aligned_for(dev);
+    // (kernel is gemv, last, output, inputs to write)
+    let mut runs: Vec<(bool, Last, T, Vec<(T, Vec<u8>)>)> = Vec::new();
+    for last in Last::ALL {
+        let (s, alpha) = match last { Last::Mul => (1.0 + p(-12), 1.0 + p(-12)), Last::Bias => (1.0 + p(-11), 1.0), _ => (p(-11) + p(-30), 1.0) };
+        let (has_bias, has_res, res_f32) = (last == Last::Bias, matches!(last, Last::Res16 | Last::Res32), last == Last::Res32);
+        let res_bytes = if res_f32 { f32b(&[1.0]) } else { vec![0x00, 0x3c, 0, 0] };
+        let tag = format!("{last:?}");
+        // gemm_fma
+        if only.is_none_or(|o| o == (false, last)) {
+            let ta = b.tensor(&format!("{tag}.ga"), Kind::Input, 8);
+            let tw = b.tensor(&format!("{tag}.gw"), Kind::Input, 8);
+            let tc = b.tensor(&format!("{tag}.gc"), Kind::Output, 4);
+            let mut ins = vec![(ta, f32b(&[s, 0.0])), (tw, f32b(&[1.0, 0.0]))];
+            let tb = has_bias.then(|| { let t = b.tensor(&format!("{tag}.gb"), Kind::Input, 4); ins.push((t, f32b(&[p(-30)]))); t });
+            let tr = has_res.then(|| { let t = b.tensor(&format!("{tag}.gr"), Kind::Input, 4); ins.push((t, res_bytes.clone())); t });
+            let gp = GemmFmaPush { M: 1, N: 1, K: 2, lda: 2, ldb: 2, ldc: 1, ldr: 1, sa: 0, sb: 0, sc: 0, sr: 0, alpha };
+            let spec = GemmFmaSpec { F16_CVT: cvt, GT: 0, TM: 1, TN: 1, PARTS: 1, ACT: 0, HAS_BIAS: has_bias, HAS_RES: has_res, RES_FIRST: false, OUT_F32: false, RES_F32: res_f32, A_F32: true, B_F32: true };
+            ops::forced::gemm(&mut b, &format!("f16.gemm.{tag}"), GemmKernel::Fma(spec), gp, 1, ta, tw, tc, tb, tr)?;
+            runs.push((false, last, tc, ins));
+        }
+        // gemv_rows (HW 0: the shared-memory realization runs on every device; the store is the same code)
+        for (sg, rmax) in [(4u32, 1u32), (4, 8), (64, 8)] {
+            if only.is_some_and(|o| o != (true, last)) { continue; }
+            let id = format!("{tag}.v{sg}x{rmax}");
+            let tx = b.tensor(&format!("{id}.x"), Kind::Input, 16);
+            let tw = b.tensor(&format!("{id}.w"), Kind::Input, 16);
+            let ty = b.tensor(&format!("{id}.y"), Kind::Output, 4);
+            let mut ins = vec![(tx, f32b(&[s, 0.0, 0.0, 0.0])), (tw, f32b(&[1.0, 0.0, 0.0, 0.0]))];
+            let tb = has_bias.then(|| { let t = b.tensor(&format!("{id}.b"), Kind::Input, 4); ins.push((t, f32b(&[p(-30)]))); t });
+            let tr = has_res.then(|| { let t = b.tensor(&format!("{id}.r"), Kind::Input, 4); ins.push((t, res_bytes.clone())); t });
+            let spec = GemvRowsSpec { F16_CVT: cvt, W_F32: true, WG_X: sg, SG: sg, HW: 0, RMAX: rmax, ACT: 0, HAS_BIAS: has_bias, HAS_RES: has_res, RES_FIRST: false, OUT_F32: false, RES_F32: res_f32, X_F32: true, W_I8: false };
+            ops::forced::gemv(&mut b, &format!("f16.gemv.{id}"), spec, GemvRowsPush { R: 1, N: 1, K: 4, ldx: 4, ldy: 1, ldr: 1, alpha }, tx, tw, ty, tb, tr, None)?;
+            runs.push((true, last, ty, ins));
+        }
+    }
+    let mut prog = b.finish(dev)?;
+    for (_, _, _, ins) in &runs { for (t, d) in ins { prog.write(dev, *t, 0, d)?; } }
+    prog.calibrate(dev, crate::plan::DEFAULT_SLICE_MS)?;
+    prog.run(dev)?;
+    let mut out = F16Fuses::NONE;
+    let mut bad = Vec::new();
+    for (gemv, last, t, _) in &runs {
+        let v = u16::from_le_bytes(prog.read(dev, *t, 0, 2)?.try_into().unwrap());
+        let m = if *gemv { &mut out.gemv } else { &mut out.gemm };
+        match v { 0x3c00 => {} 0x3c01 => *m |= 1 << *last as u8, _ => bad.push(format!("{} {last:?}: {v:04x}", if *gemv { "gemv_rows" } else { "gemm_fma" })) }
+    }
+    prog.free(dev);
+    if !bad.is_empty() { return Err(Error::NoDevice(format!("f16 store probe (F16_CVT {cvt}): {bad:?}, neither two roundings (3c00) nor one (3c01)"))); }
+    Ok(out)
 }
 
 /// The battery's program, built only (nothing written, calibrated or run): the op dumps cover it.
