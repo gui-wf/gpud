@@ -111,6 +111,9 @@ fn gpud_protocol_results_cost_and_job_verbs() {
         std::thread::sleep(Duration::from_millis(200));
     };
     assert!(id["runtime"].as_str().unwrap().starts_with("spirivia-vk/"));
+    // the device and the models it runs, which clients choose their engine from
+    assert!(matches!(id["device"]["class"].as_str(), Some("gpu" | "cpu")), "{}", id["device"]);
+    assert!(id["models"].as_array().unwrap().iter().any(|m| m == "whisper-large-v3-turbo"), "{}", id["models"]);
 
     // two jobs' transcribe requests at once (two connections): the continuous decoder serves both,
     // every window's tokens and score bits equal the engine called directly

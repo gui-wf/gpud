@@ -350,6 +350,10 @@ struct Shared {
     served: u64,
     probe: Option<String>,
     refused: Option<String>,
+    /// The device this worker opened: its name and class (`gpu`, or `cpu` for a CPU Vulkan device such as lavapipe).
+    device: Option<Value>,
+    /// The models this worker runs: weights configured and kernels the device supports (`runnable`).
+    models: Vec<String>,
 }
 
 enum Msg {
@@ -1062,6 +1066,11 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
         Err(e) => { eprintln!("spirivia-gpud: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx); }
     };
     // graft 3: the behaviour battery; a changed probe under an unchanged Backend refuses to serve
+    {
+        let mut sh = shared.lock().unwrap();
+        sh.device = Some(device_json(&dev));
+        sh.models = runnable(&cfg.models, dev.caps());
+    }
     match probe::run(&mut dev) {
         Ok(rep) => {
             let gate = cfg.probe_dir.as_ref().map(|d| probe::gate(d, &rep));
@@ -1172,7 +1181,8 @@ fn handle(mut s: UnixStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> std
                 // the full per-request Backend is recorded beside the result.
                 let sh = shared.lock().unwrap();
                 write_frame(&mut s, &json!({"type": "identity", "runtime": format!("spirivia-vk/{}+{}", env!("CARGO_PKG_VERSION"), crate::backend::GIT_REV),
-                    "src_hash": crate::backend::SRC_HASH, "probe": sh.probe, "refused": sh.refused, "plans": plans()}), &[])?;
+                    "src_hash": crate::backend::SRC_HASH, "probe": sh.probe, "refused": sh.refused, "plans": plans(),
+                    "device": sh.device, "models": sh.models}), &[])?;
             }
             "cancel" | "pause" | "resume" => {
                 if job.is_empty() { write_frame(&mut s, &Fail::Input(format!("{op}: job")).json(), &[])?; continue; }
@@ -1204,6 +1214,24 @@ fn handle(mut s: UnixStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> std
             }
         }
     }
+}
+
+/// The models this worker can run: their weights are configured and the device has what their
+/// kernels need. Clients choose their engine from it (the lab's describe stage runs granite-4.2-3b
+/// here whenever it is listed).
+pub fn runnable(m: &ModelPaths, caps: &crate::caps::Caps) -> Vec<String> {
+    [WHISPER, PARAKEET, W2V, RESNET, NEMOTRON, GRANITE, VAD, GRANITE_LM]
+        .into_iter()
+        .filter(|model| source(model, m).is_ok())
+        .filter(|model| *model != GRANITE_LM || granite_lm::runs_on(caps))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The opened device as clients see it: `class` is `cpu` for a CPU Vulkan device, else `gpu`.
+fn device_json(dev: &Device) -> Value {
+    let class = if dev.caps().vendor == crate::caps::Vendor::Cpu { "cpu" } else { "gpu" };
+    json!({"name": dev.facts().name, "class": class})
 }
 
 /// Each model's one plan (precision, decoder kernel): part of the identity.

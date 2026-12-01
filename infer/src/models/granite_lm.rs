@@ -210,6 +210,10 @@ pub enum DecKernel { Gemv, I8Gemm }
 pub const DEFAULT_DEC: DecKernel = DecKernel::Gemv;
 impl DecKernel { pub fn name(self) -> &'static str { match self { DecKernel::Gemv => "k3i8", DecKernel::I8Gemm => "k15" } } }
 
+/// The device runs this model: its int8 GEMM (K15) needs cooperative matrices (K1). The worker lists
+/// the model as runnable only then (serve.rs `runnable`), which is how clients pick their engine.
+pub fn runs_on(caps: &crate::caps::Caps) -> bool { caps.has_k1() }
+
 /// Prefill attention on K18 (the matrix units) where the device has them, unless GRANITE_LM_ATTN=k19
 /// (the A/B measure); else K19. The two accumulate differently, so the choice is in `Backend` (through
 /// the pipelines) like every other.
