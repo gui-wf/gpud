@@ -110,19 +110,16 @@ pub const ACT_RELU: u32 = 3;
 pub const ACT_GELU_TANH: u32 = 4;
 pub const ACT_SIGMOID: u32 = 5;
 
-/// Whether `act` is Exact; Err names the implementation-precision op that makes it Native.
+/// Whether `act` is Exact (every activation is: the reciprocal and square-root seeds in common.glsl are
+/// fma sequences, not the implementation-precision `1.0 / b` or `inversesqrt`).
 pub fn act_exact(act: u32) -> Result<(), String> {
     match act {
-        ACT_NONE | ACT_RELU => Ok(()),
-        ACT_GELU_ERF => Err("ACT 1 (GELU_ERF) is Native: erfc_big calls rcp_acc, which starts from the implementation-precision 1.0 / b".into()),
-        ACT_SILU => Err("ACT 2 (SILU) is Native: div_acc starts from rcp_acc's implementation-precision 1.0 / b".into()),
-        ACT_GELU_TANH => Err("ACT 4 (GELU_TANH) is Native: tanh_acc calls div_acc (implementation-precision 1.0 / b)".into()),
-        ACT_SIGMOID => Err("ACT 5 (SIGMOID) is Native: rcp_acc starts from the implementation-precision 1.0 / b".into()),
+        ACT_NONE | ACT_RELU | ACT_GELU_ERF | ACT_SILU | ACT_GELU_TANH | ACT_SIGMOID => Ok(()),
         _ => Err(format!("ACT {act} unknown")),
     }
 }
 
-/// common.glsl `act_apply`, for the Exact activations.
+/// common.glsl `act_apply`.
 fn act_apply(env: &FloatEnv, act: u32, x: f32) -> Result<f32, String> {
     match act {
         ACT_NONE => Ok(x),
@@ -132,8 +129,131 @@ fn act_apply(env: &FloatEnv, act: u32, x: f32) -> Result<f32, String> {
             let x = env.daz(x);
             Ok(if x > 0.0 { x } else { 0.0 })
         }
+        ACT_GELU_ERF => { let e = erf_acc(env, env.mul(x, c(0.70710678118654752440))); Ok(env.mul(env.mul(0.5, x), env.add(1.0, e))) }
+        ACT_SILU => Ok(div_acc(env, x, env.add(1.0, exp_acc(env, -x)))),
+        ACT_GELU_TANH => {
+            let inner = env.mul(c(0.79788456080286535588), env.fma(env.mul(c(0.044715), x), env.mul(x, x), x));
+            Ok(env.mul(env.mul(0.5, x), env.add(1.0, tanh_acc(env, inner))))
+        }
+        ACT_SIGMOID => Ok(rcp_acc(env, env.add(1.0, exp_acc(env, -x)))),
         a => Err(act_exact(a).unwrap_err()),
     }
+}
+
+// ------------------------------------------------------------------ common.glsl math, op for op
+
+/// A GLSL float literal (an f32 constant).
+fn c(x: f64) -> f32 { x as f32 }
+fn special(x: f32) -> bool { x.is_nan() || x.is_infinite() }
+/// GLSL frexp: m in [0.5, 1), x = m 2^e (x finite, nonzero).
+fn frexp(x: f32) -> (f32, i32) {
+    let (mut v, mut e) = (x as f64, 0i32);
+    while v.abs() >= 1.0 { v *= 0.5; e += 1; }
+    while v.abs() < 0.5 { v *= 2.0; e -= 1; }
+    (v as f32, e)
+}
+/// GLSL ldexp: x 2^n (exact while the result is normal).
+fn ldexp(x: f32, n: i32) -> f32 { (x as f64 * 2f64.powi(n)) as f32 }
+
+fn rcp_mant(env: &FloatEnv, m: f32) -> f32 {
+    let mut r = env.fma(c(-1.8823529411764706), m, c(2.8235294117647059));
+    for _ in 0..3 { let e = env.fma(-m, r, 1.0); r = env.fma(r, e, r); }
+    r
+}
+pub fn rcp_acc(env: &FloatEnv, b: f32) -> f32 {
+    if b == 0.0 || special(b) { return 1.0 / b; }
+    let (m, ex) = frexp(b.abs());
+    let r = ldexp(rcp_mant(env, m), -ex);
+    let r = if b < 0.0 { -r } else { r };
+    let e = env.fma(-b, r, 1.0);
+    env.fma(r, e, r)
+}
+pub fn div_acc(env: &FloatEnv, a: f32, b: f32) -> f32 {
+    if b == 0.0 || special(b) || special(a) { return a / b; }
+    let r = rcp_acc(env, b);
+    let q = env.mul(a, r);
+    let rem = env.fma(-b, q, a);
+    env.fma(rem, r, q)
+}
+fn rsqrt_seed(env: &FloatEnv, x: f32) -> f32 {
+    let (mut m, mut ex) = frexp(x);
+    if ex & 1 != 0 { m = env.mul(0.5, m); ex += 1; }
+    let mut r = env.fma(env.fma(c(1.6384663581848145), m, c(-3.2851409912109375)), m, c(2.670743465423584));
+    let hm = env.mul(0.5, m);
+    for _ in 0..3 { let e = env.fma(env.mul(-hm, r), r, 0.5); r = env.fma(r, e, r); }
+    ldexp(r, -(ex / 2))
+}
+pub fn sqrt_acc(env: &FloatEnv, x: f32) -> f32 {
+    if x <= 0.0 || special(x) { return if x == 0.0 { x } else if x < 0.0 { f32::NAN } else { x }; }
+    let r = rsqrt_seed(env, x);
+    let h = env.mul(0.5, r);
+    let s = env.mul(x, r);
+    let e = env.fma(-s, s, x);
+    env.fma(e, h, s)
+}
+pub fn rsqrt_acc(env: &FloatEnv, x: f32) -> f32 {
+    if x <= 0.0 || special(x) { return if x == 0.0 { f32::INFINITY } else if x < 0.0 { f32::NAN } else { 0.0 }; }
+    let mut r = rsqrt_seed(env, x);
+    let hx = env.mul(0.5, x);
+    for _ in 0..2 { let e = env.fma(env.mul(-hx, r), r, 0.5); r = env.fma(r, e, r); }
+    r
+}
+pub fn exp_acc(env: &FloatEnv, x: f32) -> f32 {
+    if x.is_nan() { return x; }
+    if x > 88.72283935546875 { return f32::INFINITY; }
+    if x < -103.97283935546875 { return 0.0; }
+    let n = env.mul(x, c(1.44269504088896341)).round_ties_even();
+    let mut r = env.fma(n, -0.693359375, x);
+    r = env.fma(n, c(2.12194440e-4), r);
+    let mut p = c(1.9875691500E-4);
+    for k in [1.3981999507E-3, 8.3334519073E-3, 4.1665795894E-2, 1.6666665459E-1, 5.0000001201E-1] { p = env.fma(p, r, c(k)); }
+    let rr = env.mul(r, r);
+    let y = env.add(env.fma(p, rr, r), 1.0);
+    let ni = n as i32;
+    let h = ni / 2;
+    ldexp(ldexp(y, h), ni - h)
+}
+pub fn tanh_acc(env: &FloatEnv, x: f32) -> f32 {
+    if x.is_nan() { return x; }
+    let z = x.abs();
+    if z > 0.625 {
+        if z > 9.1 { return if x > 0.0 { 1.0 } else { -1.0 }; }
+        let s = exp_acc(env, env.add(z, z));
+        let r = env.add(1.0, -div_acc(env, 2.0, env.add(s, 1.0)));
+        return if x < 0.0 { -r } else { r };
+    }
+    if z < 1e-30 { return x; }
+    let s = env.mul(x, x);
+    let mut p = c(-5.70498872745E-3);
+    for k in [2.06390887954E-2, -5.37397155531E-2, 1.33314422036E-1, -3.33332819422E-1] { p = env.fma(p, s, c(k)); }
+    env.fma(env.mul(p, s), x, x)
+}
+fn erfc_big(env: &FloatEnv, x: f32) -> f32 {
+    if x > 10.0 { return 0.0; }
+    let hi = f32::from_bits(x.to_bits() & 0xffff_f000);
+    let z = env.mul(exp_acc(env, env.mul(-hi, hi)), exp_acc(env, env.mul(-env.add(x, -hi), env.add(x, hi))));
+    let q = rcp_acc(env, x);
+    let y = env.mul(q, q);
+    let ks: &[f64] = if x < 2.0 {
+        &[2.326819970068386E-2, -1.387039388740657E-1, 3.687424674597105E-1, -5.824733027278666E-1, 6.210004621745983E-1, -4.944515323274145E-1, 3.404879937665872E-1, -2.741127028184656E-1, 5.638259427386472E-1]
+    } else {
+        &[-1.047766399936249E+1, 1.297719955372516E+1, -7.495518717768503E+0, 2.921019019210786E+0, -1.015265279202700E+0, 4.218463358204948E-1, -2.820767439740514E-1, 5.641895067754075E-1]
+    };
+    let mut p = c(ks[0]);
+    for &k in &ks[1..] { p = env.fma(p, y, c(k)); }
+    env.mul(env.mul(z, q), p)
+}
+pub fn erf_acc(env: &FloatEnv, x: f32) -> f32 {
+    if x.is_nan() { return x; }
+    let a = x.abs();
+    if a > 1.0 {
+        let r = env.add(1.0, -erfc_big(env, a));
+        return if x < 0.0 { -r } else { r };
+    }
+    let z = env.mul(x, x);
+    let mut p = c(7.853861353153693E-5);
+    for k in [-8.010193625184903E-4, 5.188327685732524E-3, -2.685381193529856E-2, 1.128358514861418E-1, -3.761262582423300E-1, 1.128379165726710E+0] { p = env.fma(p, z, c(k)); }
+    env.mul(x, p)
 }
 
 /// common.glsl `epilogue`.
@@ -332,10 +452,21 @@ mod tests {
     }
 
     #[test]
-    fn refuses_native_acts() {
-        for a in [1, 2, 4, 5] { assert!(act_exact(a).is_err()); }
-        let c = GemvCfg { sg: 4, act: 2, res_first: false, out_f32: true, r: 1, n: 1, k: 4, ldx: 4, ldy: 1, ldr: 0, alpha: 1.0 };
-        assert!(gemv(&FloatEnv::PRESERVE, &c, Vals::F32(&[1.0; 4]), Weights::F32(&[1.0; 4]), None, None).unwrap_err().contains("Native"));
+    fn math_close_to_exact() {
+        // the fma-seeded functions against f64: div and sqrt correctly rounded here, the rest within 2 ulp
+        let e = FloatEnv::PRESERVE;
+        let ulp = |x: f32| (f32::from_bits(x.abs().to_bits() + 1) - x.abs()) as f64;
+        let mut s = 0x1234_5678u32;
+        for _ in 0..20000 {
+            s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+            let a = f32::from_bits((s & 0x007f_ffff) | 0x3f80_0000) * if s & 1 == 0 { 3.0 } else { -0.37 };
+            let b = f32::from_bits(((s >> 7) & 0x007f_ffff) | 0x3f00_0000) * 1e3;
+            assert_eq!(div_acc(&e, a, b), a / b, "div {a} {b}");
+            assert_eq!(sqrt_acc(&e, b), b.sqrt(), "sqrt {b}");
+            assert!((rsqrt_acc(&e, b) as f64 - 1.0 / (b as f64).sqrt()).abs() <= ulp(rsqrt_acc(&e, b)), "rsqrt {b}");
+            assert!((exp_acc(&e, a) as f64 - (a as f64).exp()).abs() <= 2.0 * ulp(exp_acc(&e, a)), "exp {a}");
+        }
+        assert!(act_exact(9).is_err());
     }
 
     #[test]
