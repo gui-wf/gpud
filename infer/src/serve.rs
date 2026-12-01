@@ -1056,8 +1056,15 @@ impl DeviceState {
         let avail = mem_available_mb(&self.cfg.meminfo).unwrap_or(u64::MAX);
         let models: Vec<String> = self.loaded.keys().cloned().collect();
         if psi > self.cfg.psi_limit || avail < self.cfg.reserve_mb {
-            // under pressure prefix snapshots go first: they are only a saving
-            if let Some(Loaded::GraniteLm(g)) = self.loaded.get_mut(GRANITE_LM) { g.set_snapshot_budget(&mut self.dev, 0); }
+            // under pressure prefix snapshots go first (they are only a saving); the next pass measures
+            // again before any model is evicted
+            if let Some(Loaded::GraniteLm(g)) = self.loaded.get_mut(GRANITE_LM) {
+                if g.snapshots() > 0 {
+                    eprintln!("spirivia-gpud: memory pressure: freed {} MiB of prefix snapshots", g.snapshot_bytes() >> 20);
+                    g.set_snapshot_budget(&mut self.dev, 0);
+                    return;
+                }
+            }
         }
         for m in models {
             if self.busy(&m) { continue; }
