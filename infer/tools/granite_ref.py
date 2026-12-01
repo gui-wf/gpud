@@ -9,7 +9,7 @@ CRC32 goes into every file it writes; the Rust tests refuse a fixture whose CRC 
       every initializer under its HF name; MatMul weights transposed to torch Linear layout [out, in].
       Checks that a numpy f64 forward from the exported tensors matches ORT on three texts (cosine and
       max abs on the last hidden state), so the export is the model ORT runs.
-  golden <model_dir> <texts.json> <out_dir>
+  golden <model_dir> <texts.json> <out_dir> [<tuning.json>]
       for each text (a JSON list of strings): its token ids (tokenizer.json, truncation 512, no padding),
       the production model's activations (ORT, fp32, every layer's output LayerNorm, the embedding
       LayerNorm, the final CLS embedding after L2), an f64 numpy forward, and an emulation of
@@ -129,25 +129,155 @@ def forward(w, ids, dt, plan=False, rec=None, fold=None):
 
 
 # ------------------------------------------------------------------------------ F32 plan emulation
-# The F32 plan's arithmetic in the device's own accumulation order, so T1 compares the device with the
-# plan it implements (as the F16Store emulation does), not with numpy/OpenBLAS, whose blocked sums and
-# full-row softmax are a different, more accurate algorithm. Order constants are the 860M's shipped
-# schedule (src/tuning/radv-1002-1114.json): gemm_fma PARTS 24 (a K-tile of 16 summed from zero by
-# sequential fma, K / 16 / 24 tiles per part, parts added in order), norm WG 128 (strided partials, a
-# fixed tree), attn_bidir KC 32 without CHUNK_ACC (keys in order, per-key online softmax), pool WG 256.
-# Every f32 operation is one rounding: fma(a, b, c) is a*b+c in f64 (a*b exact there) rounded to f32.
-# The device's exp/erf/div/sqrt are implementation-precision; here they are correctly rounded, so this
-# is an order emulation, not a bit-exact one.
+# The F32 plan's arithmetic op for op, as the device runs it, so T1 compares the device with the plan it
+# implements (as the F16Store emulation does), not with numpy/OpenBLAS (blocked sums, a full-row softmax:
+# a different, more accurate algorithm). Every f32 op is one rounding (RTE): add, sub and mul through f64
+# are exact before the one rounding to f32 (53 >= 2 * 24 + 2), fma is exact (_fma). The common.glsl
+# functions (div_acc, rcp_acc, rsqrt_acc, sqrt_acc, exp_acc, erf_acc) are ported op for op; their seeds
+# are fma sequences (no implementation-precision 1.0 / b or inversesqrt), so this is bit for bit up to
+# the summation orders below, which come from the device's tuning table (plan_order), not from here.
+
+_F = np.float32
+
 
 def _r(x):
-    return np.asarray(x, np.float64).astype(np.float32).astype(np.float64)
+    return np.asarray(x, np.float64).astype(_F).astype(np.float64)
+
+
+def _c(x):  # a GLSL float literal
+    return float(_F(x))
 
 
 def _fma(a, b, c):
-    return _r(a * b + c)
+    """f32 fma(a, b, c), correctly rounded: a*b is exact in f64; s = a*b + c rounds once in f64, and the
+    only case where rounding s again to f32 differs from rounding the exact sum is s on an f32 midpoint,
+    decided by the sign of the two-sum error."""
+    a, b, c = np.broadcast_arrays(np.asarray(a, np.float64), np.asarray(b, np.float64), np.asarray(c, np.float64))
+    p = a * b
+    s = p + c
+    bb = s - p
+    err = (p - (s - bb)) + (c - bb)
+    r = s.astype(_F)
+    d = s - r.astype(np.float64)
+    with np.errstate(invalid="ignore"):
+        toward = np.where(d > 0, np.inf, -np.inf).astype(_F)
+        r2 = np.nextafter(r, toward)
+        mid = (d != 0) & (2 * d == r2.astype(np.float64) - r.astype(np.float64)) & (err != 0) & ((err > 0) == (d > 0))
+    return np.where(mid, r2, r).astype(np.float64)
 
 
-def _gemm_fma(a, w, bias, res=None, gelu_act=False, parts=24):
+def _ldexp(x, n):
+    return np.ldexp(np.asarray(x, np.float64), n.astype(np.int64) if hasattr(n, "astype") else n).astype(_F).astype(np.float64)
+
+
+def _rcp_acc(b):
+    b = np.asarray(b, np.float64)
+    m, ex = np.frexp(np.abs(b))
+    r = _fma(_c(-1.8823529411764706), m, _c(2.8235294117647059))
+    for _ in range(3):
+        r = _fma(r, _fma(-m, r, 1.0), r)
+    r = _ldexp(r, -ex)
+    r = np.where(b < 0, -r, r)
+    e = _fma(-b, r, 1.0)
+    return _fma(r, e, r)
+
+
+def _div_acc(a, b):
+    a, b = np.broadcast_arrays(np.asarray(a, np.float64), np.asarray(b, np.float64))
+    if np.any(b == 0) or not np.all(np.isfinite(a)) or not np.all(np.isfinite(b)):
+        raise SystemExit("div_acc: special operand (not emulated)")
+    r = _rcp_acc(b)
+    q = _r(a * r)
+    rem = _fma(-b, q, a)
+    return _fma(rem, r, q)
+
+
+def _rsqrt_seed(x):
+    m, ex = np.frexp(np.asarray(x, np.float64))
+    odd = (ex & 1) != 0
+    m = np.where(odd, _r(0.5 * m), m)
+    ex = np.where(odd, ex + 1, ex)
+    r = _fma(_fma(_c(1.6384663581848145), m, _c(-3.2851409912109375)), m, _c(2.670743465423584))
+    hm = _r(0.5 * m)
+    for _ in range(3):
+        r = _fma(r, _fma(_r(-hm * r), r, 0.5), r)
+    return _ldexp(r, -(ex // 2))
+
+
+def _rsqrt_acc(x):
+    x = np.asarray(x, np.float64)
+    if np.any(x <= 0) or not np.all(np.isfinite(x)):
+        raise SystemExit("rsqrt_acc: special operand (not emulated)")
+    r = _rsqrt_seed(x)
+    hx = _r(0.5 * x)
+    for _ in range(2):
+        r = _fma(r, _fma(_r(-hx * r), r, 0.5), r)
+    return r
+
+
+def _sqrt_acc(x):
+    x = np.asarray(x, np.float64)
+    if np.any(x <= 0) or not np.all(np.isfinite(x)):
+        raise SystemExit("sqrt_acc: special operand (not emulated)")
+    r = _rsqrt_seed(x)
+    h = _r(0.5 * r)
+    s = _r(x * r)
+    return _fma(_fma(-s, s, x), h, s)
+
+
+def _exp_acc(x):
+    x = np.asarray(x, np.float64)
+    big, small = x > 88.72283935546875, x < -103.97283935546875
+    xs = np.where(big | small | np.isnan(x), 0.0, x)
+    n = np.rint(_r(xs * _c(1.44269504088896341)))
+    r = _fma(n, -0.693359375, xs)
+    r = _fma(n, _c(2.12194440e-4), r)
+    p = np.full_like(r, _c(1.9875691500E-4))
+    for k in (1.3981999507E-3, 8.3334519073E-3, 4.1665795894E-2, 1.6666665459E-1, 5.0000001201E-1):
+        p = _fma(p, r, _c(k))
+    y = _r(_fma(p, _r(r * r), r) + 1.0)
+    ni = n.astype(np.int64)
+    h = np.fix(ni / 2).astype(np.int64)
+    out = _ldexp(_ldexp(y, h), ni - h)
+    return np.where(big, np.inf, np.where(small, 0.0, np.where(np.isnan(x), x, out)))
+
+
+def _erfc_big(x):
+    x = np.asarray(x, np.float64)
+    hi = (x.astype(_F).view(np.uint32) & np.uint32(0xFFFFF000)).view(_F).astype(np.float64)
+    z = _r(_exp_acc(_r(-hi * hi)) * _exp_acc(_r(-_r(x - hi) * _r(x + hi))))
+    q = _rcp_acc(x)
+    y = _r(q * q)
+    k1 = (2.326819970068386E-2, -1.387039388740657E-1, 3.687424674597105E-1, -5.824733027278666E-1, 6.210004621745983E-1,
+          -4.944515323274145E-1, 3.404879937665872E-1, -2.741127028184656E-1, 5.638259427386472E-1)
+    k2 = (-1.047766399936249E+1, 1.297719955372516E+1, -7.495518717768503E+0, 2.921019019210786E+0, -1.015265279202700E+0,
+          4.218463358204948E-1, -2.820767439740514E-1, 5.641895067754075E-1)
+    out = []
+    for ks in (k1, k2):
+        p = np.full_like(y, _c(ks[0]))
+        for k in ks[1:]:
+            p = _fma(p, y, _c(k))
+        out.append(_r(_r(z * q) * p))
+    return np.where(x > 10.0, 0.0, np.where(x < 2.0, out[0], out[1]))
+
+
+def _erf_acc(x):
+    x = np.asarray(x, np.float64)
+    a = np.abs(x)
+    big = a > 1.0
+    rb = _r(1.0 - _erfc_big(np.where(big, a, 2.0)))
+    z = _r(x * x)
+    p = np.full_like(x, _c(7.853861353153693E-5))
+    for k in (-8.010193625184903E-4, 5.188327685732524E-3, -2.685381193529856E-2, 1.128358514861418E-1, -3.761262582423300E-1, 1.128379165726710E+0):
+        p = _fma(p, z, _c(k))
+    return np.where(big, np.where(x < 0, -rb, rb), _r(x * p))
+
+
+def _gemm_fma(a, w, bias, order, res=None, gelu_act=False):
+    o = dict(order)
+    parts, gt = o.get(2, 1), o.get(11, 0)
+    if gt:
+        raise SystemExit(f"gemm_fma GT {gt}: not emulated")
     m, k = a.shape
     kt_n = (k + 15) // 16
     tpp = (kt_n + parts - 1) // parts
@@ -156,13 +286,14 @@ def _gemm_fma(a, w, bias, res=None, gelu_act=False, parts=24):
     for kt in range(kt_n):
         for kk in range(kt * 16, min(k, kt * 16 + 16)):
             acc = _fma(a[:, kk:kk + 1], w[None, :, kk], acc)
-        if (kt + 1) % tpp == 0 or kt + 1 == kt_n:
+        if parts > 1 and ((kt + 1) % tpp == 0 or kt + 1 == kt_n):
             tot = acc if tot is None else _r(tot + acc)
             acc = np.zeros_like(acc)
-    y = _r(tot + bias[None, :])
+    if parts == 1:
+        tot = acc
+    y = _r(tot + bias[None, :])  # epilogue: acc * 1.0, + bias, act, + res
     if gelu_act:
-        from math import erf
-        e = _r(np.vectorize(erf, otypes=[np.float64])(_r(y * np.float64(np.float32(0.70710678118654752440)))))
+        e = _erf_acc(_r(y * _c(0.70710678118654752440)))
         y = _r(_r(0.5 * y) * _r(1.0 + e))
     if res is not None:
         y = _r(y + res)
@@ -179,23 +310,30 @@ def _tree(p):
     return p[:, 0]
 
 
-def _ln(x, g, b, wg=128):
+def _ln(x, g, b, order):
+    wg = dict(order)[0]
     rows, w = x.shape
     s = np.zeros((rows, wg))
     for i in range(0, w, wg):
-        s = _r(s + x[:, i:i + wg])
-    mean = _r(_tree(s) / w)[:, None]
+        n = min(wg, w - i)
+        s[:, :n] = _r(s[:, :n] + x[:, i:i + n])
+    mean = _div_acc(_tree(s), float(w))[:, None]
     v = np.zeros((rows, wg))
     for i in range(0, w, wg):
-        d = _r(x[:, i:i + wg] - mean)
-        v = _fma(d, d, v)
-    inv = _r(1.0 / np.sqrt(_r(_r(_tree(v) / w) + np.float64(np.float32(EPS)))))[:, None]
+        n = min(wg, w - i)
+        d = _r(x[:, i:i + n] - mean)
+        v[:, :n] = _fma(d, d, v[:, :n])
+    inv = _rsqrt_acc(_r(_div_acc(_tree(v), float(w)) + _c(EPS)))[:, None]
     y = _r(_r(x - mean) * inv)
     return _fma(y, g[None, :], b[None, :])
 
 
-def _attn(q, k, v, scale):
-    # q, k, v [H, n, HD]: one query row per thread, keys in order, per-key online softmax
+def _attn(q, k, v, scale, order):
+    o = dict(order)
+    if o.get(6, 0):
+        raise SystemExit("attn_bidir CHUNK_ACC: not emulated")
+    # q, k, v [H, n, HD]: one query row per thread, keys in order (KC chunks do not change the order
+    # without CHUNK_ACC), per-key online softmax
     hh, n, hd = q.shape
     s = np.zeros((hh, n, n))
     for d in range(hd):
@@ -209,38 +347,59 @@ def _attn(q, k, v, scale):
             sj = s[:, :, j]
             vj = v[:, j, None, :]
             up = sj > m
-            corr = _r(np.exp(np.where(up, m - sj, 0.0)))
-            e = _r(np.exp(np.where(up, 0.0, sj - m)))
+            corr = _exp_acc(np.where(up, _r(m - sj), 0.0))
+            e = _exp_acc(np.where(up, 0.0, _r(sj - m)))
             l = np.where(up, _fma(l, corr, 1.0), _r(l + e))
             o = np.where(up[:, :, None], _fma(o, corr[:, :, None], vj), _fma(e[:, :, None], vj, o))
             m = np.where(up, sj, m)
-    return _r(o / l[:, :, None])
+    return _div_acc(o, np.broadcast_to(l[:, :, None], o.shape))
 
 
-def forward_f32plan(w, ids):
+BUCKET_LEN = [16, 32, 64, 128, 256, 512]
+
+
+def plan_order(tuning, n):
+    """The orders the device's schedule picks for this text's program, from its tuning table (the
+    record of the device under test). A key the table lacks is an error: the emulation must not guess."""
+    tab = {e["key"]: e for e in json.load(open(tuning))["entries"]}
+    blen = next(b for b in BUCKET_LEN if b >= n)
+
+    def get(key, kernel):
+        e = tab.get(key)
+        if e is None or e["kernel"] != kernel:
+            raise SystemExit(f"{os.path.basename(tuning)}: {key} is not a {kernel} entry ({e and e['kernel']})")
+        return [list(x) for x in e["order"]]
+    g = lambda act, res, nn, kk: get(f"gemm|0={act},1=1,2={res},3=0,4=1,5=1,6=1,7=1,8=0,9=0,10=0,11=0,12=0|{nn},{kk},1", "gemm_fma")
+    return {"gemm.qkv": g(0, 0, 3 * D, D), "gemm.o": g(0, 1, D, D), "gemm.fc1": g(1, 0, FF, D), "gemm.fc2": g(0, 1, D, FF),
+            "norm": get(f"norm|1=0,2=1,3=1|{D}", "norm"), "attn": get(f"attn_bidir|1={HD},3=1,4=1,5=1|{blen}", "attn_bidir")}
+
+
+def forward_f32plan(w, ids, order):
     W = {k: v.astype(np.float32).astype(np.float64) for k, v in w.items()}
     pos = _r(W["embeddings.position_embeddings.weight"] + W["embeddings.token_type_embeddings.weight"][0])
     n = len(ids)
     x = _r(W["embeddings.word_embeddings.weight"][ids] + pos[np.arange(n) + 2])
-    h = _ln(x, W["embeddings.LayerNorm.weight"], W["embeddings.LayerNorm.bias"])
+    ln = lambda x, nm: _ln(x, W[nm + ".weight"], W[nm + ".bias"], order["norm"])
+    h = ln(x, "embeddings.LayerNorm")
     taps = {"emb": h}
-    scale = np.float64(np.float32(1.0 / np.sqrt(np.float32(HD))))
+    scale = _c(1.0 / np.sqrt(np.float32(HD)))
     for i in range(LAYERS):
         p = f"encoder.layer.{i}."
         lin = lambda nm: (W[p + nm + ".weight"], W[p + nm + ".bias"])
-        q, k, v = (_gemm_fma(h, *lin(f"attention.self.{s}")) for s in ("query", "key", "value"))
+        q, k, v = (_gemm_fma(h, *lin(f"attention.self.{s}"), order["gemm.qkv"]) for s in ("query", "key", "value"))
         qh, kh, vh = (t.reshape(n, H, HD).transpose(1, 0, 2) for t in (q, k, v))
-        o = _attn(qh, kh, vh, scale).transpose(1, 0, 2).reshape(n, D)
-        h1 = _ln(_gemm_fma(o, *lin("attention.output.dense"), res=h), W[p + "attention.output.LayerNorm.weight"], W[p + "attention.output.LayerNorm.bias"])
-        f = _gemm_fma(h1, *lin("intermediate.dense"), gelu_act=True)
-        h = _ln(_gemm_fma(f, *lin("output.dense"), res=h1), W[p + "output.LayerNorm.weight"], W[p + "output.LayerNorm.bias"])
+        o = _attn(qh, kh, vh, scale, order["attn"]).transpose(1, 0, 2).reshape(n, D)
+        h1 = ln(_gemm_fma(o, *lin("attention.output.dense"), order["gemm.o"], res=h), p + "attention.output.LayerNorm")
+        f = _gemm_fma(h1, *lin("intermediate.dense"), order["gemm.fc1"], gelu_act=True)
+        h = ln(_gemm_fma(f, *lin("output.dense"), order["gemm.fc2"], res=h1), p + "output.LayerNorm")
         taps[f"attn{i}"], taps[f"layer{i}"] = h1, h
+    # pool MODE 2 (WG 256, fixed): thread t sums fma(v, v) over t, t + 256; tree; max(sqrt, eps); div
     c = h[0:1]
     s = np.zeros((1, 256))
     s[:, :D - 256] = _fma(c[:, 256:], c[:, 256:], _fma(c[:, :D - 256], c[:, :D - 256], 0.0))
     s[:, D - 256:] = _fma(c[:, D - 256:256], c[:, D - 256:256], 0.0)
-    nrm = max(float(_r(np.sqrt(_tree(s)))[0]), 1e-12)
-    taps["embedding"] = _r(c[0] / nrm)
+    nrm = np.maximum(_sqrt_acc(_tree(s)), _c(1e-12))
+    taps["embedding"] = _div_acc(c[0], np.broadcast_to(nrm, c[0].shape))
     return {k: v.astype(np.float32) for k, v in taps.items()}
 
 
@@ -290,7 +449,7 @@ def cmd_export(onnx_path, out):
     save_file(w, out, metadata={"generator_crc32": str(CRC), "source": os.path.realpath(onnx_path)})
 
 
-def cmd_golden(model_dir, texts_path, out_dir):
+def cmd_golden(model_dir, texts_path, out_dir, tuning):
     from safetensors.numpy import save_file
     os.makedirs(out_dir, exist_ok=True)
     onnx_path = os.path.join(model_dir, "model.onnx")
@@ -307,14 +466,16 @@ def cmd_golden(model_dir, texts_path, out_dir):
         f64 = forward(w, ids, np.float64)
         rec = {}
         emu = forward(w, ids, np.float32, plan=True, rec=rec)
-        emu32 = forward_f32plan(w, ids)
+        order = plan_order(tuning, len(ids))
+        emu32 = forward_f32plan(w, ids, order)
         t = {"ids": np.array(ids, dtype=np.int32)}
         for k in ref:
             t[f"ref.{k}"] = np.ascontiguousarray(ref[k])
             t[f"f64.{k}"] = np.ascontiguousarray(f64[k].astype(np.float32))
             t[f"emu.{k}"] = np.ascontiguousarray(emu[k].astype(np.float32))
             t[f"emu32.{k}"] = np.ascontiguousarray(emu32[k].astype(np.float32))
-        meta = {"generator_crc32": str(CRC), "tokens": str(len(ids)), "max_f16": repr(rec["max_f16"]), "index": str(j)}
+        meta = {"generator_crc32": str(CRC), "tokens": str(len(ids)), "max_f16": repr(rec["max_f16"]), "index": str(j),
+                "tuning": os.path.basename(tuning), "plan_order": json.dumps(order)}
         save_file(t, os.path.join(out_dir, f"g{j:02}.safetensors"), metadata=meta)
         e = lambda a, b: float(np.abs(a - b).max())
         print(f"g{j:02}: {len(ids)} tokens, max|x| at f16 points {rec['max_f16']:.1f}; layer5 |ort-f64| {e(ref['layer5'], f64['layer5']):.2e} |emu-f64| {e(emu['layer5'], f64['layer5']):.2e}; "
@@ -326,7 +487,7 @@ if __name__ == "__main__":
     if a[:1] == ["export"]:
         cmd_export(a[1], a[2])
     elif a[:1] == ["golden"]:
-        cmd_golden(a[1], a[2], a[3])
+        cmd_golden(a[1], a[2], a[3], a[4] if len(a) > 4 else os.path.join(os.path.dirname(HERE), "..", "src", "tuning", "radv-1002-1114.json"))
     elif a[:1] == ["crc"]:
         print(CRC)
     else:

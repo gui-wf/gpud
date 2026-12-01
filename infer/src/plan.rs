@@ -575,6 +575,8 @@ impl Program {
     /// The pipelines this program uses (their binary hashes enter `Backend`).
     pub fn pipelines(&self) -> &[Pipeline] { &self.pipes }
     pub fn op_labels(&self) -> Vec<&str> { self.ops.iter().map(|o| o.label.as_str()).collect() }
+    /// Each op's label, kernel and spec entries (the order and tile the schedule chose).
+    pub fn op_specs(&self) -> Vec<(&str, &'static str, &[(u32, u32)])> { self.ops.iter().map(|o| (o.label.as_str(), o.kernel.name(), o.entries.as_slice())).collect() }
     pub fn est_s(&self) -> f64 { self.ops.iter().map(|o| o.est_s).sum() }
     /// Per-op pessimistic estimates (seconds), in op order.
     pub fn ops_est(&self) -> Vec<f64> { self.ops.iter().map(|o| o.est_s).collect() }

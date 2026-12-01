@@ -130,6 +130,12 @@ fn gv_cases() -> Vec<GvCase> {
         // the epilogue's alpha multiply lands in denormals (f32 out) and f16 subnormals (f16 out)
         GvCase { r: 2, n: 64, k: 64, alpha: f32::from_bits(1 << 17), out32: true, ..base },
         GvCase { r: 2, n: 64, k: 64, alpha: 2f32.powi(-18), ..base },
+        // the fma-seeded activations (common.glsl rcp/rsqrt seeds): alpha 4 spreads the arguments over
+        // erf's polynomial and both erfc_big branches, tanh's both branches, exp's reduction
+        GvCase { r: 4, n: 64, k: 256, x32: true, bias: true, act: 1, alpha: 4.0, out32: true, ..base },
+        GvCase { r: 4, n: 64, k: 256, x32: true, bias: true, act: 2, alpha: 4.0, out32: true, ..base },
+        GvCase { r: 4, n: 64, k: 256, x32: true, bias: true, act: 4, alpha: 4.0, out32: true, ..base },
+        GvCase { r: 4, n: 64, k: 256, x32: true, bias: true, act: 5, alpha: 4.0, out32: true, ..base },
     ]
 }
 
@@ -305,6 +311,10 @@ fn gemm_fma_bytes_equal_emu() {
         GmCase { m: 20, n: 24, k: 256, a32: true, b32: false, bias: true, ..base },
         GmCase { m: 16, n: 32, k: 256, a32: true, b32: true, bias: true, res: true, out32: true, tiny: true, ..base },
         GmCase { m: 16, n: 32, k: 64, alpha: f32::from_bits(1 << 17), out32: true, ..base },
+        GmCase { m: 32, n: 64, k: 384, a32: true, b32: true, bias: true, act: 1, alpha: 4.0, out32: true, ..base },
+        GmCase { m: 32, n: 64, k: 384, a32: true, b32: true, bias: true, res: true, act: 2, alpha: 4.0, out32: true, ..base },
+        GmCase { m: 32, n: 64, k: 384, a32: true, b32: true, bias: true, act: 4, alpha: 4.0, out32: true, ..base },
+        GmCase { m: 32, n: 64, k: 384, a32: true, b32: true, bias: true, act: 5, alpha: 4.0, ..base },
     ];
     let (mut runs, mut bad, mut mut_caught, mut mut_tried) = (0, 0, 0, 0);
     for (ci, c) in cases.iter().enumerate() {

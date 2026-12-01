@@ -39,7 +39,7 @@ fn crc32(b: &[u8]) -> u32 {
     !c
 }
 
-struct Golden { ids: Vec<u32>, t: std::collections::HashMap<String, Vec<f32>> }
+struct Golden { ids: Vec<u32>, t: std::collections::HashMap<String, Vec<f32>>, order: serde_json::Value }
 
 fn goldens() -> Vec<(String, Golden)> {
     let dir = env("GRANITE_GOLDEN");
@@ -52,6 +52,7 @@ fn goldens() -> Vec<(String, Golden)> {
         let (_, meta) = safetensors::SafeTensors::read_metadata(&bytes).unwrap();
         let crc: u32 = meta.metadata().as_ref().and_then(|m| m.get("generator_crc32")).and_then(|s| s.parse().ok()).expect("crc");
         assert_eq!(crc, want, "{}: stale fixture (generator CRC {crc}, tools/granite_ref.py is {want}): regenerate", p.display());
+        let order: serde_json::Value = serde_json::from_str(meta.metadata().as_ref().and_then(|m| m.get("plan_order")).expect("plan_order")).unwrap();
         let st = safetensors::SafeTensors::deserialize(&bytes).unwrap();
         let mut t = std::collections::HashMap::new();
         let mut ids = Vec::new();
@@ -59,7 +60,7 @@ fn goldens() -> Vec<(String, Golden)> {
             if name == "ids" { ids = v.data().chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap()) as u32).collect(); }
             else { t.insert(name.to_string(), spirivia_infer::blob::tensor_f32(&v).unwrap()); }
         }
-        (p.file_stem().unwrap().to_string_lossy().to_string(), Golden { ids, t })
+        (p.file_stem().unwrap().to_string_lossy().to_string(), Golden { ids, t, order })
     }).collect()
 }
 
@@ -74,12 +75,13 @@ fn err(a: &[f32], b: &[f32]) -> (f64, f64) {
 
 /// T1: every tap of the device program against the f64 reference, bounded by 1.25x the plan
 /// emulation's own error against it (max and RMS), plus the final embedding's cosine to the
-/// production model (ORT). The F32 plan's emulation (`emu32`) is `forward_f32plan` in the generator:
-/// the device's own accumulation order (gemm_fma K-tile parts, the norm's strided partials and tree,
-/// attention's per-key online softmax). It used to be a plain numpy f32 forward, whose OpenBLAS blocked
-/// sums and full-row softmax are a different, more accurate algorithm, so the bound measured the device
-/// against an algorithm it does not implement: T1 failed from its first run (g05 RMS up to 1.65x)
-/// with the goldens and the device unchanged since. T2 analogue (no decoder here): the runtime's tokenizer gives the generator's ids.
+/// production model (ORT). The F32 plan's emulation (`emu32`) is `forward_f32plan` in the generator: the
+/// device's arithmetic op for op (exact fma, common.glsl's div/rsqrt/sqrt/exp/erf ported, their seeds
+/// fma sequences since the native 1.0 / b and inversesqrt made their bits the device's) in the orders
+/// the tuning table gives the device (`plan_order`, checked against the program by `check_order`). It
+/// used to be a plain numpy f32 forward, whose OpenBLAS blocked sums and full-row softmax are a
+/// different, more accurate algorithm, so the bound measured the device against an algorithm it does
+/// not implement: T1 failed from its first run, goldens and device unchanged since. T2 analogue (no decoder here): the runtime's tokenizer gives the generator's ids.
 #[test]
 #[ignore = "needs the GPU and GRANITE_* fixtures"]
 fn t1_goldens() {
@@ -96,6 +98,7 @@ fn t1_goldens() {
         let bucket = Bucket { rows: 1, len: Granite::bucket_len(ids.len()).unwrap() };
         let mut p = granite::build(&mut dev, &g.weights, bucket, true).unwrap();
         p.calibrate(&mut dev, granite::SLICE_MS).unwrap();
+        if pr == Precision::F32 { check_order(name, &p.prog, &gd.order); }
         let (out, st) = p.run(&mut dev, &[Some(&ids)]).unwrap();
         assert!(st.max_slice_ms() <= HARD_SLICE_MS);
         let mut taps: Vec<(String, Vec<f32>, usize)> = Vec::new();
@@ -125,6 +128,25 @@ fn t1_goldens() {
     common::assert_no_validation_messages(&dev);
     g.free(&mut dev);
     assert!(fails.is_empty(), "T1 over 1.25x the plan emulation's error: {fails:?}");
+}
+
+/// The emulation's summation orders (`plan_order`, read by the generator from the tuning table) are the
+/// ones this program runs: a schedule or table change refuses the goldens instead of drifting silently.
+fn check_order(name: &str, prog: &spirivia_infer::plan::Program, order: &serde_json::Value) {
+    let mut seen = 0;
+    for (label, kernel, entries) in prog.op_specs() {
+        let (key, want_kernel) = if label.ends_with(".gemm") {
+            (format!("gemm.{}", label.trim_end_matches(".gemm").rsplit('.').next().unwrap()), "gemm_fma")
+        } else if kernel == "norm" { ("norm".to_string(), "norm") } else if kernel == "attn_bidir" { ("attn".to_string(), "attn_bidir") } else { continue };
+        assert_eq!(kernel, want_kernel, "{name} {label}: kernel {kernel}, the emulation models {want_kernel}");
+        let want = order[&key].as_array().unwrap_or_else(|| panic!("{name}: plan_order lacks {key}"));
+        for kv in want {
+            let (id, v) = (kv[0].as_u64().unwrap() as u32, kv[1].as_u64().unwrap() as u32);
+            assert!(entries.contains(&(id, v)), "{name} {label}: spec {entries:?} lacks the emulated order ({id}, {v}): regenerate the goldens");
+        }
+        seen += 1;
+    }
+    assert!(seen >= 6 * 6, "{name}: only {seen} ops checked against plan_order");
 }
 
 fn text_ids(g: &Granite) -> Vec<Vec<u32>> {

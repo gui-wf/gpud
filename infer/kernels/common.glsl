@@ -33,10 +33,26 @@ const uint ACT_SIGMOID = 5u;
 
 bool is_special(float x) { return isinf(x) || isnan(x); }
 
-// 1/b, refined by one Newton step from the hardware estimate: within 1 ulp.
+// Seeds for 1/m and 1/sqrt(m) from fma alone (no implementation-precision op): Vulkan leaves the
+// rounding of 1.0 / b and inversesqrt open (2.5 ulp or worse, and Mesa can move it), and the final
+// rounding of a Newton step depends on its starting point, so a hardware seed made these functions'
+// bits the device's. The seeds below are exact functions of the input (frexp, ldexp and fma are exact
+// or correctly rounded on every conformant device), so the results are reproducible bit for bit (emu).
+// 1/m for m in [0.5, 1): 48/17 - 32/17 m (relative error <= 1/17), three Newton steps (1/17 -> 2^-31).
+float rcp_mant(float m) {
+    precise float r = fma(-1.8823529411764706, m, 2.8235294117647059);
+    precise float e = fma(-m, r, 1.0); r = fma(r, e, r);
+    e = fma(-m, r, 1.0); r = fma(r, e, r);
+    e = fma(-m, r, 1.0); r = fma(r, e, r);
+    return r;
+}
+// 1/b: the mantissa seed scaled back by 2^-e (exact for normal results), then one Newton step on b.
 float rcp_acc(float b) {
     if (b == 0.0 || is_special(b)) return 1.0 / b;
-    precise float r = 1.0 / b;
+    int ex;
+    precise float m = frexp(abs(b), ex);
+    precise float r = ldexp(rcp_mant(m), -ex);
+    r = b < 0.0 ? -r : r;
     precise float e = fma(-b, r, 1.0);
     return fma(r, e, r);
 }
@@ -50,9 +66,24 @@ float div_acc(float a, float b) {
     return fma(rem, r, q);
 }
 
+// 1/sqrt(x) for positive normal or subnormal x, from frexp: x = m 2^e with e even, m in [0.25, 1);
+// seed: a quadratic fitted to 1/sqrt(m) (relative error <= 0.025), three Newton steps (0.025 -> 2^-38),
+// scaled by 2^(-e/2) (exact).
+float rsqrt_seed(float x) {
+    int ex;
+    precise float m = frexp(x, ex);
+    if ((ex & 1) != 0) { m = 0.5 * m; ex += 1; }
+    precise float r = fma(fma(1.6384663581848145, m, -3.2851409912109375), m, 2.670743465423584);
+    precise float hm = 0.5 * m;
+    precise float e = fma(-hm * r, r, 0.5); r = fma(r, e, r);
+    e = fma(-hm * r, r, 0.5); r = fma(r, e, r);
+    e = fma(-hm * r, r, 0.5); r = fma(r, e, r);
+    return ldexp(r, -(ex / 2));
+}
+
 float sqrt_acc(float x) {
     if (x <= 0.0 || is_special(x)) return x == 0.0 ? x : (x < 0.0 ? F_NAN : x);
-    precise float r = inversesqrt(x);
+    precise float r = rsqrt_seed(x);
     precise float h = 0.5 * r;
     precise float s = x * r;
     precise float e = fma(-s, s, x);
@@ -61,7 +92,7 @@ float sqrt_acc(float x) {
 
 float rsqrt_acc(float x) {
     if (x <= 0.0 || is_special(x)) return x == 0.0 ? F_INF : (x < 0.0 ? F_NAN : 0.0);
-    precise float r = inversesqrt(x);
+    precise float r = rsqrt_seed(x);
     precise float hx = 0.5 * x;
     precise float e = fma(-hx * r, r, 0.5);
     r = fma(r, e, r);
