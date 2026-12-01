@@ -29,6 +29,19 @@
 //! never widen a tile. Padding rows of a chunk sit at the scratch position CTX - 1 (never
 //! live: a sequence holds at most CTX - 1 positions), so a prompt's tokens do not depend on how it was
 //! chunked (tests check it).
+//!
+//! Prefix reuse: the cache keeps the rows the last prefills wrote (`prefix`, their tokens). A new
+//! prompt that starts with those tokens skips them: its prefill starts at the longest common prefix
+//! rounded down to a whole 16-row tile, so every row it computes sees the same tiles, keys and chunk
+//! starts as a prefill from position 0, and its logits are bit-identical (tests check it). Rows the
+//! decode step wrote (the prompt's last token, generated tokens) are never reused: K3 rounds
+//! differently from the prefill GEMM. GRANITE_LM_PREFIX=0 turns it off (the A/B measure).
+//!
+//! Snapshots: before a new prompt overwrites cached rows that no snapshot holds, the cache's prefix
+//! is copied (GPU copies, timed, each submission under HARD_SLICE_MS) into a snapshot buffer, within
+//! a byte budget the worker sets from measured memory headroom (`set_snapshot_budget`; 0, the
+//! default, keeps none). A prompt whose longest common prefix is in a snapshot copies those rows
+//! back first. Copies change no bit, so the same invariance holds (tests check it).
 
 use crate::backend::Backend;
 use crate::blob::{self, Blob, Format};
@@ -58,10 +71,18 @@ pub const ATTN_SCALE: f32 = 0.015625;
 pub const STOP: [u32; 2] = [100257, 100256];
 /// Prefill chunk buckets (rows); a chunk's tokens do not depend on the bucket.
 pub const CHUNKS: [u32; 3] = [32, 128, 512];
+/// K18's row tile: prefix reuse resumes a prefill on a multiple of it.
+pub const TILE: usize = 16;
 /// The buckets built: CHUNKS, or GRANITE_LM_CHUNKS="32,128" (tests and benches).
 pub fn chunk_buckets() -> Vec<u32> {
     std::env::var("GRANITE_LM_CHUNKS").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect::<Vec<u32>>()).filter(|v| !v.is_empty()).unwrap_or_else(|| CHUNKS.to_vec())
 }
+/// Cache bytes of one sequence row: k and v of every layer.
+pub const ROW_BYTES: u64 = (LAYERS * 2 * KW * 2) as u64;
+/// A snapshot holds at least this many rows (smaller prefixes are cheap to prefill again).
+pub const SNAP_MIN_ROWS: usize = 128;
+/// Bytes copied per submission (on the 860M a GTT-to-GTT copy runs at tens of GB/s: a few ms).
+const COPY_BYTES: u64 = 48 << 20;
 /// Slice target in ms of GPU time per submission (as the other models).
 pub const SLICE_MS: f64 = 4.0;
 pub const PRECISION: &str = "granite-lm-i8rows-f16act-f32res-v1";
@@ -482,6 +503,8 @@ pub struct Run {
     pub cost: Cost,
     pub sampling: Sampling,
     pub finish: Finish,
+    /// Prompt tokens whose cache rows a previous prefill wrote (skipped by this run).
+    pub reused: usize,
     feed: u32,
 }
 
@@ -496,7 +519,21 @@ pub struct GraniteLm {
     pub max_slice_ms: f64,
     /// a sequence is using the cache
     busy: bool,
+    /// The tokens of cache rows 0..len, as a prefill wrote them (prefix reuse).
+    prefix: Vec<u32>,
+    pub prefix_reuse: bool,
+    snaps: Vec<Snap>,
+    snap_budget: u64,
+    tick: u64,
+    /// Rows copied out of and back into the cache, and their GPU seconds (the measure).
+    pub snap_stats: SnapStats,
 }
+
+/// A saved prefix: rows 0..tokens.len() of every layer's k and v, layer-major ([layer][k|v][row][KW]).
+struct Snap { tokens: Vec<u32>, buf: Buffer, used: u64 }
+
+#[derive(Clone, Debug, Default)]
+pub struct SnapStats { pub saved_rows: usize, pub restored_rows: usize, pub copy_gpu_s: f64, pub max_copy_ms: f64 }
 
 pub fn tokenizer(model_dir: &Path) -> Result<tokenizers::Tokenizer, Error> {
     let mut t = tokenizers::Tokenizer::from_file(model_dir.join("tokenizer.json")).map_err(|e| Error::Input(e.to_string()))?;
@@ -536,7 +573,8 @@ impl GraniteLm {
         let mut decode = build(dev, &weights, &cache, 1, Some(dec))?;
         decode.prog.calibrate(dev, slice_ms)?;
         profile("decode", &decode.prog);
-        Ok(GraniteLm { weights, cache, prefill, decode, dec, tokenizer: tokenizer(model_dir)?, gpu_s: 0.0, max_slice_ms: 0.0, busy: false })
+        Ok(GraniteLm { weights, cache, prefill, decode, dec, tokenizer: tokenizer(model_dir)?, gpu_s: 0.0, max_slice_ms: 0.0, busy: false, prefix: Vec::new(),
+            prefix_reuse: std::env::var("GRANITE_LM_PREFIX").map(|v| v != "0").unwrap_or(true), snaps: Vec::new(), snap_budget: 0, tick: 0, snap_stats: SnapStats::default() })
     }
 
     pub fn encode(&self, prompt: &str) -> Result<Vec<u32>, Error> {
@@ -546,22 +584,119 @@ impl GraniteLm {
         self.tokenizer.decode(ids, true).unwrap_or_default()
     }
 
-    pub fn start(&mut self, prompt: Vec<u32>, max_new: usize, forced: Option<Vec<u32>>, keep_steps: bool) -> Result<Run, Error> {
+    pub fn start(&mut self, dev: &mut Device, prompt: Vec<u32>, max_new: usize, forced: Option<Vec<u32>>, keep_steps: bool) -> Result<Run, Error> {
         let b = self.prefill_buckets();
-        self.start_with(prompt, max_new, forced, keep_steps, &b)
+        self.start_with(dev, prompt, max_new, forced, keep_steps, &b)
+    }
+
+    /// Bytes snapshots may hold (the worker's measured headroom); a lower budget frees the oldest now.
+    pub fn set_snapshot_budget(&mut self, dev: &mut Device, bytes: u64) {
+        self.snap_budget = bytes;
+        self.evict_to(dev, 0);
+    }
+    pub fn snapshot_bytes(&self) -> u64 { self.snaps.iter().map(|s| s.buf.bytes).sum() }
+    pub fn snapshots(&self) -> usize { self.snaps.len() }
+
+    /// Free the least recently used snapshots until `extra` more bytes fit the budget.
+    fn evict_to(&mut self, dev: &mut Device, extra: u64) -> bool {
+        while !self.snaps.is_empty() && self.snapshot_bytes() + extra > self.snap_budget {
+            let i = (0..self.snaps.len()).min_by_key(|&i| self.snaps[i].used).unwrap();
+            dev.free(self.snaps.swap_remove(i).buf);
+        }
+        self.snapshot_bytes() + extra <= self.snap_budget
+    }
+
+    /// The copies of rows 0..rows between the cache and a snapshot laid out with `stride` rows per
+    /// (layer, k|v) (`out`: cache to snapshot).
+    fn regions(&self, snap: &Buffer, stride: usize, rows: usize, out: bool) -> Vec<(BufRef, u64, BufRef, u64, u64)> {
+        let (n, st) = (rows as u64 * (KW * 2) as u64, stride as u64 * (KW * 2) as u64);
+        let mut v = Vec::new();
+        for l in 0..LAYERS {
+            for (j, c) in [&self.cache.k[l], &self.cache.v[l]].into_iter().enumerate() {
+                let (cache, sb, off) = (Device::handle(c), Device::handle(snap), (2 * l + j) as u64 * st);
+                v.push(if out { (cache, 0, sb, off, n) } else { (sb, off, cache, 0, n) });
+            }
+        }
+        v
+    }
+
+    /// Run copies in submissions of at most COPY_BYTES, each measured under HARD_SLICE_MS; GPU seconds.
+    fn run_copies(dev: &mut Device, stats: &mut SnapStats, regions: &[(BufRef, u64, BufRef, u64, u64)]) -> Result<f64, Error> {
+        let n = regions.first().map(|r| r.4).unwrap_or(1).max(1);
+        let mut t = 0.0;
+        for g in regions.chunks((COPY_BYTES / n).max(1) as usize) {
+            let s = dev.copy_timed(g)?;
+            stats.max_copy_ms = stats.max_copy_ms.max(s * 1e3);
+            if s * 1e3 > crate::plan::HARD_SLICE_MS { return Err(Error::SliceBudget(format!("a cache copy took {:.2} ms of GPU time (ceiling {})", s * 1e3, crate::plan::HARD_SLICE_MS))); }
+            t += s;
+        }
+        stats.copy_gpu_s += t;
+        Ok(t)
+    }
+
+    /// Before the cache's rows from `keep` on are overwritten: save its prefix to a snapshot unless
+    /// one already holds it or it is short. GPU seconds.
+    fn save_prefix(&mut self, dev: &mut Device, keep: usize) -> Result<f64, Error> {
+        let rows = self.prefix.len() / TILE * TILE;
+        if rows <= keep || rows < SNAP_MIN_ROWS || self.snap_budget == 0 { return Ok(0.0); }
+        if self.snaps.iter().any(|s| s.tokens.len() >= rows && s.tokens[..rows] == self.prefix[..rows]) { return Ok(0.0); }
+        // snapshots this one extends are dropped: it holds their rows too
+        let tokens = self.prefix[..rows].to_vec();
+        let mut i = 0;
+        while i < self.snaps.len() {
+            if tokens.starts_with(&self.snaps[i].tokens) { dev.free(self.snaps.swap_remove(i).buf); } else { i += 1; }
+        }
+        let bytes = rows as u64 * ROW_BYTES;
+        if !self.evict_to(dev, bytes) { return Ok(0.0); }
+        let buf = match dev.alloc(Residence::Gtt, bytes) { Ok(b) => b, Err(Error::Memory { .. }) => return Ok(0.0), Err(e) => return Err(e) };
+        let regions = self.regions(&buf, rows, rows, true);
+        let t = match Self::run_copies(dev, &mut self.snap_stats, &regions) { Ok(t) => t, Err(e) => { dev.free(buf); return Err(e); } };
+        self.tick += 1;
+        self.snaps.push(Snap { tokens, buf, used: self.tick });
+        self.snap_stats.saved_rows += rows;
+        Ok(t)
+    }
+
+    /// The rows of `prompt` the cache can serve (whole tiles of the longest common prefix), restoring
+    /// them from a snapshot when one holds more than the cache. GPU seconds of the copies.
+    fn reuse_for(&mut self, dev: &mut Device, fill: &[u32]) -> Result<(usize, f64), Error> {
+        if !self.prefix_reuse { self.prefix.clear(); return Ok((0, 0.0)); }
+        let common = |t: &[u32]| t.iter().zip(fill).take_while(|(a, b)| a == b).count() / TILE * TILE;
+        let live = common(&self.prefix);
+        let best = (0..self.snaps.len()).map(|i| (common(&self.snaps[i].tokens), i)).max();
+        let mut t = self.save_prefix(dev, live)?;
+        match best {
+            Some((r, i)) if r > live => {
+                // save_prefix may have dropped or moved snapshots: find it again by its tokens
+                let i = if i < self.snaps.len() && common(&self.snaps[i].tokens) == r { i } else {
+                    match (0..self.snaps.len()).find(|&j| common(&self.snaps[j].tokens) == r) { Some(j) => j, None => { self.prefix.truncate(live); return Ok((live, t)); } }
+                };
+                let regions = self.regions(&self.snaps[i].buf, self.snaps[i].tokens.len(), r, false);
+                t += Self::run_copies(dev, &mut self.snap_stats, &regions)?;
+                self.tick += 1;
+                self.snaps[i].used = self.tick;
+                self.prefix = fill[..r].to_vec();
+                self.snap_stats.restored_rows += r;
+                Ok((r, t))
+            }
+            _ => { self.prefix.truncate(live); Ok((live, t)) }
+        }
     }
 
     /// `start` with the prefill chunked over a subset of the built buckets (T4: chunking changes no bit).
-    pub fn start_with(&mut self, prompt: Vec<u32>, max_new: usize, forced: Option<Vec<u32>>, keep_steps: bool, buckets: &[u32]) -> Result<Run, Error> {
+    pub fn start_with(&mut self, dev: &mut Device, prompt: Vec<u32>, max_new: usize, forced: Option<Vec<u32>>, keep_steps: bool, buckets: &[u32]) -> Result<Run, Error> {
         if buckets.is_empty() || buckets.iter().any(|b| !self.prefill.contains_key(b)) { return Err(Error::Input(format!("buckets {buckets:?} not built"))); }
         if prompt.is_empty() { return Err(Error::Input("empty prompt".into())); }
         let max_new = forced.as_ref().map(|f| f.len()).unwrap_or(max_new);
         if prompt.len() + max_new > CTX - 1 { return Err(Error::Input(format!("{} prompt tokens + {max_new} exceed the context of {}", prompt.len(), CTX - 1))); }
         if self.busy { return Err(Error::Input("granite-lm: one sequence at a time".into())); }
+        let fill = prompt.len() - 1;
+        let (reused, copy_s) = match self.reuse_for(dev, &prompt[..fill]) { Ok(x) => x, Err(e) => { self.prefix.clear(); return Err(e); } };
+        self.gpu_s += copy_s;
         self.busy = true;
-        let plan = chunk_plan(prompt.len() - 1, buckets);
+        let plan = chunk_plan(fill - reused, buckets);
         let feed = *prompt.last().unwrap();
-        Ok(Run { prompt, max_new, forced, keep_steps, plan, next_chunk: 0, pos: 0, tokens: Vec::new(), steps: Vec::new(), done: max_new == 0, cost: Cost::default(), sampling: Sampling::default(), finish: Finish::Length, feed })
+        Ok(Run { prompt, max_new, forced, keep_steps, plan, next_chunk: 0, pos: reused, reused, tokens: Vec::new(), steps: Vec::new(), done: max_new == 0, cost: Cost { cpu_s: 0.0, gpu_s: copy_s }, sampling: Sampling::default(), finish: Finish::Length, feed })
     }
 
     /// Advance a run by one unit. The run is done when `run.done`.
@@ -571,7 +706,10 @@ impl GraniteLm {
         let st = if run.next_chunk < run.plan.len() {
             let (b, n) = run.plan[run.next_chunk];
             let x = self.weights.embed(&run.prompt[run.pos..run.pos + n])?;
+            // the rows of this chunk are rewritten: only those before it stay valid until it succeeds
+            self.prefix.truncate(run.pos);
             let st = self.prefill[&b].run(dev, &x, run.pos)?;
+            self.prefix.extend_from_slice(&run.prompt[run.pos..run.pos + n]);
             run.pos += n;
             run.next_chunk += 1;
             st
@@ -598,12 +736,18 @@ impl GraniteLm {
         Ok(())
     }
 
+    /// Forget the cached prefix: the next prompt prefills from position 0.
+    pub fn forget_prefix(&mut self) { self.prefix.clear(); }
+    /// Tests only: claim the cache holds these tokens' rows (the mutation control of the reuse test).
+    #[doc(hidden)]
+    pub fn claim_prefix_for_test(&mut self, t: Vec<u32>) { self.prefix = t; }
+
     /// Drop a run (cancel): the cache is free again.
     pub fn abandon(&mut self, _run: Run) { self.busy = false; }
 
     /// Generate to the end in one call (the bench and the tests).
     pub fn generate(&mut self, dev: &mut Device, prompt: Vec<u32>, max_new: usize, forced: Option<Vec<u32>>, keep_steps: bool) -> Result<Run, Error> {
-        let mut run = self.start(prompt, max_new, forced, keep_steps)?;
+        let mut run = self.start(dev, prompt, max_new, forced, keep_steps)?;
         while !run.done {
             if let Err(e) = self.step(dev, &mut run) { self.busy = false; return Err(e); }
         }
@@ -639,6 +783,7 @@ impl GraniteLm {
     pub fn free(self, dev: &mut Device) {
         for (_, p) in self.prefill { p.free(dev); }
         self.decode.free(dev);
+        for s in self.snaps { dev.free(s.buf); }
         self.cache.free(dev);
         self.weights.free(dev);
     }

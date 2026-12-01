@@ -491,6 +491,42 @@ impl Device {
         Ok(())
     }
 
+    /// Buffer-to-buffer copies (src, src offset, dst, dst offset, bytes) in one submission bracketed by
+    /// timestamps: its GPU seconds. Compute writes before it are visible to the copies, and the copies
+    /// to compute and host reads after it. The caller sizes a submission (HARD_SLICE_MS).
+    pub fn copy_timed(&mut self, regions: &[(BufRef, u64, BufRef, u64, u64)]) -> Result<f64, Error> {
+        if regions.is_empty() { return Ok(0.0); }
+        for (s, so, d, dof, n) in regions { if so + n > s.bytes || dof + n > d.bytes { return Err(Error::Input("copy past end of buffer".into())); } }
+        unsafe {
+            let cb = self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)).map_err(vkerr("cb"))?[0];
+            let q = self.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None).map_err(vkerr("queries"))?;
+            let r = (|| -> Result<f64, Error> {
+                self.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vkerr("begin"))?;
+                self.dev.cmd_reset_query_pool(cb, q, 0, 2);
+                let pre = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER).src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER).dst_access_mask(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE)];
+                self.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&pre));
+                self.dev.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::NONE, q, 0);
+                for (s, so, d, dof, n) in regions {
+                    self.dev.cmd_copy_buffer(cb, s.buf, d.buf, &[vk::BufferCopy { src_offset: *so, dst_offset: *dof, size: *n }]);
+                }
+                let post = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::TRANSFER).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::HOST_READ)];
+                self.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&post));
+                self.dev.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, q, 1);
+                self.dev.end_command_buffer(cb).map_err(vkerr("end"))?;
+                self.submit_wait(&[cb])?;
+                let mut ts = [0u64; 2];
+                self.dev.get_query_pool_results(q, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).map_err(vkerr("query"))?;
+                let mask = if self.facts.timestamp_bits >= 64 { u64::MAX } else { (1u64 << self.facts.timestamp_bits) - 1 };
+                Ok((ts[1].wrapping_sub(ts[0]) & mask) as f64 * self.facts.timestamp_period_ns as f64 * 1e-9)
+            })();
+            self.dev.free_command_buffers(self.pool, &[cb]);
+            self.dev.destroy_query_pool(q, None);
+            r
+        }
+    }
+
     fn submit_wait(&mut self, cbs: &[vk::CommandBuffer]) -> Result<(), Error> {
         unsafe {
             let si = [vk::SubmitInfo::default().command_buffers(cbs)];

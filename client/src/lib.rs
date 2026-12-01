@@ -191,6 +191,9 @@ pub struct Generated {
     pub finish_reason: String,
     pub tokens: Vec<u32>,
     pub prompt_tokens: usize,
+    /// Prompt tokens served from the worker's cache (a previous request's prefill), not computed again.
+    #[serde(default)]
+    pub cached_tokens: usize,
 }
 
 /// `generate`'s `done` frame as the client reads it.

@@ -248,13 +248,69 @@ fn t4_chunking_changes_no_bit() {
     let forced: Vec<u32> = (0..6).map(|_| (r.next() % 100000) as u32).collect();
     let mut outs = Vec::new();
     for b in [vec![32], vec![32], vec![128], granite_lm::CHUNKS.to_vec()] {
-        let mut run = g.start_with(prompt.clone(), 6, Some(forced.clone()), true, &b).unwrap();
+        let mut run = g.start_with(&mut dev, prompt.clone(), 6, Some(forced.clone()), true, &b).unwrap();
         while !run.done { g.step(&mut dev, &mut run).unwrap(); }
         outs.push(run.steps.iter().map(|s| (s.top.iter().map(|(i, v)| (*i, v.to_bits())).collect::<Vec<_>>(), s.lse.to_bits())).collect::<Vec<_>>());
     }
     assert_eq!(outs[0], outs[1], "the same plan twice (determinism)");
     assert_eq!(outs[0], outs[2], "32-row vs 128-row chunks");
     assert_eq!(outs[0], outs[3], "32-row vs the default plan");
+    assert_no_validation_messages(&dev);
+    g.free(&mut dev);
+}
+
+#[test]
+#[ignore]
+fn t4_prefix_reuse_changes_no_bit() {
+    use spirivia_infer::models::granite_lm::{self, GraniteLm, TILE};
+    use spirivia_infer::plan::HARD_SLICE_MS;
+    let blob = std::env::var("GRANITE_LM_BLOB").expect("GRANITE_LM_BLOB");
+    let dir = std::env::var("GRANITE_LM_DIR").expect("GRANITE_LM_DIR");
+    let mut dev = open();
+    let mut g = GraniteLm::load(&mut dev, std::path::Path::new(&dir), std::path::Path::new(&blob), granite_lm::DEFAULT_DEC, granite_lm::SLICE_MS).unwrap();
+    assert!(g.prefix_reuse, "prefix reuse is on by default");
+    let mut r = Rng(5);
+    let mut tok = |n: usize| -> Vec<u32> { (0..n).map(|_| (r.next() % 100000) as u32).collect() };
+    let a = tok(700);
+    let forced = tok(6);
+    // b: a's first 517 tokens (a cut inside a tile), then new ones; c: all of a plus more (an agent's
+    // next turn); d: shares nothing past token 0.
+    let b: Vec<u32> = a[..517].iter().copied().chain(tok(150)).collect();
+    let c: Vec<u32> = a.iter().copied().chain(forced.iter().copied()).chain(tok(90)).collect();
+    let d: Vec<u32> = std::iter::once(a[0]).chain(tok(60)).collect();
+    let bits = |run: &granite_lm::Run| run.steps.iter().map(|s| (s.top.iter().map(|(i, v)| (*i, v.to_bits())).collect::<Vec<_>>(), s.lse.to_bits())).collect::<Vec<_>>();
+    let go = |g: &mut GraniteLm, dev: &mut Device, p: &[u32]| { let run = g.generate(dev, p.to_vec(), 6, Some(forced.clone()), true).unwrap(); (bits(&run), run.reused) };
+    // with reuse, in sequence: a, b (reuses a), a (reuses b's prefix), c (reuses a), d
+    let mut warm = Vec::new();
+    for p in [&a, &b, &a, &c, &d] { warm.push(go(&mut g, &mut dev, p)); }
+    assert_eq!(warm.iter().map(|x| x.1).collect::<Vec<_>>(), vec![0, 512, 512, 688, 0], "reused rows: whole tiles of the prefill-written common prefix");
+    assert!(warm[1].1 % TILE == 0);
+    // without: each prompt from position 0
+    let mut cold = Vec::new();
+    for p in [&a, &b, &a, &c, &d] { g.forget_prefix(); cold.push(go(&mut g, &mut dev, p)); }
+    assert!(cold.iter().all(|x| x.1 == 0));
+    for (i, (w, c)) in warm.iter().zip(&cold).enumerate() { assert_eq!(w.0, c.0, "prompt {i}: reused prefix changed the logits"); }
+    // snapshots: d overwrites a's rows after a copy of them is saved; a again restores them (and b
+    // restores its shared tiles), bit-identical to the cold runs
+    g.set_snapshot_budget(&mut dev, 4 * 4096 * granite_lm::ROW_BYTES);
+    g.forget_prefix();
+    let mut snap = Vec::new();
+    for p in [&a, &d, &a, &b, &d, &c] { snap.push(go(&mut g, &mut dev, p)); }
+    assert_eq!(snap.iter().map(|x| x.1).collect::<Vec<_>>(), vec![0, 0, 688, 512, 0, 688], "rows served from the cache or a snapshot");
+    for (w, c) in snap.iter().zip([&cold[0], &cold[4], &cold[0], &cold[1], &cold[4], &cold[3]]) { assert_eq!(w.0, c.0, "a restored prefix changed the logits"); }
+    let st = g.snap_stats.clone();
+    eprintln!("snapshots {:?}, {} held, {} MiB", st, g.snapshots(), g.snapshot_bytes() >> 20);
+    assert!(st.saved_rows > 0 && st.restored_rows > 0 && st.max_copy_ms <= HARD_SLICE_MS);
+    g.set_snapshot_budget(&mut dev, 0);
+    assert_eq!(g.snapshots(), 0, "a zero budget frees every snapshot");
+    // mutation control: cache rows that are not what the prefix claims (a's rows labelled as b's) must
+    // change b's logits, so the equalities above are not vacuous
+    go(&mut g, &mut dev, &a);
+    g.claim_prefix_for_test(b[..b.len() - 1].to_vec());
+    let lied = go(&mut g, &mut dev, &b);
+    assert_eq!(lied.1, 656);
+    assert_ne!(lied.0, cold[1].0, "stale rows reused without a trace");
+    assert!(g.max_slice_ms <= HARD_SLICE_MS, "a submission took {:.2} ms", g.max_slice_ms);
     assert_no_validation_messages(&dev);
     g.free(&mut dev);
 }

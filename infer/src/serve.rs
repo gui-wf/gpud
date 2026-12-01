@@ -1024,7 +1024,13 @@ impl DeviceState {
             let Some(Loaded::GraniteLm(m)) = self.loaded.get_mut(GRANITE_LM) else { return Ok(()) };
             let c0 = thread_cpu();
             let ids = match &input { GenInput::Messages(ms) => granite_lm::render(ms), GenInput::Prompt(p) => Ok(p.clone()) }.and_then(|p| m.encode(&p));
-            match ids.and_then(|ids| m.start(ids, max_new, None, false)) {
+            // prefix snapshots: half of what they hold plus the headroom measured now (host memory after
+            // the reserve, and the roomiest device heap's budget left: GTT on an APU), so they settle at
+            // half of the headroom without them
+            let avail = mem_available_mb(&self.cfg.meminfo).unwrap_or(0).saturating_sub(self.cfg.reserve_mb);
+            let heaps: u64 = self.dev.heap_budget().iter().map(|(b, u)| b.saturating_sub(*u)).max().unwrap_or(0) >> 20;
+            m.set_snapshot_budget(&mut self.dev, (m.snapshot_bytes() + (avail.min(heaps) << 20)) / 2);
+            match ids.and_then(|ids| m.start(&mut self.dev, ids, max_new, None, false)) {
                 Ok(mut run) => { run.sampling = sampling; run.cost.cpu_s += thread_cpu() - c0; self.lm_run = Some((req, run)); }
                 Err(Error::Input(e)) => { self.fail_req(req, Fail::Input(e)); return Ok(()); }
                 Err(e) => return Err(e),
@@ -1038,7 +1044,7 @@ impl DeviceState {
         let (req, run) = self.lm_run.take().unwrap();
         let text = m.text(&run);
         let cost = Cost { cpu_s: run.cost.cpu_s, gpu_s: run.cost.gpu_s };
-        if let Some(q) = self.reqs.get_mut(&req) { q.extra = serde_json::to_value(Generated { text, finish_reason: run.finish.name().into(), tokens: run.tokens, prompt_tokens: run.prompt.len() }).unwrap_or(Value::Null); }
+        if let Some(q) = self.reqs.get_mut(&req) { q.extra = serde_json::to_value(Generated { text, finish_reason: run.finish.name().into(), tokens: run.tokens, prompt_tokens: run.prompt.len(), cached_tokens: run.reused }).unwrap_or(Value::Null); }
         self.part(req, cost, None);
         Ok(())
     }
@@ -1049,6 +1055,10 @@ impl DeviceState {
         let psi = psi_some_avg10(&self.cfg.psi).unwrap_or(0.0);
         let avail = mem_available_mb(&self.cfg.meminfo).unwrap_or(u64::MAX);
         let models: Vec<String> = self.loaded.keys().cloned().collect();
+        if psi > self.cfg.psi_limit || avail < self.cfg.reserve_mb {
+            // under pressure prefix snapshots go first: they are only a saving
+            if let Some(Loaded::GraniteLm(g)) = self.loaded.get_mut(GRANITE_LM) { g.set_snapshot_budget(&mut self.dev, 0); }
+        }
         for m in models {
             if self.busy(&m) { continue; }
             let idle = self.last_use.get(&m).map(|t| now.duration_since(*t)).unwrap_or_default();

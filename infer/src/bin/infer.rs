@@ -677,9 +677,9 @@ fn granite_lm(args: &[String]) -> Result<(), Error> {
         cw += cpu; gw += run.cost.gpu_s; ww += wall; ptok += ids.len(); ntok += run.tokens.len();
         let steps: Vec<serde_json::Value> = run.steps.iter().map(|s| serde_json::json!({"top": s.top.iter().map(|(i, v)| serde_json::json!([i, v])).collect::<Vec<_>>(), "lse": s.lse})).collect();
         writeln!(out, "{}", serde_json::json!({"id": l["id"], "prompt_ids": ids, "tokens": run.tokens, "text": g.text(&run), "steps": steps,
-            "cpu_s": cpu, "engine_cpu_s": run.cost.cpu_s, "gpu_s": run.cost.gpu_s, "wall_s": wall}))?;
+            "cached": run.reused, "cpu_s": cpu, "engine_cpu_s": run.cost.cpu_s, "gpu_s": run.cost.gpu_s, "wall_s": wall}))?;
         out.flush()?;
-        eprintln!("granite-lm: line {} pt={} gen={} cpu={cpu:.2} gpu={:.2} wall={wall:.2} max_slice={:.1}ms", l["id"], ids.len(), run.tokens.len(), run.cost.gpu_s, g.max_slice_ms);
+        eprintln!("granite-lm: line {} pt={} cached={} gen={} cpu={cpu:.2} gpu={:.2} wall={wall:.2} max_slice={:.1}ms", l["id"], ids.len(), run.reused, run.tokens.len(), run.cost.gpu_s, g.max_slice_ms);
     }
     let msgs = dev.take_messages();
     println!("{}", serde_json::json!({
