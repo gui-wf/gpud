@@ -210,4 +210,6 @@ impl Schedules {
     }
 
     pub fn shipped_len(&self) -> usize { self.shipped.len() }
+    /// This device's tuning store (`<cache>/tuning/<device key>/`), when the device has a cache dir.
+    pub fn store_dir(&self) -> Option<&std::path::Path> { self.store.as_deref() }
 }

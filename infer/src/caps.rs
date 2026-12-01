@@ -108,6 +108,8 @@ impl F16Fuses {
 ///
 /// Each entry is measured the first time a pipeline needs it (`Device::pipeline`), so a device open pays
 /// only for the stores its programs use (probing all 8 at open cost 0.3 CPU-s on the 860M, MEASURED).
+/// With a cache dir the answer is stored in the tuning store under the device key (driver version
+/// included) and the kernel source hash, so later processes skip the probe's pipeline compiles.
 /// `None`: not needed yet. The choice reaches Backend as each pipeline's resolved F16_CVT constant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct F16Store { pub gemm: [Option<u32>; 4], pub gemv: [Option<u32>; 4] }

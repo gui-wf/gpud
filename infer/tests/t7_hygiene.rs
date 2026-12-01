@@ -119,6 +119,36 @@ fn refused_submission_retries_smaller_with_identical_outputs() {
     assert_no_validation_messages(&dev);
 }
 
+/// The f16 store answer is stored under the device key with a cache dir: a second device reads the
+/// same choice from it, without probing.
+#[test]
+fn f16_store_answer_is_stored_per_device_key() {
+    let dir = std::env::temp_dir().join(format!("spirivia-f16store-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spec = GemvRowsSpec { F16_CVT: 0, W_F32: false, WG_X: 64, SG: 64, HW: 0, RMAX: 8, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: false, RES_F32: false, X_F32: false, W_I8: false };
+    let first = {
+        let mut dev = open_cached(&dir);
+        dev.pipeline_for(&spec).unwrap();
+        dev.caps().f16_store
+    };
+    let files: Vec<_> = walk(&dir).into_iter().filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("f16store-")).collect();
+    assert_eq!(files.len(), 1, "one stored answer, got {files:?}");
+    let m0 = std::fs::metadata(&files[0]).unwrap().modified().unwrap();
+    let mut dev = open_cached(&dir);
+    dev.pipeline_for(&spec).unwrap();
+    assert_eq!(dev.caps().f16_store, first, "the stored answer differs from the measured one");
+    assert_eq!(std::fs::metadata(&files[0]).unwrap().modified().unwrap(), m0, "rewritten: the second device probed again");
+    assert_no_validation_messages(&dev);
+    drop(dev);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn walk(d: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(d).into_iter().flatten().flatten() { let p = e.path(); if p.is_dir() { out.extend(walk(&p)); } else { out.push(p); } }
+    out
+}
+
 /// Device-choice constant names per kernel (the //@order and //@tile annotations) and contract names.
 fn kernel_fields() -> (std::collections::BTreeSet<String>, std::collections::BTreeMap<String, std::collections::BTreeSet<String>>) {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");

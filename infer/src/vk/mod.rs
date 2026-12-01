@@ -543,7 +543,17 @@ impl Device {
                 let v = match last.and_then(|l| self.facts.caps.f16_store.get(gemv, l)) {
                     Some(v) => v,
                     None => {
-                        let v = crate::probe::f16_store(self, gemv, last)?;
+                        // measured once per device key (pci, driver id and version, flavor, fma) and
+                        // kernel sources: a stored answer is that same measurement, a new driver or new
+                        // kernels measure again
+                        let file = last.and_then(|l| self.schedules.store_dir().map(|d| d.join(format!("f16store-{}-{}-{l:?}.json", &crate::backend::SRC_HASH[..16.min(crate::backend::SRC_HASH.len())], if gemv { "gemv" } else { "gemm" }))));
+                        let stored = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| t.trim().parse::<u32>().ok()).filter(|v| [1, 2, 4].contains(v));
+                        let v = match stored { Some(v) => v, None => crate::probe::f16_store(self, gemv, last)? };
+                        if let (None, Some(f)) = (stored, &file) {
+                            if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+                            let tmp = f.with_extension(format!("tmp{}", std::process::id()));
+                            if std::fs::write(&tmp, v.to_string()).is_ok() { let _ = std::fs::rename(&tmp, f); }
+                        }
                         if let Some(l) = last { self.facts.caps.f16_store.set(gemv, l, v); }
                         v
                     }
