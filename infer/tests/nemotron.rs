@@ -10,8 +10,87 @@ const CHUNKED: [&str; 4] = ["INST_032", "INST_030", "INST_038", "INST_023"];
 
 fn precision() -> Precision { std::env::var("NEMOTRON_PRECISION").ok().and_then(|s| Precision::parse(&s)).unwrap_or(Precision::F32Fma) }
 
-// T1 bound: against the exact function (tools/nemotron_f64.py, float64 on the golden's own chunk
-// inputs), the device's error is at most 1.25x torch fp32's (max and RMS, per tap).
+// T1, implementation exactness: the device equals its plan, emulated on the host op for op
+// (common/nem_emu.rs over spirivia_infer::emu), bit for bit, on every tap. The orders the emulation uses
+// come from the device's tuning table, and `Plan::check` refuses a program that runs others (a schedule
+// change). The plan's accuracy is not T1's question: the plan is chosen by T3 and the measure (ADR
+// 0007). Printed for the record: device and torch fp32 against the exact function (float64).
+// Mutation control: NEMOTRON_T1_PERTURB=k scales every device value by (1 + k 2^-23); k = 1 must fail.
+// NEMOTRON_EMU_DIR caches the emulation (keyed by plan, input and table) so `t1_emulate` can fill it
+// on the CPU before the device runs.
+
+fn perturb(v: &mut [f32]) {
+    if let Some(k) = std::env::var("NEMOTRON_T1_PERTURB").ok().and_then(|s| s.parse::<f64>().ok()) {
+        for x in v.iter_mut() { *x = (*x as f64 * (1.0 + k * 2f64.powi(-23))) as f32; }
+    }
+}
+
+/// Elements whose bits differ, and the largest |device - emulation|.
+fn bitdiff(d: &[f32], e: &[f32]) -> (usize, f64) {
+    assert_eq!(d.len(), e.len());
+    d.iter().zip(e).fold((0, 0f64), |(n, m), (a, b)| if a.to_bits() == b.to_bits() { (n, m) } else { (n + 1, m.max((*a as f64 - *b as f64).abs())) })
+}
+
+fn emu_cached(key: &str, f: impl FnOnce() -> std::collections::HashMap<String, Vec<f32>>) -> std::collections::HashMap<String, Vec<f32>> {
+    let Ok(dir) = std::env::var("NEMOTRON_EMU_DIR") else { return f() };
+    let table = crc32(&std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tuning").join(common::nem_emu::TABLE)).unwrap());
+    let p = std::path::Path::new(&dir).join(format!("{key}.{table:08x}.{:08x}.bin", crc32(&std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/emu.rs")).unwrap())));
+    // raw little-endian: (name length, name, count, f32 bits) per tensor
+    if let Ok(b) = std::fs::read(&p) {
+        let (mut m, mut i) = (std::collections::HashMap::new(), 0);
+        let u = |i: &mut usize| { let v = u32::from_le_bytes(b[*i..*i + 4].try_into().unwrap()) as usize; *i += 4; v };
+        while i < b.len() {
+            let nl = u(&mut i); let name = String::from_utf8(b[i..i + nl].to_vec()).unwrap(); i += nl;
+            let n = u(&mut i); m.insert(name, b[i..i + 4 * n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()); i += 4 * n;
+        }
+        return m;
+    }
+    let m = f();
+    let mut b = Vec::new();
+    for (k, v) in &m { b.extend((k.len() as u32).to_le_bytes()); b.extend(k.as_bytes()); b.extend((v.len() as u32).to_le_bytes()); for x in v { b.extend(x.to_le_bytes()); } }
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&p, b).unwrap();
+    m
+}
+
+fn embed_input(id: &str) -> (Vec<f32>, usize) {
+    let x = wav(id);
+    let y = nm::preemphasis(&x);
+    let (_, valid) = nm::mel_frames(x.len());
+    // the first embed run: mel frames [0, 3072), samples from -256
+    let mut buf = vec![0f32; nm::EMB_SAMPLES as usize];
+    for (i, b) in buf.iter_mut().enumerate() { let s = i as i64 - 256; if s >= 0 && (s as usize) < y.len() { *b = y[s as usize]; } }
+    (buf, valid)
+}
+
+fn emu_embed(plan: &common::nem_emu::Plan, w: &common::nem_emu::W, id: &str) -> std::collections::HashMap<String, Vec<f32>> {
+    let (buf, valid) = embed_input(id);
+    emu_cached(&format!("{}.{id}.embed", precision().name()), || {
+        let (f, e) = common::nem_emu::embed(plan, w, &buf, valid.min(nm::EMB_MEL as usize));
+        [("features".to_string(), f), ("embeds".to_string(), e)].into_iter().collect()
+    })
+}
+
+fn emu_chunk(plan: &common::nem_emu::Plan, w: &common::nem_emu::W, id: &str, g: &Golden, c: usize) -> std::collections::HashMap<String, Vec<f32>> {
+    let (rows, keys) = g.steps()[c];
+    emu_cached(&format!("{}.{id}.c{c}", precision().name()), || common::nem_emu::encoder(plan, w, g.get(&format!("c{c}.input")), rows, keys))
+}
+
+/// Fill the emulation cache (NEMOTRON_EMU_DIR) on the CPU, no device: run before the GPU tests.
+#[test]
+#[ignore = "fills NEMOTRON_EMU_DIR for t1_*"]
+fn t1_emulate() {
+    assert!(std::env::var("NEMOTRON_EMU_DIR").is_ok(), "NEMOTRON_EMU_DIR");
+    let blob = blob();
+    let (plan, w) = (common::nem_emu::Plan::new(precision()), common::nem_emu::W::new(&blob));
+    for id in CHUNKED {
+        let t = std::time::Instant::now();
+        emu_embed(&plan, &w, id);
+        let g = Golden::load(id, "t1");
+        for c in 0..2usize.min(g.steps().len()) { emu_chunk(&plan, &w, id, &g, c); }
+        eprintln!("{id}: emulated in {:.1} s", t.elapsed().as_secs_f64());
+    }
+}
 
 #[test]
 fn t1_features_and_embeds() {
@@ -20,35 +99,34 @@ fn t1_features_and_embeds() {
     let w = nm::Weights::load(&mut dev, &blob, precision()).unwrap();
     let mut p = nm::build_embed(&mut dev, &w, true).unwrap();
     p.calibrate(&mut dev, nm::SLICE_MS).unwrap();
-    let mut worst = 0f64;
+    let (plan, ew) = (common::nem_emu::Plan::new(precision()), common::nem_emu::W::new(&blob));
+    let mut fails = Vec::new();
     for id in CHUNKED {
         let g = Golden::load(id, "t1");
         let a = Golden::load(id, "f64");
-        let x = wav(id);
-        let y = nm::preemphasis(&x);
-        let (frames, valid) = nm::mel_frames(x.len());
-        assert_eq!(frames, g.rows("features"));
-        // the first embed run: mel frames [0, 3072), samples from -256
-        let mut buf = vec![0f32; nm::EMB_SAMPLES as usize];
-        for (i, b) in buf.iter_mut().enumerate() { let s = i as i64 - 256; if s >= 0 && (s as usize) < y.len() { *b = y[s as usize]; } }
+        let (buf, valid) = embed_input(id);
+        let frames = g.rows("features");
         let (emb, st) = p.run(&mut dev, &buf, valid as u32).unwrap();
         assert!(st.max_slice_ms() <= spirivia_infer::plan::HARD_SLICE_MS);
+        let em = emu_embed(&plan, &ew, id);
         let nf = (nm::EMB_MEL as usize).min(frames);
-        let feat = p.tap(&mut dev, "features", nf as u32).unwrap();
         let ne = (nm::EMB_ROWS as usize).min(g.rows("embeds"));
-        for (name, dv, n, cols) in [("features", feat, nf, 128usize), ("embeds", emb[..ne * 512].to_vec(), ne, 512)] {
+        let feat = p.tap(&mut dev, "features", nf as u32).unwrap();
+        for (name, mut dv, n, cols) in [("features", feat, nf, 128usize), ("embeds", emb[..ne * 512].to_vec(), ne, 512)] {
+            perturb(&mut dv);
             let exact = &a.get64(name)[..n * cols];
             let (fm, fr) = err64(&g.get(name)[..n * cols], exact);
             let (dm, dr) = err64(&dv, exact);
-            eprintln!("{id} {name}: dev-exact max {dm:.3e} rms {dr:.3e}; torch fp32-exact max {fm:.3e} rms {fr:.3e}");
-            worst = worst.max(dm / fm.max(1e-30)).max(dr / fr.max(1e-30));
-            assert!(dm <= 1.25 * fm && dr <= 1.25 * fr, "{id} {name}: device error over 1.25x torch fp32's error against the exact function");
+            let (nd, md) = bitdiff(&dv, &em[name][..n * cols]);
+            eprintln!("{id} {name}: dev != emu {nd} of {} (max {md:.3e}) | dev-exact max {dm:.3e} rms {dr:.3e}; torch fp32-exact max {fm:.3e} rms {fr:.3e}", n * cols);
+            if nd > 0 { fails.push(format!("{id}.{name}")); }
         }
     }
-    eprintln!("worst ratio to floor {worst:.3}");
+    plan.check(&p.prog);
     p.free(&mut dev);
     w.free(&mut dev);
     assert_no_validation_messages(&dev);
+    assert!(fails.is_empty(), "device differs from its emulated plan: {fails:?}");
 }
 
 #[test]
@@ -58,6 +136,7 @@ fn t1_layers_teacher_forced() {
     let w = nm::Weights::load(&mut dev, &blob, precision()).unwrap();
     let mut p = nm::build_encoder(&mut dev, &w, 1, true).unwrap();
     p.calibrate(&mut dev, nm::SLICE_MS).unwrap();
+    let (plan, ew) = (common::nem_emu::Plan::new(precision()), common::nem_emu::W::new(&blob));
     let mut names: Vec<String> = vec!["in_ln".into()];
     names.extend((0..nm::LAYERS).map(|i| format!("layer{i}")));
     names.extend(["final", "proj", "up", "logits"].map(String::from));
@@ -71,29 +150,32 @@ fn t1_layers_teacher_forced() {
             let x = g.get(&format!("c{c}.input"));
             let (out, st) = p.run(&mut dev, &[Some(SlotIn { x, rows: rows as u32, keys: keys as u32 })], None).unwrap();
             assert!(st.max_slice_ms() <= spirivia_infer::plan::HARD_SLICE_MS);
+            let em = emu_chunk(&plan, &ew, id, &g, c);
             for n in &names {
                 let key = format!("c{c}.{n}");
-                let (dv, r) = if n == "logits" { (out[0].clone().unwrap(), g.get(&key).to_vec()) } else {
+                let (mut dv, r) = if n == "logits" { (out[0].clone().unwrap(), g.get(&key).to_vec()) } else {
                     let per = if n == "up" { rows as u32 * 8 } else { rows as u32 };
                     let mut r = g.get(&key).to_vec();
                     // the device fuses the classifier's first ReLU into the upsampler
                     if n == "up" { for v in r.iter_mut() { *v = v.max(0.0); } }
                     (p.tap(&mut dev, n, 0, per).unwrap(), r)
                 };
+                perturb(&mut dv);
                 let mut ex = a.get64(&key).to_vec();
                 if n == "up" { for v in ex.iter_mut() { *v = v.max(0.0); } }
                 let (fm, fr) = err64(&r, &ex);
                 let (dm, dr) = err64(&dv, &ex);
-                let ok = dm <= 1.25 * fm && dr <= 1.25 * fr;
-                eprintln!("{id} {key}: dev-exact max {dm:.3e} rms {dr:.3e}; torch fp32-exact max {fm:.3e} rms {fr:.3e}{}", if ok { "" } else { "  OVER" });
-                if !ok { fails.push(key.clone()); }
+                let (nd, md) = bitdiff(&dv, &em[n.as_str()]);
+                eprintln!("{id} {key}: dev != emu {nd} of {} (max {md:.3e}) | dev-exact max {dm:.3e} rms {dr:.3e}; torch fp32-exact max {fm:.3e} rms {fr:.3e}{}", dv.len(), if nd == 0 { "" } else { "  DIFF" });
+                if nd > 0 { fails.push(key.clone()); }
             }
         }
     }
+    plan.check(&p.prog);
     p.free(&mut dev);
     w.free(&mut dev);
     assert_no_validation_messages(&dev);
-    assert!(fails.is_empty(), "over 1.25x the floor (first failing: {}): {fails:?}", fails[0]);
+    assert!(fails.is_empty(), "device differs from its emulated plan (first: {}): {fails:?}", fails[0]);
 }
 
 /// T2: every chunk fed the reference's own input; logits against the reference's, decisions equal

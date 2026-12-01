@@ -432,6 +432,98 @@ pub fn gemm(env: &FloatEnv, c: &GemmCfg, a: Vals, b: Vals, bias: Option<&[f32]>,
     Ok(out)
 }
 
+// ------------------------------------------------------------------ row kernels (norm, attention, features)
+
+/// common.glsl `log_acc`.
+pub fn log_acc(env: &FloatEnv, x: f32) -> f32 {
+    if x.is_nan() || x < 0.0 { return f32::NAN; }
+    if x == 0.0 { return f32::NEG_INFINITY; }
+    if x.is_infinite() { return x; }
+    let (mut m, mut e) = frexp(x);
+    if m < c(0.70710678118654752440) { e -= 1; m = env.add(env.add(m, m), -1.0); } else { m = env.add(m, -1.0); }
+    let z = env.mul(m, m);
+    let mut y = c(7.0376836292E-2);
+    for k in [-1.1514610310E-1, 1.1676998740E-1, -1.2420140846E-1, 1.4249322787E-1, -1.6668057665E-1, 2.0000714765E-1, -2.4999993993E-1, 3.3333331174E-1] { y = env.fma(y, m, c(k)); }
+    y = env.mul(env.mul(y, m), z);
+    let fe = e as f32;
+    y = env.fma(fe, c(-2.12194440e-4), y);
+    y = env.fma(-0.5, z, y);
+    let r = env.add(m, y);
+    env.fma(fe, 0.693359375, r)
+}
+
+/// TREE_SUM over `red` (len WG): element t gets t + s for s = WG/2 .. 1.
+fn tree_sum(env: &FloatEnv, red: &mut [f32]) -> f32 {
+    let mut s = red.len() / 2;
+    while s > 0 { for t in 0..s { red[t] = env.add(red[t], red[t + s]); } s /= 2; }
+    red[0]
+}
+
+/// norm.comp MODE 0 on one row (f32 in and out): WG strided partials, a tree, mean, the same for the
+/// variance by fma, rsqrt, then fma(y, gamma, beta).
+pub fn norm_row(env: &FloatEnv, wg: usize, x: &[f32], gamma: &[f32], beta: &[f32], eps: f32, out: &mut [f32]) {
+    let w = x.len();
+    let mut red = vec![0f32; wg];
+    for (t, r) in red.iter_mut().enumerate() { let mut s = 0f32; let mut i = t; while i < w { s = env.add(s, x[i]); i += wg; } *r = s; }
+    let mean = div_acc(env, tree_sum(env, &mut red), w as f32);
+    for (t, r) in red.iter_mut().enumerate() { let mut v = 0f32; let mut i = t; while i < w { let d = env.add(x[i], -mean); v = env.fma(d, d, v); i += wg; } *r = v; }
+    let inv = rsqrt_acc(env, env.add(div_acc(env, tree_sum(env, &mut red), w as f32), eps));
+    for i in 0..w { let y = env.mul(env.add(x[i], -mean), inv); out[i] = env.fma(y, gamma[i], beta[i]); }
+}
+
+/// attn_bidir.comp for one query row (f32 q, k, v; f32 out): keys 0..len in order, KC at a time; per-key
+/// online softmax, or with CHUNK_ACC per-chunk sums merged once per chunk. `k(j)`, `v(j)` give key j's row.
+pub fn attn_row<'a>(env: &FloatEnv, kc: usize, chunk_acc: bool, scale: f32, q: &[f32], len: usize, k: impl Fn(usize) -> &'a [f32], v: impl Fn(usize) -> &'a [f32], out: &mut [f32]) {
+    let d = q.len();
+    let score = |j: usize| { let kj = k(j); let mut s = 0f32; for t in 0..d { s = env.fma(q[t], kj[t], s); } env.mul(s, scale) };
+    let mut m = f32::NEG_INFINITY;
+    let mut l = 0f32;
+    let mut ov = vec![0f32; d];
+    let mut j0 = 0;
+    while j0 < len {
+        let jn = kc.min(len - j0);
+        if chunk_acc {
+            let sc: Vec<f32> = (0..jn).map(|j| score(j0 + j)).collect();
+            let cm = sc.iter().fold(f32::NEG_INFINITY, |a, &b| if b > a { b } else { a });
+            let mut cl = 0f32;
+            let mut co = vec![0f32; d];
+            for (j, &sj) in sc.iter().enumerate() {
+                let e = exp_acc(env, env.add(sj, -cm));
+                cl = env.add(cl, e);
+                let vj = v(j0 + j);
+                for t in 0..d { co[t] = env.fma(e, vj[t], co[t]); }
+            }
+            if cm > m {
+                let corr = exp_acc(env, env.add(m, -cm));
+                l = env.add(env.mul(l, corr), cl);
+                for t in 0..d { ov[t] = env.add(env.mul(ov[t], corr), co[t]); }
+                m = cm;
+            } else {
+                let corr = exp_acc(env, env.add(cm, -m));
+                l = env.add(l, env.mul(cl, corr));
+                for t in 0..d { ov[t] = env.add(ov[t], env.mul(co[t], corr)); }
+            }
+        } else {
+            for j in j0..j0 + jn {
+                let s = score(j);
+                let vj = v(j);
+                if s > m {
+                    let corr = exp_acc(env, env.add(m, -s));
+                    l = env.fma(l, corr, 1.0);
+                    for t in 0..d { ov[t] = env.fma(ov[t], corr, vj[t]); }
+                    m = s;
+                } else {
+                    let e = exp_acc(env, env.add(s, -m));
+                    l = env.add(l, e);
+                    for t in 0..d { ov[t] = env.fma(e, vj[t], ov[t]); }
+                }
+            }
+        }
+        j0 += jn;
+    }
+    for t in 0..d { out[t] = if l > 0.0 { div_acc(env, ov[t], l) } else { 0.0 }; }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
