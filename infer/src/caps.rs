@@ -10,7 +10,9 @@
 //!
 //! Three facts are measured or derived rather than tiered: the per-submission ceiling (`Ceiling`, from
 //! whether the device can drive a display), the storage-buffer offset alignment every binding offset
-//! must meet, and how the device evaluates `fma` (`Fma`, probed at open by running the Exact kernels).
+//! must meet, how the device evaluates `fma` (`Fma`, probed at open by running the Exact kernels), and
+//! whether its compiler keeps the f16 store's two roundings (`F16Store`, probed the same way when a
+//! pipeline first needs it).
 //!
 //! `SPIRIVIA_CAPS_MASK` (comma list: `no-coopmat`, `sg=N`, `nodenorm`, `portable`, `no-binary`) removes
 //! capabilities from the real ones, so the lesser realizations run on hardware that has the greater.
@@ -58,6 +60,84 @@ pub enum Fma {
     Fused,
     /// a rounded product, then a rounded add (lavapipe: NIR splits ffma32 into fmul + fadd)
     Split,
+}
+
+/// The last epilogue op before an f16 store: the op a compiler can fold the f32 -> f16 conversion into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Last {
+    /// y = acc * alpha (no bias, no residual)
+    Mul = 0,
+    /// y = acc * alpha + bias
+    Bias = 1,
+    /// ... + residual read as f16
+    Res16 = 2,
+    /// ... + residual read as f32
+    Res32 = 3,
+}
+
+impl Last {
+    pub const ALL: [Last; 4] = [Last::Mul, Last::Bias, Last::Res16, Last::Res32];
+    /// The last op of an epilogue, or None when it is an activation (not probed).
+    pub fn of(act: u32, bias: bool, res: bool, res_first: bool, res_f32: bool) -> Option<Last> {
+        if res && (!res_first || act == 0) { return Some(if res_f32 { Last::Res32 } else { Last::Res16 }); }
+        if act != 0 { return None; }
+        Some(if bias { Last::Bias } else { Last::Mul })
+    }
+}
+
+/// Where a hardware f32 -> f16 convert fused with the op before it, per Exact kernel: bit `l` (a `Last`)
+/// set means the probe read one rounding there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct F16Fuses { pub gemm: u8, pub gemv: u8 }
+
+impl F16Fuses {
+    pub const ALL: F16Fuses = F16Fuses { gemm: 0xf, gemv: 0xf };
+    pub const NONE: F16Fuses = F16Fuses { gemm: 0, gemv: 0 };
+    pub fn fuses(&self, gemv: bool, l: Last) -> bool { (if gemv { self.gemv } else { self.gemm }) & (1 << l as u8) != 0 }
+}
+
+/// Which f32 -> f16 store the Exact kernels (gemm_fma, gemv_rows) use. SPIR-V rounds the last f32 op
+/// and then the conversion; RADV's compiler (ACO) folds the op whose only use is the conversion into one
+/// v_fma_mix*_f16, a single rounding, which differs where the f32 result lands on an f16 tie the exact
+/// result is not on. Whether a compiler does that is measured on the device (`probe::f16_fuses`): the
+/// kernel runs a candidate store after the given `Last` on an input whose two roundings and one
+/// rounding differ. Per (kernel, last op) the store is the first the probe measured exact: the plain
+/// hardware convert (F16_CVT 2), the convert behind an integer fence (4), else the integer RTE
+/// conversion (1, kernels/store_f16.glsl, exact by construction). An activation last is never probed and
+/// always takes the integer path.
+///
+/// Each entry is measured the first time a pipeline needs it (`Device::pipeline`), so a device open pays
+/// only for the stores its programs use (probing all 8 at open cost 0.3 CPU-s on the 860M, MEASURED).
+/// `None`: not needed yet. The choice reaches Backend as each pipeline's resolved F16_CVT constant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct F16Store { pub gemm: [Option<u32>; 4], pub gemv: [Option<u32>; 4] }
+
+impl F16Store {
+    pub fn get(&self, gemv: bool, l: Last) -> Option<u32> { if gemv { self.gemv[l as usize] } else { self.gemm[l as usize] } }
+    pub fn set(&mut self, gemv: bool, l: Last, cvt: u32) { if gemv { self.gemv[l as usize] = Some(cvt) } else { self.gemm[l as usize] = Some(cvt) } }
+    /// For a pipeline of `kernel` with entries `e`: the F16_CVT id and the (kernel is gemv, last op) the
+    /// device must decide, when it stores f16 and its F16_CVT is the device-decided 0 (an f32 output keeps
+    /// the 0, so nothing is probed for it). `last` None: an activation last.
+    pub fn wants(kernel: crate::vk::Kernel, e: &[(u32, u32)]) -> Option<(u32, bool, Option<Last>)> {
+        use crate::vk::{GemmFmaSpec, GemvRowsSpec, Kernel};
+        match kernel {
+            Kernel::GemvRows => {
+                let s = GemvRowsSpec::from_entries(e);
+                (s.F16_CVT == 0 && !s.OUT_F32).then(|| (13, true, Last::of(s.ACT, s.HAS_BIAS, s.HAS_RES, s.RES_FIRST, s.RES_F32)))
+            }
+            Kernel::GemmFma => {
+                let s = GemmFmaSpec::from_entries(e);
+                (s.F16_CVT == 0 && !s.OUT_F32).then(|| (12, false, Last::of(s.ACT, s.HAS_BIAS, s.HAS_RES, s.RES_FIRST, s.RES_F32)))
+            }
+            _ => None,
+        }
+    }
+    /// The entries with constant `id` set to `v`.
+    pub fn with(e: &[(u32, u32)], id: u32, v: u32) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = e.iter().map(|&(i, x)| (i, if i == id { v } else { x })).collect();
+        if !e.iter().any(|x| x.0 == id) { out.push((id, v)); }
+        out
+    }
 }
 
 /// What stands for the machine code in Backend.
@@ -108,6 +188,8 @@ pub struct Caps {
     pub ceiling: Ceiling,
     /// measured at open (`Fused` until then)
     pub fma: Fma,
+    /// measured per entry when a pipeline first needs it
+    pub f16_store: F16Store,
 }
 
 impl Caps {

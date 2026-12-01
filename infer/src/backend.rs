@@ -6,7 +6,8 @@
 //! Precision, the decode options, and per pipeline used (sorted, deduplicated): kernel name, SPIR-V
 //! hash, specialization constants, required/read-back subgroup size and the pipeline binaries
 //! captured through VK_KHR_pipeline_binary (the GPU ISA), then the measured fma behaviour (`caps::Fma`:
-//! a CPU device's JIT decides it from the host CPU, which no driver build witness names). PCI
+//! a CPU device's JIT decides it from the host CPU, which no driver build witness names). The measured
+//! f16 store (`caps::F16Store`) enters as each gemm_fma / gemv_rows pipeline's resolved F16_CVT. PCI
 //! vendor:device and driver id are a belt.
 
 use crate::vk::{DeviceFacts, Pipeline};

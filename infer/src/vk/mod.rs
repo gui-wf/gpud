@@ -166,7 +166,7 @@ impl Device {
     /// Requires Vulkan 1.3, f16/int8 storage and arithmetic, subgroup size control, full subgroups,
     /// float controls (RTE, denorm preserve, signed zero/inf/nan preserve for f16 and f32), push
     /// descriptors, pipeline binaries and executable properties. Refuses CPU devices (lavapipe) unless
-    /// SPIRIVIA_VK_REFERENCE is set. Measures `Caps::fma` before returning.
+    /// SPIRIVIA_VK_REFERENCE is set. Measures `Caps::fma` before returning (`Caps::f16_store` when a pipeline first needs it).
     pub fn open(opts: DeviceOptions) -> Result<Device, Error> {
         let mut dev = unsafe { Self::open_inner(opts) }?;
         // how this device evaluates fma decides the Exact kernels' bits: measured before anything else
@@ -308,6 +308,7 @@ impl Device {
             storage_align: props.limits.min_storage_buffer_offset_alignment.max(4),
             ceiling: if display { crate::caps::Ceiling::DISPLAY } else { crate::caps::Ceiling::None },
             fma: crate::caps::Fma::Fused,
+            f16_store: crate::caps::F16Store::default(),
         };
         if let Ok(m) = std::env::var("SPIRIVIA_CAPS_MASK") { caps = caps.masked(&m).map_err(Error::NoDevice)?; }
         let coopmat_f16 = caps.has_k1();
@@ -531,7 +532,24 @@ impl Device {
 
     /// Build or load (pipeline-binary cache keyed by device UUID, driver version and the driver's own
     /// pipeline key); require the subgroup size when given and refuse a mismatch on readback.
+    /// A device-decided F16_CVT (gemm_fma, gemv_rows) is resolved here from `Caps::f16_store`,
+    /// probing the device the first time a (kernel, last op) is needed.
     pub fn pipeline(&mut self, kernel: Kernel, entries: &[(u32, u32)], subgroup: Option<u32>) -> Result<Pipeline, Error> {
+        let resolved = match crate::caps::F16Store::wants(kernel, entries) {
+            Some((id, gemv, last)) => {
+                let v = match last.and_then(|l| self.facts.caps.f16_store.get(gemv, l)) {
+                    Some(v) => v,
+                    None => {
+                        let v = crate::probe::f16_store(self, gemv, last)?;
+                        if let Some(l) = last { self.facts.caps.f16_store.set(gemv, l, v); }
+                        v
+                    }
+                };
+                Some(crate::caps::F16Store::with(entries, id, v))
+            }
+            None => None,
+        };
+        let entries = resolved.as_deref().unwrap_or(entries);
         let pk = PipeKey { kernel, entries: entries.to_vec(), subgroup };
         let mut key = Vec::new();
         key.extend_from_slice(&(pk.kernel as u32).to_le_bytes());

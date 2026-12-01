@@ -36,3 +36,26 @@ uint f32_to_f16_bits_rte(float x) {
 }
 
 float16_t store_f16(float x) { return float16_t(unpackHalf2x16(f32_to_f16_bits_rte(x)).x); }
+
+// The store a kernel runs, chosen by its F16_CVT constant (//@device: the device fills it in at pipeline
+// creation from `Caps::f16_store`, never a model or a schedule):
+// 2: float16_t(x), the hardware convert. Used only for an epilogue whose last op the open-time probe
+//    (probe::f16_store) measured exact on this device: one instruction, no integer path.
+// 4: the hardware convert behind an integer fence: the f32 bits are or-ed with a zero the compiler cannot
+//    prove (gl_NumWorkGroups.x >> 31: Builder refuses grids above 65535), so the convert's operand is an
+//    integer op and there is no float op left to fold into it. Used where the plain convert fuses and
+//    the probe measured the fenced one exact.
+// 3: a mutant for the probe's own test: round half away from zero on normal f16 results, which gives
+//    the bits a fused single rounding gives on the probe's inputs. Never selected by a device.
+// otherwise: the integer RTE above.
+float16_t store_f16_as(float x, uint mode) {
+    if (mode == 2u) return float16_t(x);
+    if (mode == 4u) return float16_t(uintBitsToFloat(floatBitsToUint(x) | (gl_NumWorkGroups.x >> 31)));
+    if (mode == 3u) {
+        uint u = floatBitsToUint(x);
+        uint a = u & 0x7fffffffu;
+        if (a >= 0x38800000u && a < 0x477ff000u)
+            return float16_t(unpackHalf2x16(((u >> 16) & 0x8000u) | ((a - 0x38000000u + 0x1000u) >> 13)).x);
+    }
+    return store_f16(x);
+}

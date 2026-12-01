@@ -46,10 +46,10 @@ fn battery_is_deterministic_and_gates() {
 #[test]
 fn backend_tracks_summation_order_and_nothing_else() {
     let mut dev = open();
-    let base = GemmFmaSpec { GT: 0, TM: 2, TN: 2, PARTS: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: false, B_F32: false };
+    let base = GemmFmaSpec { F16_CVT: 0, GT: 0, TM: 2, TN: 2, PARTS: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: false, B_F32: false };
     let p1 = dev.pipeline_for(&base).unwrap();
     let p1b = dev.pipeline_for(&base).unwrap();
-    let p2 = dev.pipeline_for(&GemmFmaSpec { GT: 0, PARTS: 2, ..base }).unwrap();
+    let p2 = dev.pipeline_for(&GemmFmaSpec { F16_CVT: 0, GT: 0, PARTS: 2, ..base }).unwrap();
     let f = dev.facts().clone();
     let k = |p: &Pipeline| Backend::derive(b"w", "f16", "beam5", &[p], &f);
     assert_eq!(k(&p1), k(&p1b));
@@ -82,7 +82,7 @@ fn pipeline_binary_cache_hit_equals_fresh() {
     let pipe = |d: &mut Device| if k1 {
         d.pipeline_for(&GemmWmmaSpec { WG_X: 2 * sg, SG: sg, WM: 2, WN: 2, PARTS: 2, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, B_TILED: false })
     } else {
-        d.pipeline_for(&GemmFmaSpec { GT: 0, TM: 2, TN: 2, PARTS: 2, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: false, B_F32: false })
+        d.pipeline_for(&GemmFmaSpec { F16_CVT: 0, GT: 0, TM: 2, TN: 2, PARTS: 2, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, OUT_F32: true, RES_F32: false, A_F32: false, B_F32: false })
     };
     let pf = pipe(&mut d1).unwrap();
     assert!(!pf.from_cache);

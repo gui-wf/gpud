@@ -130,7 +130,7 @@ fn models_name_no_device_choice() {
 /// Mutation control: each kind of violation is caught, and a contract's own fields are not.
 #[test]
 fn hygiene_scan_catches_device_choices() {
-    assert!(violations("let s = GemvRowsSpec { RMAX: 8, ..Default::default() };").iter().any(|x| x.contains("spec")));
+    assert!(violations("let s = GemvRowsSpec { F16_CVT: 0, RMAX: 8, ..Default::default() };").iter().any(|x| x.contains("spec")));
     assert!(violations("ops::forced::norm(b, l, s, p, x, y, None, None)").iter().any(|x| x.contains("forced")));
     assert!(violations("let c = NormContract { WG_X: 256, MODE: 0 };").iter().any(|x| x.contains("WG_X")));
     assert!(violations("let t = Tile { SGM: 4 };").iter().any(|x| x.contains("SGM")));

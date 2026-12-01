@@ -13,8 +13,10 @@
 //!
 //! The f16 store is the SPIR-V one (the f32 result, then an RTE conversion: two roundings). RADV's
 //! compiler folded the last f32 add into the conversion (one v_fma_mixlo_f16, one rounding), which
-//! moved an f16 tie by 1 ulp (860M, t0_emu, gemm_fma bias add); the kernels now convert in integer
-//! arithmetic (kernels/store_f16.glsl), so the emulator was right and the kernel is what changed.
+//! moved an f16 tie by 1 ulp (860M, t0_emu, gemm_fma bias add). So the kernels store through the
+//! conversion the device's open-time probe measured exact (`caps::F16Store`: the plain convert, the
+//! convert behind an integer fence, or the integer RTE of kernels/store_f16.glsl); the emulator was
+//! right and the kernel is what changed.
 //!
 //! `Fma` is a parameter: SPIR-V does not require GLSL.std.450 Fma to be fused, and lavapipe splits it
 //! (a rounded product, then a rounded add; MEASURED: every t0_emu run matches the split model there).
