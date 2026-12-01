@@ -192,6 +192,12 @@ impl Precision {
     pub fn parse(s: &str) -> Option<Precision> { match s { "split" | "f32split" => Some(Precision::F32Split), "fma" | "f32fma" => Some(Precision::F32Fma), "fmatiled" | "f32fmatiled" => Some(Precision::F32FmaTiled), _ => None } }
 }
 
+/// The plan the product runs. F32FmaTiled since the T3 + measure verdict of 2026-12-01: on 10 records
+/// both FMA plans give the same decisions (both differ from torch on INST_044 by the same cache
+/// near-tie), and 10 + 10 interleaved INST_023 runs show no cost difference (GPU-s p 0.48, cgroup
+/// CPU-s p 0.97), so the plan closer to the exact function wins the tie. Its name enters Backend.
+pub const DEFAULT: Precision = Precision::F32FmaTiled;
+
 /// The checkpoint's weights in device memory (GTT), shared by every program.
 pub struct Weights { bufs: BTreeMap<String, Buffer>, pub address: [u8; 32], pub precision: Precision }
 

@@ -660,7 +660,7 @@ impl DeviceState {
             RESNET => { let b = blob::Blob::open(&bp)?; Loaded::Resnet(Box::new(resnet293::Resnet293::new(resnet293::Weights::load(dev, &b)?, resnet293::SLICE_MS))) }
             NEMOTRON => {
                 let b = blob::Blob::open(&bp)?;
-                let mut n = nemotron::Nemotron::new(dev, &b, nemotron::Precision::F32Fma, nemotron::SLICE_MS)?;
+                let mut n = nemotron::Nemotron::new(dev, &b, nemotron::DEFAULT, nemotron::SLICE_MS)?;
                 n.warm(dev, &[self.cfg.diarize_slots])?;
                 Loaded::Nemotron(Box::new(n))
             }
@@ -1199,7 +1199,7 @@ fn handle(mut s: UnixStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> std
 /// Each model's one plan (precision, decoder kernel): part of the identity.
 pub fn plans() -> Value {
     json!({WHISPER: format!("f16 dec={}", whisper::DEFAULT_DEC.name()), PARAKEET: parakeet::Precision::F32FmaTree.name(), W2V: w2v::Precision::F32Split.name(),
-        RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name(), VAD: pyannote::PRECISION})
+        RESNET: "resnet293-f16", NEMOTRON: nemotron::DEFAULT.name(), GRANITE: granite::Precision::F32.name(), VAD: pyannote::PRECISION})
 }
 
 /// The socket systemd passed (LISTEN_PID/LISTEN_FDS, fd 3), if any.

@@ -448,7 +448,7 @@ fn diarize(args: &[String]) -> Result<(), Error> {
     let t_wall = std::time::Instant::now();
     let c0 = cpu_s();
     let blob_path = arg(args, "--blob").ok_or_else(|| Error::Input("--blob".into()))?;
-    let pr = arg(args, "--precision").map(|s| Precision::parse(&s).ok_or_else(|| Error::Input(format!("precision {s}")))).transpose()?.unwrap_or(Precision::F32Fma);
+    let pr = arg(args, "--precision").map(|s| Precision::parse(&s).ok_or_else(|| Error::Input(format!("precision {s}")))).transpose()?.unwrap_or(nemotron::DEFAULT);
     let slots: u32 = arg(args, "--slots").map(|s| s.parse().unwrap_or(1)).unwrap_or(1);
     let validate = args.iter().any(|a| a == "--validate");
     let mut wavs = Vec::new();
