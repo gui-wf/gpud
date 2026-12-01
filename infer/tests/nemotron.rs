@@ -1,6 +1,6 @@
 //! Nemotron-3-Diarization on the device (T1, T2, T3, T4, T5), under the Khronos validation layer with
 //! synchronization validation (T7). Fixtures: tools/nemotron_ref.py (SPIRIVIA_INFER_FIXTURES), canary
-//! WAVs (SPIRIVIA_NEMOTRON_DATA). Precision plan: NEMOTRON_PRECISION (fma | fmatiled | split, default fma: T8 adopted it).
+//! WAVs (SPIRIVIA_NEMOTRON_DATA). Precision plan: NEMOTRON_PRECISION (fma | fmatiled | split, default nm::DEFAULT).
 mod common;
 use common::nem::*;
 use common::*;
@@ -8,7 +8,7 @@ use spirivia_infer::models::nemotron::{self as nm, Nemotron, Precision, SlotIn, 
 
 const CHUNKED: [&str; 4] = ["INST_032", "INST_030", "INST_038", "INST_023"];
 
-fn precision() -> Precision { std::env::var("NEMOTRON_PRECISION").ok().and_then(|s| Precision::parse(&s)).unwrap_or(Precision::F32Fma) }
+fn precision() -> Precision { std::env::var("NEMOTRON_PRECISION").ok().and_then(|s| Precision::parse(&s)).unwrap_or(nm::DEFAULT) }
 
 // T1, implementation exactness: the device equals its plan, emulated on the host op for op
 // (common/nem_emu.rs over spirivia_infer::emu), bit for bit, on every tap. The orders the emulation uses
