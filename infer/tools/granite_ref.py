@@ -13,8 +13,8 @@ CRC32 goes into every file it writes; the Rust tests refuse a fixture whose CRC 
       for each text (a JSON list of strings): its token ids (tokenizer.json, truncation 512, no padding),
       the production model's activations (ORT, fp32, every layer's output LayerNorm, the embedding
       LayerNorm, the final CLS embedding after L2), an f64 numpy forward, and an emulation of
-      spirivia-infer's precision plan (f16 weights; f16 storage where the GPU program stores f16; f32
-      math elsewhere), plus the max |x| at every f16 storage point. One safetensors file per text.
+      spirivia-infer's precision plans (emu: F16Store, f16 weights and storage where the GPU program stores
+      f16; emu32: the F32 plan in the device's accumulation order, forward_f32plan), plus the max |x| at every f16 storage point. One safetensors file per text.
 """
 import json, os, sys, zlib
 
@@ -82,8 +82,8 @@ def softmax(s):
 
 
 def forward(w, ids, dt, plan=False, rec=None, fold=None):
-    """f64 reference (dt=float64, plan=False), the F16Store plan's emulation (dt=float32, plan=True), or
-    the F32 plan's (dt=float32, plan=False, fold=True: position + type 0 folded in f32, as packed)."""
+    """f64 reference (dt=float64, plan=False) or the F16Store plan's emulation (dt=float32, plan=True).
+    The F32 plan's emulation is forward_f32plan."""
     f16 = (lambda a: a.astype(np.float16).astype(dt)) if plan else (lambda a: a)
     fold = plan if fold is None else fold
     W = {k: (f16(v.astype(dt)) if (plan and (k.endswith(".weight") and v.ndim == 2)) else v.astype(dt)) for k, v in w.items()}
@@ -126,6 +126,122 @@ def forward(w, ids, dt, plan=False, rec=None, fold=None):
     if rec is not None:
         rec["max_f16"] = mx
     return taps
+
+
+# ------------------------------------------------------------------------------ F32 plan emulation
+# The F32 plan's arithmetic in the device's own accumulation order, so T1 compares the device with the
+# plan it implements (as the F16Store emulation does), not with numpy/OpenBLAS, whose blocked sums and
+# full-row softmax are a different, more accurate algorithm. Order constants are the 860M's shipped
+# schedule (src/tuning/radv-1002-1114.json): gemm_fma PARTS 24 (a K-tile of 16 summed from zero by
+# sequential fma, K / 16 / 24 tiles per part, parts added in order), norm WG 128 (strided partials, a
+# fixed tree), attn_bidir KC 32 without CHUNK_ACC (keys in order, per-key online softmax), pool WG 256.
+# Every f32 operation is one rounding: fma(a, b, c) is a*b+c in f64 (a*b exact there) rounded to f32.
+# The device's exp/erf/div/sqrt are implementation-precision; here they are correctly rounded, so this
+# is an order emulation, not a bit-exact one.
+
+def _r(x):
+    return np.asarray(x, np.float64).astype(np.float32).astype(np.float64)
+
+
+def _fma(a, b, c):
+    return _r(a * b + c)
+
+
+def _gemm_fma(a, w, bias, res=None, gelu_act=False, parts=24):
+    m, k = a.shape
+    kt_n = (k + 15) // 16
+    tpp = (kt_n + parts - 1) // parts
+    tot = None
+    acc = np.zeros((m, w.shape[0]))
+    for kt in range(kt_n):
+        for kk in range(kt * 16, min(k, kt * 16 + 16)):
+            acc = _fma(a[:, kk:kk + 1], w[None, :, kk], acc)
+        if (kt + 1) % tpp == 0 or kt + 1 == kt_n:
+            tot = acc if tot is None else _r(tot + acc)
+            acc = np.zeros_like(acc)
+    y = _r(tot + bias[None, :])
+    if gelu_act:
+        from math import erf
+        e = _r(np.vectorize(erf, otypes=[np.float64])(_r(y * np.float64(np.float32(0.70710678118654752440)))))
+        y = _r(_r(0.5 * y) * _r(1.0 + e))
+    if res is not None:
+        y = _r(y + res)
+    return y
+
+
+def _tree(p):
+    # TREE_SUM over WG partials (columns): element t gets t + s for s = WG/2 .. 1
+    p = p.copy()
+    s = p.shape[1] // 2
+    while s > 0:
+        p[:, :s] = _r(p[:, :s] + p[:, s:2 * s])
+        s //= 2
+    return p[:, 0]
+
+
+def _ln(x, g, b, wg=128):
+    rows, w = x.shape
+    s = np.zeros((rows, wg))
+    for i in range(0, w, wg):
+        s = _r(s + x[:, i:i + wg])
+    mean = _r(_tree(s) / w)[:, None]
+    v = np.zeros((rows, wg))
+    for i in range(0, w, wg):
+        d = _r(x[:, i:i + wg] - mean)
+        v = _fma(d, d, v)
+    inv = _r(1.0 / np.sqrt(_r(_r(_tree(v) / w) + np.float64(np.float32(EPS)))))[:, None]
+    y = _r(_r(x - mean) * inv)
+    return _fma(y, g[None, :], b[None, :])
+
+
+def _attn(q, k, v, scale):
+    # q, k, v [H, n, HD]: one query row per thread, keys in order, per-key online softmax
+    hh, n, hd = q.shape
+    s = np.zeros((hh, n, n))
+    for d in range(hd):
+        s = _fma(q[:, :, None, d], k[:, None, :, d], s)
+    s = _r(s * scale)
+    m = np.full((hh, n), -np.inf)
+    l = np.zeros((hh, n))
+    o = np.zeros((hh, n, hd))
+    with np.errstate(invalid="ignore", over="ignore"):
+        for j in range(n):
+            sj = s[:, :, j]
+            vj = v[:, j, None, :]
+            up = sj > m
+            corr = _r(np.exp(np.where(up, m - sj, 0.0)))
+            e = _r(np.exp(np.where(up, 0.0, sj - m)))
+            l = np.where(up, _fma(l, corr, 1.0), _r(l + e))
+            o = np.where(up[:, :, None], _fma(o, corr[:, :, None], vj), _fma(e[:, :, None], vj, o))
+            m = np.where(up, sj, m)
+    return _r(o / l[:, :, None])
+
+
+def forward_f32plan(w, ids):
+    W = {k: v.astype(np.float32).astype(np.float64) for k, v in w.items()}
+    pos = _r(W["embeddings.position_embeddings.weight"] + W["embeddings.token_type_embeddings.weight"][0])
+    n = len(ids)
+    x = _r(W["embeddings.word_embeddings.weight"][ids] + pos[np.arange(n) + 2])
+    h = _ln(x, W["embeddings.LayerNorm.weight"], W["embeddings.LayerNorm.bias"])
+    taps = {"emb": h}
+    scale = np.float64(np.float32(1.0 / np.sqrt(np.float32(HD))))
+    for i in range(LAYERS):
+        p = f"encoder.layer.{i}."
+        lin = lambda nm: (W[p + nm + ".weight"], W[p + nm + ".bias"])
+        q, k, v = (_gemm_fma(h, *lin(f"attention.self.{s}")) for s in ("query", "key", "value"))
+        qh, kh, vh = (t.reshape(n, H, HD).transpose(1, 0, 2) for t in (q, k, v))
+        o = _attn(qh, kh, vh, scale).transpose(1, 0, 2).reshape(n, D)
+        h1 = _ln(_gemm_fma(o, *lin("attention.output.dense"), res=h), W[p + "attention.output.LayerNorm.weight"], W[p + "attention.output.LayerNorm.bias"])
+        f = _gemm_fma(h1, *lin("intermediate.dense"), gelu_act=True)
+        h = _ln(_gemm_fma(f, *lin("output.dense"), res=h1), W[p + "output.LayerNorm.weight"], W[p + "output.LayerNorm.bias"])
+        taps[f"attn{i}"], taps[f"layer{i}"] = h1, h
+    c = h[0:1]
+    s = np.zeros((1, 256))
+    s[:, :D - 256] = _fma(c[:, 256:], c[:, 256:], _fma(c[:, :D - 256], c[:, :D - 256], 0.0))
+    s[:, D - 256:] = _fma(c[:, D - 256:256], c[:, D - 256:256], 0.0)
+    nrm = max(float(_r(np.sqrt(_tree(s)))[0]), 1e-12)
+    taps["embedding"] = _r(c[0] / nrm)
+    return {k: v.astype(np.float32) for k, v in taps.items()}
 
 
 TAP_NAMES = ["/embeddings/LayerNorm/Add_1_output_0"] + sum(
@@ -191,7 +307,7 @@ def cmd_golden(model_dir, texts_path, out_dir):
         f64 = forward(w, ids, np.float64)
         rec = {}
         emu = forward(w, ids, np.float32, plan=True, rec=rec)
-        emu32 = forward(w, ids, np.float32, plan=False, fold=True)
+        emu32 = forward_f32plan(w, ids)
         t = {"ids": np.array(ids, dtype=np.int32)}
         for k in ref:
             t[f"ref.{k}"] = np.ascontiguousarray(ref[k])

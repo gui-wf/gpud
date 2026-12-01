@@ -74,7 +74,12 @@ fn err(a: &[f32], b: &[f32]) -> (f64, f64) {
 
 /// T1: every tap of the device program against the f64 reference, bounded by 1.25x the plan
 /// emulation's own error against it (max and RMS), plus the final embedding's cosine to the
-/// production model (ORT). T2 analogue (no decoder here): the runtime's tokenizer gives the generator's ids.
+/// production model (ORT). The F32 plan's emulation (`emu32`) is `forward_f32plan` in the generator:
+/// the device's own accumulation order (gemm_fma K-tile parts, the norm's strided partials and tree,
+/// attention's per-key online softmax). It used to be a plain numpy f32 forward, whose OpenBLAS blocked
+/// sums and full-row softmax are a different, more accurate algorithm, so the bound measured the device
+/// against an algorithm it does not implement: T1 failed from its first run (g05 RMS up to 1.65x)
+/// with the goldens and the device unchanged since. T2 analogue (no decoder here): the runtime's tokenizer gives the generator's ids.
 #[test]
 #[ignore = "needs the GPU and GRANITE_* fixtures"]
 fn t1_goldens() {
@@ -96,6 +101,11 @@ fn t1_goldens() {
         let mut taps: Vec<(String, Vec<f32>, usize)> = Vec::new();
         for t in p.taps.clone() { let v = p.tap(&mut dev, &t.name, 0, n).unwrap(); let rows = v.len() / D as usize; taps.push((t.name.clone(), v, rows)); }
         taps.push(("embedding".into(), out[0].clone().unwrap(), 1));
+        // mutation control: GRANITE_T1_PERTURB=k scales every device value by (1 + k * 2^-23), a
+        // k-ulp-sized relative error the bound must catch for k of a few
+        if let Some(k) = std::env::var("GRANITE_T1_PERTURB").ok().and_then(|s| s.parse::<f64>().ok()) {
+            for (_, v, _) in taps.iter_mut() { for x in v.iter_mut() { *x = (*x as f64 * (1.0 + k * 2f64.powi(-23))) as f32; } }
+        }
         for (tn, dv, rows) in &taps {
             let len = rows * D as usize;
             let f64r = &gd.t[&format!("f64.{tn}")][..len];
