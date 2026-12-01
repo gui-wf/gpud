@@ -75,7 +75,7 @@ pub const EMB_MEL: u32 = EMB_ROWS * SUB;
 pub const EMB_SAMPLES: u32 = (EMB_MEL - 1) * HOP + NFFT;
 /// slice target (ms of GPU time per submission): the wav2vec2 figure (the 860M also drives the desktop)
 pub const SLICE_MS: f64 = 4.0;
-pub const DECODE: &str = "hf-nemotron3-offline:chunk340/right40/left0/fifo40/update300/cache264/thr0.5";
+pub const DECODE: &str = "hf-nemotron3-offline:chunk340/right40/left0/fifo40/update300/cache264/thr0.5/topk-introselect";
 
 static MEL_BYTES: &[u8] = include_bytes!("../../fixtures/nemotron/mel_128x257.f32");
 static WINDOW_BYTES: &[u8] = include_bytes!("../../fixtures/nemotron/window_512.f32");
@@ -557,12 +557,55 @@ impl SpeakerCache {
         sc
     }
 
-    /// indices of the k largest in `v` (ties: lower index first; the set is all that matters)
+    /// Indices of the k largest in `v`, exactly as the reference's `torch.topk(sorted=False)` picks
+    /// them on the CPU, exact ties included: a top-k over f32 scores meets bit-equal values at the
+    /// cut (INST_044, compression 20: two frames score 0.6928573846817017 at ranks 263 and 264), and
+    /// which one is kept decides every later chunk. torch's CPU kernel (TopKImpl.h) fills
+    /// (value, index) pairs in index order and, when k * 64 > n (always here: n <= 604 frames, or
+    /// 8 * 605 flat, against k = 24, 48 and 264), runs libstdc++'s `std::nth_element` at k - 1 with
+    /// `a > b`. This is that introselect, step for step (median-of-three into first, unguarded
+    /// partition, insertion sort below four elements). Checked against torch.topk on 2100 tie-heavy
+    /// inputs, as ordered lists.
     fn topk(v: &[f32], k: usize) -> Vec<usize> {
-        let mut idx: Vec<usize> = (0..v.len()).collect();
-        idx.sort_by(|&a, &b| v[b].partial_cmp(&v[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
-        idx.truncate(k);
-        idx
+        let n = v.len();
+        assert!(k >= 1 && k <= n && k * 64 > n, "topk({n}, {k}): torch takes its partial_sort path");
+        let mut q: Vec<(f32, usize)> = v.iter().copied().zip(0..).collect();
+        let gt = |a: &(f32, usize), b: &(f32, usize)| a.0 > b.0;
+        let nth = k - 1;
+        let (mut first, mut last) = (0usize, n);
+        let mut depth = 2 * (usize::BITS - 1 - n.leading_zeros()) as usize;
+        while last - first > 3 {
+            // never reached at these sizes (introselect's heap_select fallback)
+            assert!(depth > 0, "topk: introselect depth limit");
+            depth -= 1;
+            let (a, b, c) = (first + 1, first + (last - first) / 2, last - 1);
+            let m = if gt(&q[a], &q[b]) {
+                if gt(&q[b], &q[c]) { b } else if gt(&q[a], &q[c]) { c } else { a }
+            } else if gt(&q[a], &q[c]) { a } else if gt(&q[b], &q[c]) { c } else { b };
+            q.swap(first, m);
+            let (mut lo, mut hi) = (first + 1, last);
+            loop {
+                while gt(&q[lo], &q[first]) { lo += 1; }
+                hi -= 1;
+                while gt(&q[first], &q[hi]) { hi -= 1; }
+                if lo >= hi { break; }
+                q.swap(lo, hi);
+                lo += 1;
+            }
+            if lo <= nth { first = lo; } else { last = lo; }
+        }
+        for i in first + 1..last {
+            let x = q[i];
+            if gt(&x, &q[first]) {
+                q.copy_within(first..i, first + 1);
+                q[first] = x;
+            } else {
+                let mut j = i;
+                while gt(&x, &q[j - 1]) { q[j] = q[j - 1]; j -= 1; }
+                q[j] = x;
+            }
+        }
+        q[..k].iter().map(|p| p.1).collect()
     }
 
     fn compress(&self, embeds: &[f32], probs: &[f32], silence: &[f32]) -> (Vec<f32>, Vec<f32>) {
@@ -825,6 +868,16 @@ mod tests {
         for f in 2..6 { l[f * SPK + 1] = 3.0; }
         let s = segments(&l, 5);
         assert_eq!(s, vec![Segment { start: 1, end: 3, speaker: 0 }, Segment { start: 2, end: 5, speaker: 1 }]);
+    }
+
+    #[test]
+    fn topk_breaks_ties_as_torch_does() {
+        // torch 2.8.0+cpu torch.topk(sorted=False) on these, MEASURED; "lower index first" keeps
+        // other sets on both
+        let a: Vec<f32> = [2, 1, 1, 0, 2, 2, 2, 3, 3, 0, 2, 2, 0, 1, 1, 2, 1, 2, 2, 0].map(|x| x as f32).to_vec();
+        assert_eq!(SpeakerCache::topk(&a, 5), vec![10, 7, 8, 0, 11]);
+        let b: Vec<f32> = [1, 3, 3, 2, 0, 2, 0, 3, 3, 1, 3, 3, 1, 3, 1, 0, 2, 3, 2, 1, 3, 1, 1, 0, 0, 2, 3, 1, 2, 3, 0, 1, 2, 2, 1, 1, 0].map(|x| x as f32).to_vec();
+        assert_eq!(SpeakerCache::topk(&b, 9), vec![8, 17, 20, 13, 11, 10, 26, 1, 7]);
     }
 
     #[test]
