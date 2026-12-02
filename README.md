@@ -14,8 +14,8 @@ This repository is a read-only mirror of `crates/spirivia-infer` and `crates/spi
 spirivia, a local speech service for Linux, with their history. spirivia is canonical until a single
 cut-over, after which development moves here.
 
-Until then, gpud accepts no independent changes to the engine: pull requests here are not merged. Open an
-issue instead and the change is made in spirivia, then mirrored.
+Until then, gpud takes no independent changes to the engine: pull requests here are not merged. Changes
+to the engine go to spirivia as pull requests, and land here when spirivia master is mirrored.
 
 ## How it behaves
 
