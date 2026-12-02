@@ -16,6 +16,8 @@ spirivia consumes gpud as a flake input (`packages.gpud`) and the client as a gi
 `paths/` (crate `spirivia-paths`) is the small std-and-dirs resolver for runtime, state and cache
 directories that both crates use.
 
+Design, contract and measurements: [docs/design.md](docs/design.md).
+
 ## How it behaves
 
 - **Socket activated.** systemd holds the socket (`LISTEN_FDS`) and starts the daemon on the first

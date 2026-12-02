@@ -1,0 +1,162 @@
+# spirivia-infer: the GPU inference runtime and its worker
+
+Status: active
+Created: 2026-11-29
+Updated: 2026-11-30
+
+## Context
+
+`infer/` (crate `spirivia-infer`) is Spirivia's own inference runtime on raw Vulkan (`ash`). It runs the lab's heavy models (VAD included) on the iGPU so a processing job spends seconds of CPU instead of minutes. Why it exists: spirivia ADR 0008 (`docs/decisions/0008-own-vulkan-inference-runtime.md` in spirivia). How the choices were measured: spirivia's `docs/research/processing-performance-2026-11.md`.
+
+## Pieces
+
+| piece | what it is |
+|---|---|
+| `src/vk/` | Device layer: compute-only queue at LOW global priority, memory residence, pipelines and pipeline binaries, recording, timestamp queries |
+| `src/plan.rs` | Static recorded programs over the kernel library: arena, byte-range barriers, slices bounded by measured GPU time, buckets |
+| `kernels/` | GLSL compute kernels (GEMM by WMMA and FMA, GEMV, attention variants, conv, norm, LSTM cell and sequence, SincNet glue, TDT, features), compiled by `build.rs` |
+| `src/models/` | One program per model: `pyannote` (whisperx's VAD), `whisper` (large-v3-turbo), `wav2vec2` plus `align`, `resnet293`, `nemotron`, `parakeet`, `granite` (granite-107m embeddings), `granite_lm` (granite-4.2-3b, session descriptions) |
+| `src/torchzip.rs` | Reader of `torch.save` zip checkpoints (an inert pickle VM; the VAD's weights) |
+| `src/backend.rs` | `Backend`: the identity of everything that decides a result's bits |
+| `src/blob.rs` | Packed, tile-arranged weight format |
+| `src/probe.rs`, `src/oracle.rs` | Warm-up behaviour battery; f64 reference of every kernel |
+| `src/serve.rs`, `src/bin/gpud.rs` | `spirivia-gpud`, the resident worker |
+| `src/client.rs` | Rust client of the worker protocol |
+| `src/bin/infer.rs` | `spirivia-infer`: `facts`, `verify`, `bench`, `pack-*`, `align`, `embed` on the same engine the worker uses |
+
+Flake packages: `packages.gpud` (both binaries). Dev shell: `nix develop .#gpu`.
+
+## Serving: one resident device owner
+
+`spirivia-gpud` is the only process that touches the GPU. Its contract is in the header of `src/serve.rs`.
+
+- Socket activation. The Nix module listens on `%t/spirivia/gpu.sock` (`spirivia-gpud.socket`). A job of a kind with `gpu = true` gets `SPIRIVIA_GPU_SOCKET`, and its first connection starts the worker.
+- Placement. The worker runs in `spirivia.slice` with `Nice=19`, `CPUWeight=idle`, idle I/O and `CPUAffinity` on the fast physical cores (`processing.gpu.cores`, default `0 2 4 6`).
+- Protocol. Frames are `u32 LE JSON length, u32 LE binary length, JSON, binary`, after a `hello` at version 1. Work ops: `vad`, `transcribe`, `align`, `diarize`, `embed_speakers`, `embed_text`, `generate`. Control ops: `status`, `cancel`, `pause`, `resume`. Errors are `busy` (with `retry_after_s`), `paused`, `device_lost`, `cancelled` or `input`.
+- Scheduling. One device thread keeps a queue per model and serves them round robin, one unit at a time (a Whisper decoder step with continuous batching over every live window, a Nemotron chunk step, one batch of spans, one batch of 32 VAD chunks). Cancel and pause act between units.
+- Cost. Every `done` frame carries `cost {cpu_s, gpu_s}`, from the device thread's CPU clock and the timestamp queries, split by rows. jobsd charges it to the job's stage and checks the sum against the worker's cgroup.
+- Memory. Before a load and at each batch the worker reads `MemAvailable`, memory PSI and `VK_EXT_memory_budget`, and leaves `reserveMb` free. It evicts idle models (LRU) or answers `busy`. Models unused for `idleSeconds` (300) are evicted, and the worker exits after `exitSeconds` (600) with nothing loaded.
+- Restart. Exit code 75 means device lost. systemd restarts the worker, and the lab retries by window.
+
+spirivia-jobsd reaches the worker through `client/` (status, cancel, pause, resume), so the service does not link Vulkan.
+
+## Wire protocol
+
+The contract between `spirivia-gpud` and its clients. Its frames, its shared types and a blocking Rust client live in `client/` (serde and serde_json only, no Vulkan or model code). The worker uses the same definitions, so a program that only asks for work (hypodj, spirivia-embed) depends on that crate alone. The lab's `liblab/gpu.py` is the Python client.
+
+- Socket. `$SPIRIVIA_GPU_SOCKET`, else `$XDG_RUNTIME_DIR/spirivia/gpu.sock` (`default_socket()`). The Nix module's `spirivia-gpud.socket` listens there (mode 0600, directory 0700), and the first connection starts the worker (systemd passes the socket as fd 3, `LISTEN_FDS`). Without the module, `spirivia-gpud --config <json>` binds the configured `socket` itself.
+- Framing. Every frame is `u32 LE JSON length, u32 LE binary length, JSON, binary`, each part at most 1 GiB. The binary part carries f32 LE audio (16 kHz mono) on audio requests and f32 LE vectors on embedding replies; `generate` has none.
+- Handshake. The client sends `{"op": "hello", "version": 1}` and the worker answers `{"type": "hello", "version": 1, "pid"}`. Another version gets an `input` error, never a guess.
+- Requests. A JSON frame with `op` and, for work, `job`: the caller's job id that `cancel`, `pause` and `resume` name, and that the cost is charged to (`""` for none). Requests on one connection are answered in order. A work request gets zero or more `part` frames (transcribe: one per window) and then exactly one `done` frame, or one `error` frame. Control ops: `status` (`resident_mb`, `loaded`, `queued`, `paused`, `attributed {cpu_s, gpu_s}`, `served`, `pid`), `identity`, `cancel`, `pause`, `resume` (each answered `{"type": "ok"}`).
+- Cost. Every `done` frame carries `backend` (the stamp of everything that decided the bits), `model` and `cost {cpu_s, gpu_s}`. `cpu_s` is the worker's CPU time for this request: the device thread's `CLOCK_THREAD_CPUTIME_ID` over each unit, split over the unit's requests by their share of its rows, plus the connection thread's parsing. `gpu_s` comes from the programs' timestamp queries, split the same way. The client's own CPU is not included.
+
+`generate` (`GenerateRequest`, `GenerateReply`):
+
+| request field | default | meaning |
+|---|---|---|
+| `model` | required | the text model: `granite-4.2-3b` |
+| `messages` | | chat turns `[{role, content}]` (system, user, assistant), rendered with the model's chat template (reasoning off) |
+| `prompt` | | raw text, tokenized as is; exactly one of `messages` and `prompt` |
+| `max_tokens` | 256 | 1 to 4095; prompt plus output must fit the 4096-position context |
+| `temperature` | 0 | 0 is greedy (argmax, ties to the lowest id); above 0, sampling from softmax(logits / temperature) |
+| `top_k`, `top_p` | 0 (all), 1 | sampling filters: the `top_k` best ids, then the smallest prefix reaching mass `top_p` |
+| `seed` | 0 | keys the draws (splitmix64 of seed and step), so a request repeated gives the same tokens |
+| `stop` | none | a string or a list; generation ends at the first occurrence, which is cut from the text |
+
+The `done` frame adds `text`, `finish_reason` (`stop`: the end token or a stop string; `length`: `max_tokens`), `tokens` (the generated ids), `prompt_tokens` and `cached_tokens` (prompt tokens served from the cache, not computed again). Greedy output is deterministic on one device and backend: T8 got identical text in all three rounds for all 30 records. One sequence runs at a time; each prefill chunk or decode step is one scheduling unit, so a long generation interleaves with other models' work.
+
+Errors are `{"type": "error", "kind", "message"}` (`Fail`):
+
+- `busy` with `retry_after_s`. No room now: a model load that does not fit free memory after the reserve (30 s), the model's queue at `max_queue` (5 s), or a measured slice over `HARD_SLICE_MS` (2 s). Retrying after the delay is the intended answer.
+- `paused`. New work for a paused job is refused. Work already queued for it waits between units until `resume`.
+- `cancelled`. The job was cancelled, or the request dropped. A client that disconnects mid-request drops what is left of it.
+- `device_lost`. The GPU device was lost. Every live request gets this, and the worker exits with code 75. systemd restarts it (`Restart=on-failure`, after 2 s; the socket stays open meanwhile), and the client retries; the lab retries by window.
+- `input`. The request is malformed, names an unknown model, a missing checkpoint (the option is named) or an over-long prompt, or the worker refuses to serve (the probe battery saw a changed bit under an unchanged `Backend`; exit code 3). Retrying the same request does not help.
+
+Idle eviction and exit. A model unused for `idle_s` (module `idleSeconds`, 300) is evicted, and so is the least recently used idle model under memory pressure (PSI above `psi_limit`, or `MemAvailable` under the reserve). With nothing loaded and no connection for `exit_s` (`exitSeconds`, 600) the worker exits with 0. The next connection starts it again, and the next request reloads its model (granite-4.2-3b: about 4 s of CPU and a few seconds of calibration once the blob is packed; the first load ever packs it, about 50 CPU-s).
+
+## Models packed on first use
+
+`processing.gpu.models` names each model's source checkpoint (an `hf:<owner>/<name>@<rev>[:<file>]` reference into the Hugging Face cache, or a path). On the first request the worker packs the model into `${stateDir}/blobs` (default `%S/spirivia/gpud/blobs`, so `~/.local/state/spirivia/gpud/blobs`). Blobs are content-addressed by checkpoint and pack revision, verified on every load and rebuilt when corrupt. No manual pack step exists. A missing source is an `input` error naming the option. Parakeet has no default source, so it is off.
+
+## GPU safety
+
+A long submission on a shared iGPU stalls the compositor, and an unbounded one can reset the gfx ring.
+
+- Compute-only queue at LOW priority.
+- `calibrate` runs every op alone, reads timestamps and packs ops into slices of at most the slice budget: `DEFAULT_SLICE_MS` = 16 ms (one 60 Hz frame, a stated choice). The models set 4 ms (`SLICE_MS` in `src/models/*.rs`).
+- `HARD_SLICE_MS` = 50 ms. A measured slice above it stops the run. The worker answers `busy` (retry after 2 s), and no larger slice is ever submitted.
+- Before recording, an op estimated above `OP_EST_CAP_MS` (12 ms) splits itself.
+
+## Text generation (granite-4.2-3b)
+
+`models/granite_lm.rs` runs granite-4.2-3b, the model behind the session descriptions (`describe` stage), on the worker's `generate` op: `{model: "granite-4.2-3b", messages: [{role, content}], max_tokens}` (at most 256). `done` carries `text`, `tokens`, `prompt_tokens` and `cached_tokens`. The prompt is the chat template as llama-server renders it with reasoning off; the token ids equal llama-server's on every benched record.
+
+- Weights int8 per output row with an f32 scale (q|k|v and gate|up fused), embeddings f16 looked up on the host, norms f32, activations f16 into f32 accumulators and residual. KV cache f16, 4096 positions, one sequence at a time.
+- Prefill in chunk buckets of 512, 128 and 32 rows: K20 RMSNORM, ROPE_KV (q rotated, k and v straight into the cache) and SWIGLU; K15 int8 GEMM on the matrix units; K18 flash GQA attention (one workgroup per 16-row tile and KV head, its 5 query heads sharing each staged key block). Decode: the same layers on K3 GEMV over the same int8 bytes, logits read back, greedy argmax on the host.
+- One prefill chunk or one decode step is one scheduling unit, so a description interleaves with other models' work.
+- Device choices go through the schedule layer like every model's: K15's tile and direct store, K18's workgroup and K19's key chunk are `//@tile` and `//@order` constants. The 860M's shipped table holds the tiles MEASURED here; another device tunes them on first use. K20 has no device choice. K15 and K18 need the K1 matrix shape: without it attention runs on K19, and the model does not load, because K15 has no non-matrix fallback.
+- The matrix units' sums are not exact in zero products (MEASURED: a V row whose weight was 0 moved a result by 1 ulp). K18 therefore stages keys past a tile's longest row as zeros, and tiles are sequence rows 16t to 16t + 15 in every chunking: T4 checks that the chunking changes no bit.
+- Prefix reuse. The cache remembers which tokens its prefill-written rows hold. A prompt that starts with them prefills from the longest common prefix rounded down to a 16-row tile, so every row it computes sees the same tiles, keys and chunk starts as a prefill from 0 (rows the decode step wrote are never reused: K3 rounds differently). Before a prompt overwrites rows no snapshot holds, the prefix (128 rows or more) is copied into a snapshot buffer by timed GPU copies (each submission under `HARD_SLICE_MS`; MEASURED 1.7 ms at most for 688 rows); a later prompt restores the snapshot with the longest common prefix. Snapshots settle at half the measured headroom (MemAvailable after `reserve_mb`, and the roomiest heap's VK_EXT_memory_budget left), least recently used first out, and go first under memory pressure. `done` adds `cached_tokens`. `GRANITE_LM_PREFIX=0` turns reuse off (the A/B). T4 `t4_prefix_reuse_changes_no_bit` checks reuse and restored snapshots change no bit against cold runs, with a mutation control (stale rows claimed as the prefix must change the logits).
+
+Equivalence, teacher-forced on llama.cpp's own tokens over 30 copied records (634 steps, MEASURED): top-1 agrees with an fp32 transformers reference on 96.4% of steps; llama.cpp's Q4_K_M agrees with it on 79.2%. Free-running, 2 of 30 descriptions are identical to llama.cpp's; most diverge at the first token, where the reference's distribution is flat.
+
+T8 (MEASURED, 4 interleaved rounds over the same records through the lab's Describer, CPU-s from each run's cgroup):
+
+| backend | CPU-s per record | GPU-s per record | wall s per record |
+|---|---|---|---|
+| spirivia-gpud | 0.16 (0.14 to 0.18) | 6.1 (5.6 to 6.6) | 6.5 |
+| llama.cpp CPU, Q4_K_M, 4 threads | 74.8 (61 to 99) | - | 19.1 |
+
+A model load costs 4 to 5 CPU-s, and the first load ever packs the blob (53 CPU-s). llama.cpp's Vulkan build was not benched: with one graph node per submission its warm-up graph still put 159 ms into one submission (MEASURED with its perf logger), over `HARD_SLICE_MS`.
+
+Quality, blind Ministral-3-14B judge, scores 1 to 5: GPU 4.13, fp32 transformers 4.17, Q4_K_M 4.40. GPU minus fp32 is -0.03 (95% CI -0.17 to 0.07), and 19 of 30 GPU texts equal fp32's.
+
+## VAD
+
+`models/pyannote.rs` runs whisperx's VAD: the pyannote segmentation model (PyanNet, `whisperx/assets/pytorch_model.bin`) over 5 s chunks every 0.5 s, then whisperx's cut (`Binarize` onset 0.500, offset 0.363, 30 s max, `merge_chunks(30)`). The worker answers `vad` with the ASR windows as sample offsets, the ones `liblab.asr.vad_windows` computes on the CPU.
+
+- Device half in f32: the sinc conv runs once over the raw samples (conv is linear, so the chunks' InstanceNorm becomes a per-chunk affine of it, which removes the 10x chunk overlap from the largest layer). Then SincNet's pools and norms (K16), the convs and LSTM input products as K2 GEMMs over strided views (no im2col), the LSTM recurrence (K17, gate rows in registers, 4 sequences per workgroup) and the head.
+- Host half, exact: the class max, pyannote's Hamming overlap-add with numpy 2's float semantics, the crop, `Binarize` and `merge` in whisperx's code order. It is bit-equal to pyannote and whisperx on torch's chunk outputs (tests/vad.rs).
+- The windows equal the CPU path's to the sample on the benched records (T2). The scores are not bit-equal: some chunks are chaotic in the last LSTM layer (torch fp32 itself moves single frames there by up to 1.6 against float64), and T1 bounds the device by torch fp32's own distance from float64.
+
+## Equivalence and determinism
+
+Invariance is built into the kernels, and the tests check it:
+
+- Fixed per-row reduction order, required subgroup size, pinned float controls, own transcendentals, exact-zero padding, keyed random numbers, total beam ordering.
+- A result is bit-identical alone and beside other work, so batch size never changes output (T4). Resume and caches can therefore trust a window's result.
+- `Backend` is a blake3 digest over the crate's source hash, the weights address, precision, decode options and, per pipeline, the SPIR-V hash, specialization constants, subgroup size and the pipeline binaries (the GPU ISA). Callers cannot build one, only receive it. The lab puts its short text into the asr, align, diarize and speaker-id stage keys, so a changed bit-decider re-stales exactly the affected stages.
+- At warm-up the probe battery hashes one fixed input per kernel family. A changed hash under an unchanged `Backend` means the key misses a bit-decider, and the worker refuses to serve.
+
+Test layers in `tests/`: T0 kernel math against the oracle, T1 and T2 per model against reference outputs, T4 alone equals beside, T5 resume and cache, T6 backend stability, T7 hygiene. T3 (adoption) and T8 (verdict against the production path) ran as benches on real records.
+
+## Regenerating test fixtures
+
+Fixtures are not committed (they are 1.1 GB for wav2vec2 alone). Each file carries its generator's CRC-32 and the tests refuse a mismatch, so regenerate after editing a generator. Run from the repo root with the lab venv (`~/familiartools/spirivia-lab/.venv/bin/python -I`, torch 2.8.0+cpu, CPU only, `HF_HUB_OFFLINE=1`), inside `nix develop ~/familiartools/spirivia-lab -c` for libstdc++, one generator at a time, e.g. under `systemd-run --user --scope -p CPUQuota=400% -p MemoryMax=8G --nice=19`. `$I` is `infer/` (crate `spirivia-infer`), `$WAV` the voice-library clips (`spirivia-lab/recordings/instamic/INST_nnn.wav`) converted with `ffmpeg -ac 1 -ar 16000 -c:a pcm_s16le` (bit-identical to whisperx's own load_audio samples). Inputs `INST_030`, `INST_031`, `INST_032`, `INST_038`, `INST_023`, `INST_036`, `INST_057` and `INST_068` are converted that way, and the ASR pickles come from `spirivia-lab/output/INST_nnn/cache/asr.pkl`.
+
+| Fixture | Command (after `python`) | Lands in | Time |
+|---|---|---|---|
+| whisper `golden/golden-{0,3,14}.safetensors` | `$I/fixtures/whisper/gen_whisper.py r068/pcm.f32 r068/windows.json 0,3,14 golden 50267` (pcm.f32 is INST_068 as f32) | `$SPIRIVIA_INFER_FIXTURES` of whisper | 6 min |
+| vad `068.{audio,chunks,chunks64,agg}.f32`, `068.windows.json`, `068.p{0,1,2}.{chunks,agg}.f32`, `068.p{0,1,2}.windows.json` | `$I/tools/pyannote_ref.py $WAV/INST_068.wav 068 $SPIRIVIA_VAD_REF --perturb 3` (needs ffmpeg on PATH; `--perturb 3` writes the `068.p{0,1,2}.*` files `host_half_bit_exact` reads) | `$SPIRIVIA_VAD_REF` | 1.5 min |
+| granite `g00..g05.safetensors` | `$I/tools/granite_ref.py golden $GRANITE_MODEL_DIR $GRANITE_GOLDEN/texts.json $GRANITE_GOLDEN` | `$GRANITE_GOLDEN` | 40 s |
+| nemotron `INST_nnn.{t1,t4,avx2}.safetensors` for 032, 030, 038, 023, 057, 036 | t1: `$I/tools/nemotron_ref.py golden WAV OUT --taps 2 --chunks` (`--taps 0` without `--chunks` for 057, 036), 1 thread; t4: `... golden WAV OUT --threads 4 --taps 0`; avx2: `ATEN_CPU_CAPABILITY=avx2 ... golden WAV OUT --taps 2` | `$SPIRIVIA_INFER_FIXTURES` | 20 s to 5 min each |
+| nemotron `INST_nnn.f64.safetensors` for 032, 030, 038, 023 | `$I/tools/nemotron_f64.py f64 WAV INST_nnn.t1.safetensors OUT` | same | 20 s each |
+| w2v `golden_{s031_2a,s031_2b,s031_2,s030_2}.safetensors` | `$I/tools/wav2vec2_ref.py golden WAV ASR.pkl OUT TAG 2 T0 T1` with (s031_2a: INST_031, 0 1), (s031_2b: INST_031, 3 8), (s031_2: INST_031, 0 0), (s030_2: INST_030, 0 0) | `$SPIRIVIA_INFER_FIXTURES` | 15 to 70 s |
+| w2v `golden_split_*` | the same four with `$I/tools/wav2vec2_split_ref.py` | same | 15 to 100 s |
+| w2v `align_INST_nnn{,.t4}.{json,f32,em.safetensors}` for 031, 032, 038, 030, 023 | `$I/tools/wav2vec2_ref.py align WAV ASR.pkl OUT INST_nnn 1` and `... OUT INST_nnn.t4 4` (the latter with `OMP_NUM_THREADS=4`) | same | 30 s to 3.5 min |
+| parakeet canary WAVs `c05b c08 c30` | cut from the 16 kHz PCM16 INST clips: `c08` = INST_032 from 10 s for 8 s, `c30` = INST_032 from 40 s for 30 s, `c05b` = INST_030 from 20 s for 5.3 s (python `wave`, readframes) | `$SPIRIVIA_PARAKEET_DATA` | instant |
+
+Parakeet goldens (`tools/parakeet_ref.py golden WAV OUT.st`) and NeMo references (`tools/parakeet_nemo.py`, needs a NeMo venv) were not stale; only the WAVs were missing. The nemotron WAV directory (`$SPIRIVIA_NEMOTRON_DATA`) takes the same 16 kHz PCM16 INST clips. Checks: the three canary WAVs match the sha256 recorded in the NeMo JSON outputs.
+
+## What it does not do
+
+- No CPU fallback inside the runtime. The lab's whisperx, torch and ORT paths are the reference and the alternative.
+- No bit identity with CT2 int8. ASR output matches within the CT2 float32 against int8 floor.
+- No identity across devices.
+
+## Open questions
+
+- granite wins 9.5x on indexing, but `spirivia-embed` has no client of the worker yet.
+- Wall time is bounded by GPU time in Whisper's encoder attention (scalar kernel).
+- Compositor frame pacing on hour-long records is not measured.
