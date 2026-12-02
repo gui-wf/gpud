@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["infer", "client"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Guilherme Fontes"]
+license = "AGPL-3.0-or-later"
+
+# Same versions as spirivia's root Cargo.toml, which stays canonical until the cut-over.
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+spirivia-infer-client = { path = "client" }

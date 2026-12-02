@@ -27,7 +27,6 @@ name = "spirivia-infer"
 path = "src/bin/infer.rs"
 
 [dev-dependencies]
-spirivia-library.workspace = true
 toml.workspace = true
 
 [[bin]]

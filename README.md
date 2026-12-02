@@ -1,0 +1,99 @@
+# gpud
+
+A local inference daemon on Vulkan. One process owns the GPU behind a private Unix socket, and every
+local program that needs a model (speech recognition, alignment, diarization, speaker and text embeddings,
+voice activity, text generation) asks it over that socket instead of loading its own copy.
+
+The runtime is written from scratch in Rust on [ash](https://github.com/ash-rs/ash): GLSL compute kernels
+compiled at build time, static programs per model, and a `Backend` stamp on every result that names the
+exact runtime, kernels and device that produced its bits.
+
+## Status: a mirror of spirivia
+
+This repository is a read-only mirror of `crates/spirivia-infer` and `crates/spirivia-infer-client` from
+spirivia, a local speech service for Linux, with their history. spirivia is canonical until a single
+cut-over, after which development moves here.
+
+Until then, gpud accepts no independent changes to the engine: pull requests here are not merged. Open an
+issue instead and the change is made in spirivia, then mirrored.
+
+## How it behaves
+
+- **Socket activated.** systemd holds the socket (`LISTEN_FDS`) and starts the daemon on the first
+  connection. Without systemd it binds the socket itself, by default `$XDG_RUNTIME_DIR/spirivia/gpu.sock`
+  (override with `SPIRIVIA_GPU_SOCKET` or the `socket` config key).
+- **Lazy load.** A model is loaded on its first request, after the daemon checks free memory
+  (`MemAvailable`, memory PSI and `VK_EXT_memory_budget`). A load that does not fit evicts idle models,
+  least recently used first, or answers `busy` with `retry_after_s`.
+- **Idle unload.** A model unused for `idle_s` (default 300) is unloaded. With nothing loaded and no
+  connection for `exit_s`, the process exits and the next connection starts it again.
+- **One device thread.** Every model has its own queue, served round robin one unit at a time, so cancel
+  and pause take effect between units.
+
+## Protocol
+
+Every frame is `u32 LE json length, u32 LE binary length, JSON, binary`. The binary part carries f32 LE
+audio (16 kHz mono) on requests and f32 LE vectors on embedding replies. A connection opens with
+`{"op": "hello", "version": 1}`; another version is refused.
+
+Operations: `transcribe`, `align`, `diarize`, `embed_speakers`, `embed_text`, `vad`, `generate`, `status`,
+`cancel`, `pause`, `resume`. A work request is answered by `part` frames, then one `done` frame with the
+`Backend` stamp and the request's cost (`cpu_s`, `gpu_s`), or one `error` frame (`busy`, `paused`,
+`device_lost`, `cancelled`, `input`).
+
+A `generate` request takes either `prompt` or chat `messages`, never both:
+
+```json
+{"op": "generate", "job": "notes-1", "model": "granite-4.2-3b",
+ "messages": [{"role": "user", "content": "Summarise this note."}],
+ "max_tokens": 512, "temperature": 0.7, "top_p": 0.9, "top_k": 40, "seed": 7, "stop": ["\n\n"]}
+```
+
+Its `done` frame carries `text`, `finish_reason`, `tokens` and `prompt_tokens`.
+
+`client/` (crate `spirivia-infer-client`) holds the frame format, the request and reply types and a
+blocking client. It has no Vulkan dependency.
+
+## Build and run
+
+With Nix:
+
+```sh
+nix build .#gpud           # bin/spirivia-gpud and bin/spirivia-infer
+nix build .#client         # the client library
+nix flake check            # build, client clippy, host-only tests (no GPU)
+nix develop                # cargo, glslang, spirv-tools, Vulkan loader and validation layers
+```
+
+Without Nix you need a Rust toolchain, `glslangValidator` (or `GLSLANG` pointing at it), `spirv-val`
+and a Vulkan 1.3 driver.
+
+Run the daemon:
+
+```sh
+spirivia-gpud --config gpud.json
+```
+
+The config is JSON. Model paths go under `models` (for example `whisper_dir`, `granite_dir`,
+`granite_lm_dir`); the other keys include `socket`, `idle_s`, `exit_s`, `reserve_mb`, `psi_limit`,
+`max_queue` and `cache_dir`. A systemd user socket and service pair looks like this:
+
+```ini
+# gpud.socket
+[Socket]
+ListenStream=%t/spirivia/gpu.sock
+SocketMode=0600
+DirectoryMode=0700
+
+# gpud.service
+[Service]
+ExecStart=/path/to/spirivia-gpud --config /path/to/gpud.json
+Restart=on-failure
+```
+
+Tests that touch a GPU or need model weights are `#[ignore]` or read their fixtures from environment
+variables; see `infer/tests/`.
+
+## Licence
+
+AGPL-3.0-or-later. See [LICENSE](LICENSE).
