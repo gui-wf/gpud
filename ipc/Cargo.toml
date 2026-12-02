@@ -1,0 +1,14 @@
+[package]
+name = "spirivia-ipc"
+description = "Local sockets between Spirivia's processes (jobs service, GPU worker, control socket): Unix sockets and Windows named pipes through interprocess, with a lock-owned name and systemd socket activation."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+spirivia-paths = { workspace = true }
+interprocess = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

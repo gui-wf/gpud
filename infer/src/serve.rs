@@ -35,7 +35,7 @@ use crate::vk::{Device, DeviceOptions};
 use crate::{blob, probe, Error};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::os::unix::net::{UnixListener, UnixStream};
+use spirivia_ipc::{LocalListener, LocalStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -1165,7 +1165,7 @@ fn serve_refusal(rx: &Receiver<Msg>) -> i32 {
 
 static REQ: AtomicU64 = AtomicU64::new(1);
 
-fn handle(mut s: UnixStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> std::io::Result<()> {
+fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> std::io::Result<()> {
     let (hello, _) = read_frame(&mut s)?;
     if hello["op"] != "hello" || hello["version"].as_u64() != Some(PROTOCOL) {
         write_frame(&mut s, &json!({"type": "error", "kind": "input", "message": format!("protocol version {PROTOCOL} required")}), &[])?;
@@ -1251,29 +1251,13 @@ pub fn plans() -> Value {
         RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name(), VAD: pyannote::PRECISION, GRANITE_LM: granite_lm::PRECISION})
 }
 
-/// The socket systemd passed (LISTEN_PID/LISTEN_FDS, fd 3), if any.
-fn activated() -> Option<UnixListener> {
-    use std::os::fd::FromRawFd;
-    let pid: u32 = std::env::var("LISTEN_PID").ok()?.parse().ok()?;
-    let n: u32 = std::env::var("LISTEN_FDS").ok()?.parse().ok()?;
-    if pid != std::process::id() || n < 1 { return None; }
-    Some(unsafe { UnixListener::from_raw_fd(3) })
-}
-
 /// Serve until idle exit; the process exit code (0 idle, 75 device lost, 3 refused).
+///
+/// The one launch rule: the socket systemd passed (LISTEN_FDS), else bound here at `cfg.socket`
+/// (whoever started this process, jobsd or a person, found nobody answering there). A second worker
+/// on the same socket is refused before it touches the device.
 pub fn serve(cfg: ServeConfig) -> Result<i32, Error> {
-    let listener = match activated() {
-        Some(l) => l,
-        None => {
-            if let Some(d) = cfg.socket.parent() {
-                std::fs::create_dir_all(d)?;
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
-            }
-            let _ = std::fs::remove_file(&cfg.socket);
-            UnixListener::bind(&cfg.socket)?
-        }
-    };
+    let listener = LocalListener::activated_or_bind(&cfg.socket)?;
     let shared = Arc::new(Mutex::new(Shared::default()));
     let (tx, rx) = channel();
     let conns = Arc::new(AtomicUsize::new(0));

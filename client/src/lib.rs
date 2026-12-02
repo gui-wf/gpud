@@ -7,7 +7,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
-use spirivia_paths::platform::UnixStream;
+use spirivia_ipc::LocalStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -52,11 +52,11 @@ pub fn read_frame(r: &mut impl Read) -> std::io::Result<(Value, Vec<u8>)> {
 pub fn f32s(b: &[u8]) -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
 pub fn f32_bytes(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
 
-/// $SPIRIVIA_GPU_SOCKET, else $XDG_RUNTIME_DIR/spirivia/gpu.sock (the Nix module's socket unit, which
-/// starts the worker on the first connection).
+/// $SPIRIVIA_GPU_SOCKET, else `<app runtime dir>/gpu.sock` ($XDG_RUNTIME_DIR/spirivia/gpu.sock, the
+/// Nix module's socket unit, which starts the worker on the first connection).
 pub fn default_socket() -> PathBuf {
     if let Some(p) = std::env::var_os("SPIRIVIA_GPU_SOCKET") { return PathBuf::from(p); }
-    spirivia_paths::paths::runtime_dir().join("spirivia/gpu.sock")
+    spirivia_paths::paths::app_runtime_dir().join("gpu.sock")
 }
 
 // ------------------------------------------------------------------------------------ shared types
@@ -237,7 +237,7 @@ impl From<std::io::Error> for Error { fn from(e: std::io::Error) -> Self { Error
 
 /// One connection to the worker. Requests on a connection are answered in order; a request that is
 /// running when the connection closes is dropped by the worker.
-pub struct Client { s: UnixStream }
+pub struct Client { s: LocalStream }
 
 impl Client {
     /// `default_socket()`.
@@ -248,7 +248,7 @@ impl Client {
     /// `connect` with a read timeout already in force for the hello, so a caller that must not block
     /// (a service polling the worker) is bounded even when the connection starts the worker.
     pub fn connect_timeout(p: &Path, t: Option<Duration>) -> Result<Client, Error> {
-        let mut s = UnixStream::connect(p)?;
+        let mut s = LocalStream::connect(p)?;
         s.set_read_timeout(t)?;
         write_frame(&mut s, &json!({"op": "hello", "version": PROTOCOL}), &[])?;
         let (h, _) = read_frame(&mut s)?;

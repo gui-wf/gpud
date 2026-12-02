@@ -7,5 +7,6 @@ description = "Client of spirivia-gpud: the wire protocol's frames and types, an
 
 [dependencies]
 spirivia-paths = { workspace = true }
+spirivia-ipc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

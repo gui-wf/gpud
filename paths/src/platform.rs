@@ -1,53 +1,6 @@
 //! Platform services that only some targets have, behind one name each so
 //! the callers compile everywhere and fail in words where the service is
-//! missing. Each item here is a seam a later step replaces (the local-socket
-//! transport of plan step 7 retires `UnixStream`).
-
-/// The GPU worker and jobs sockets. On Unix this is std's `UnixStream`.
-#[cfg(unix)]
-pub use std::os::unix::net::UnixStream;
-
-/// Off Unix std has no Unix-domain stream: every connect fails with
-/// [`unsupported`], so nothing of this type is ever constructed.
-#[cfg(not(unix))]
-#[derive(Debug)]
-pub enum UnixStream {}
-
-#[cfg(not(unix))]
-impl UnixStream {
-    pub fn connect<P: AsRef<std::path::Path>>(_path: P) -> std::io::Result<UnixStream> {
-        Err(unsupported("Unix-domain sockets (the GPU worker and jobs transport)"))
-    }
-    pub fn try_clone(&self) -> std::io::Result<UnixStream> {
-        match *self {}
-    }
-    pub fn set_read_timeout(&self, _d: Option<std::time::Duration>) -> std::io::Result<()> {
-        match *self {}
-    }
-    pub fn set_write_timeout(&self, _d: Option<std::time::Duration>) -> std::io::Result<()> {
-        match *self {}
-    }
-    pub fn shutdown(&self, _how: std::net::Shutdown) -> std::io::Result<()> {
-        match *self {}
-    }
-}
-
-#[cfg(not(unix))]
-impl std::io::Read for UnixStream {
-    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-        match *self {}
-    }
-}
-
-#[cfg(not(unix))]
-impl std::io::Write for UnixStream {
-    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-        match *self {}
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        match *self {}
-    }
-}
+//! missing. Local sockets are `spirivia-ipc`, on every platform.
 
 /// The error a missing platform service returns: kind `Unsupported`, and a
 /// message naming the service and saying it is this platform, not a fault.
