@@ -1,5 +1,5 @@
 {
-  description = "gpud - a socket-activated local inference daemon on Vulkan (mirror of spirivia's spirivia-infer)";
+  description = "gpud - a socket-activated local inference daemon on Vulkan";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -82,8 +82,8 @@
 
         checks = {
           inherit gpud client;
-          # The client only, warnings allowed: the engine has deny-level clippy
-          # findings, and both are fixed in spirivia while this repository is a mirror.
+          # The client only, warnings allowed: the engine still has deny-level
+          # clippy findings.
           clippy-client = craneLib.cargoClippy (
             commonArgs
             // {

@@ -8,14 +8,13 @@ The runtime is written from scratch in Rust on [ash](https://github.com/ash-rs/a
 compiled at build time, static programs per model, and a `Backend` stamp on every result that names the
 exact runtime, kernels and device that produced its bits.
 
-## Status: a mirror of spirivia
+## History
 
-This repository is a read-only mirror of `crates/spirivia-infer` and `crates/spirivia-infer-client` from
-spirivia, a local speech service for Linux, with their history. spirivia is canonical until a single
-cut-over, after which development moves here.
-
-Until then, gpud takes no independent changes to the engine: pull requests here are not merged. Changes
-to the engine go to spirivia as pull requests, and land here when spirivia master is mirrored.
+The engine grew inside spirivia, a local speech service for Linux, as `crates/spirivia-infer` and
+`crates/spirivia-infer-client`; this repository carries their history and is now where they are developed.
+spirivia consumes gpud as a flake input (`packages.gpud`) and the client as a git crate dependency.
+`paths/` (crate `spirivia-paths`) is the small std-and-dirs resolver for runtime, state and cache
+directories that both crates use.
 
 ## How it behaves
 
