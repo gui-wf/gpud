@@ -243,8 +243,13 @@ impl Client {
     /// `default_socket()`.
     pub fn connect_default() -> Result<Client, Error> { Client::connect(&default_socket()) }
 
-    pub fn connect(p: &Path) -> Result<Client, Error> {
+    pub fn connect(p: &Path) -> Result<Client, Error> { Client::connect_timeout(p, None) }
+
+    /// `connect` with a read timeout already in force for the hello, so a caller that must not block
+    /// (a service polling the worker) is bounded even when the connection starts the worker.
+    pub fn connect_timeout(p: &Path, t: Option<Duration>) -> Result<Client, Error> {
         let mut s = UnixStream::connect(p)?;
+        s.set_read_timeout(t)?;
         write_frame(&mut s, &json!({"op": "hello", "version": PROTOCOL}), &[])?;
         let (h, _) = read_frame(&mut s)?;
         if h["type"] != "hello" { return Err(Error::Worker(Fail::from_json(&h))); }
