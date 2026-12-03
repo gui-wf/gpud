@@ -211,6 +211,24 @@ pub fn mem_available_mb(meminfo: &Path) -> Option<u64> {
     Some(l.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024)
 }
 
+/// MemTotal in MiB.
+pub fn mem_total_mb(meminfo: &Path) -> Option<u64> {
+    let s = std::fs::read_to_string(meminfo).ok()?;
+    let l = s.lines().find(|l| l.starts_with("MemTotal:"))?;
+    Some(l.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024)
+}
+
+/// Whether a model of `need_mb` may load now: it fits (headroom past the reserve, memory PSI at or
+/// under the limit), it waits (busy: the computer is short now), or it never fits (more than the
+/// whole machine's memory past the reserve: waiting cannot help, so it is the request's error).
+#[derive(Debug, PartialEq)]
+pub enum Headroom { Fits, Wait, Never }
+
+pub fn headroom(need_mb: u64, avail_mb: u64, total_mb: u64, reserve_mb: u64, psi: f64, psi_limit: f64) -> Headroom {
+    if need_mb.saturating_add(reserve_mb) > total_mb { return Headroom::Never; }
+    if avail_mb.saturating_sub(reserve_mb) >= need_mb && psi <= psi_limit { Headroom::Fits } else { Headroom::Wait }
+}
+
 /// Memory PSI `some avg10` (percent of time some task stalled on memory over 10 s).
 pub fn psi_some_avg10(psi: &Path) -> Option<f64> {
     let s = std::fs::read_to_string(psi).ok()?;
@@ -577,10 +595,15 @@ impl DeviceState {
         self.last_use.insert(model.to_string(), Instant::now());
         if self.loaded.contains_key(model) { return Ok(()); }
         let need_mb = load_estimate_mb(&self.cfg, model);
+        let total = mem_total_mb(&self.cfg.meminfo).unwrap_or(u64::MAX);
         loop {
             let avail = mem_available_mb(&self.cfg.meminfo).unwrap_or(u64::MAX);
             let psi = psi_some_avg10(&self.cfg.psi).unwrap_or(0.0);
-            if avail.saturating_sub(self.cfg.reserve_mb) >= need_mb && psi <= self.cfg.psi_limit { break; }
+            match headroom(need_mb, avail, total, self.cfg.reserve_mb, psi, self.cfg.psi_limit) {
+                Headroom::Fits => break,
+                Headroom::Never => return Err(Fail::Input(format!("{model} needs about {need_mb} MiB; this computer has {total} MiB (reserve {} MiB)", self.cfg.reserve_mb))),
+                Headroom::Wait => {}
+            }
             // evict the least recently used model with no queued or live work
             let idle: Vec<String> = self.loaded.keys().filter(|m| !self.busy(m)).cloned().collect();
             let Some(victim) = idle.into_iter().min_by_key(|m| self.last_use.get(m).copied().unwrap_or_else(Instant::now)) else {
@@ -1281,6 +1304,24 @@ pub fn serve(cfg: ServeConfig) -> Result<i32, Error> {
     }
     let code = device_thread(cfg, shared, rx, conns, last_conn, t0);
     Ok(code)
+}
+
+#[cfg(test)]
+mod memory_gate {
+    use super::*;
+
+    /// The gate is unchanged where waiting can help; only a model larger than the whole machine
+    /// (past the reserve) is refused outright instead of answered busy forever.
+    #[test]
+    fn waits_while_short_refuses_what_never_fits() {
+        // MiB: need, available, total, reserve, PSI, limit
+        assert_eq!(headroom(1500, 20000, 63000, 1024, 3.0, 10.0), Headroom::Fits);
+        assert_eq!(headroom(1500, 20000, 63000, 1024, 23.2, 10.0), Headroom::Wait, "PSI over the limit waits");
+        assert_eq!(headroom(1500, 2000, 63000, 1024, 0.0, 10.0), Headroom::Wait, "short of headroom waits");
+        assert_eq!(headroom(1500, 2524, 63000, 1024, 10.0, 10.0), Headroom::Fits, "at the bounds");
+        assert_eq!(headroom(63000, 63000, 63000, 1024, 0.0, 10.0), Headroom::Never);
+        assert_eq!(headroom(1500, u64::MAX, u64::MAX, 1024, 0.0, 10.0), Headroom::Fits, "no meminfo: no refusal");
+    }
 }
 
 #[cfg(test)]
