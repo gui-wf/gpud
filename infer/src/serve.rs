@@ -342,7 +342,9 @@ fn parse_work(j: &Value, bin: &[u8]) -> Result<Work, String> {
                 (None, Some(p)) => GenInput::Prompt(p),
                 _ => unreachable!("validate: exactly one of messages or prompt"),
             };
-            let sampling = granite_lm::Sampling { temperature: g.temperature, top_k: g.top_k as usize, top_p: g.top_p, seed: g.seed, stop: g.stop };
+            // compiled here, on the connection thread: a refused keyword is an `input` error before queueing
+            let schema = g.schema.as_ref().map(|s| crate::json_schema::Grammar::compile(s).map(Arc::new)).transpose().map_err(|e| format!("schema: {e}"))?;
+            let sampling = granite_lm::Sampling { temperature: g.temperature, top_k: g.top_k as usize, top_p: g.top_p, seed: g.seed, stop: g.stop, schema };
             Ok(Work::Generate { input, max_new: g.max_tokens as usize, sampling })
         }
         other => Err(format!("unknown op {other}")),
@@ -1056,12 +1058,18 @@ impl DeviceState {
         let Some((req, run)) = self.lm_run.as_mut() else { return Ok(()) };
         if self.reqs.get(req).is_some_and(|r| self.paused.contains(&r.job)) { return Ok(()); }
         let Some(Loaded::GraniteLm(m)) = self.loaded.get_mut(GRANITE_LM) else { return Ok(()) };
-        m.step(&mut self.dev, run)?;
+        match m.step(&mut self.dev, run) {
+            Ok(()) => {}
+            // the schema has no continuation from here: this request fails, the device is fine
+            Err(Error::Input(e)) => { let req = *req; self.fail_req(req, Fail::Input(e)); return Ok(()); }
+            Err(e) => return Err(e),
+        }
         if !run.done { return Ok(()); }
         let (req, run) = self.lm_run.take().unwrap();
         let text = m.text(&run);
         let cost = Cost { cpu_s: run.cost.cpu_s, gpu_s: run.cost.gpu_s };
-        if let Some(q) = self.reqs.get_mut(&req) { q.extra = serde_json::to_value(Generated { text, finish_reason: run.finish.name().into(), tokens: run.tokens, prompt_tokens: run.prompt.len(), cached_tokens: run.reused }).unwrap_or(Value::Null); }
+        let constrained = run.sampling.schema.is_some();
+        if let Some(q) = self.reqs.get_mut(&req) { q.extra = serde_json::to_value(Generated { text, finish_reason: run.finish.name().into(), tokens: run.tokens, prompt_tokens: run.prompt.len(), cached_tokens: run.reused, constrained }).unwrap_or(Value::Null); }
         self.part(req, cost, None);
         Ok(())
     }

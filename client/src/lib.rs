@@ -134,6 +134,12 @@ fn stop_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
 /// temperature) within `top_k` (0: all) and `top_p`, with draws keyed by `seed`, so the same request
 /// gives the same text. Generation ends at the model's end token, at the first `stop` string (cut
 /// from the text) or after `max_tokens`.
+///
+/// `schema` (a JSON Schema) constrains the output: every token is chosen only among those that keep
+/// the text a prefix of a JSON value the schema accepts, so a `stop` finish is a complete, valid value
+/// (a `length` finish is a valid prefix). The worker refuses, as an `input` error, a schema keyword it
+/// cannot enforce (combinators, `$ref`, bounds on non-integers, ...); see `json_schema` in the worker.
+/// Without `schema` nothing changes: the same request gives the same bits as before the field existed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GenerateRequest {
     pub model: String,
@@ -153,12 +159,14 @@ pub struct GenerateRequest {
     pub seed: u64,
     #[serde(default, deserialize_with = "stop_list")]
     pub stop: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<serde_json::Value>,
 }
 
 impl GenerateRequest {
     /// Greedy chat generation of at most 256 tokens.
     pub fn chat(model: &str, messages: Vec<Message>) -> GenerateRequest {
-        GenerateRequest { model: model.into(), messages: Some(messages), prompt: None, max_tokens: d_max_tokens(), temperature: 0.0, top_k: 0, top_p: 1.0, seed: 0, stop: Vec::new() }
+        GenerateRequest { model: model.into(), messages: Some(messages), prompt: None, max_tokens: d_max_tokens(), temperature: 0.0, top_k: 0, top_p: 1.0, seed: 0, stop: Vec::new(), schema: None }
     }
     /// Greedy generation after a raw prompt.
     pub fn raw(model: &str, prompt: &str) -> GenerateRequest {
@@ -178,6 +186,10 @@ impl GenerateRequest {
         if self.max_tokens == 0 || self.max_tokens > GENERATE_MAX_TOKENS { return Err(format!("max_tokens: 1..={GENERATE_MAX_TOKENS}")); }
         if !(0.0..=10.0).contains(&self.temperature) { return Err("temperature: 0..=10".into()); }
         if !(self.top_p > 0.0 && self.top_p <= 1.0) { return Err("top_p: in (0, 1]".into()); }
+        if let Some(s) = &self.schema {
+            if !(s.is_object() || s.is_boolean()) { return Err("schema: a JSON Schema (an object or a boolean)".into()); }
+            if !self.stop.is_empty() { return Err("schema: the schema decides the end; give no stop strings".into()); }
+        }
         Ok(())
     }
 }
@@ -193,6 +205,9 @@ pub struct Generated {
     /// Prompt tokens served from the worker's cache (a previous request's prefill), not computed again.
     #[serde(default)]
     pub cached_tokens: usize,
+    /// The output was constrained by the request's schema (absent on replies to requests without one).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub constrained: bool,
 }
 
 /// `generate`'s `done` frame as the client reads it.
@@ -279,7 +294,10 @@ impl Client {
         j["op"] = json!("generate");
         j["job"] = json!(job);
         let (d, _) = self.call(j, &[])?;
-        serde_json::from_value(d).map_err(|e| Error::Protocol(format!("generate reply: {e}")))
+        let r: GenerateReply = serde_json::from_value(d).map_err(|e| Error::Protocol(format!("generate reply: {e}")))?;
+        // a worker that predates `schema` ignores the field: its text was never constrained
+        if req.schema.is_some() && !r.out.constrained { return Err(Error::Protocol("generate: the worker ignored the schema (it predates constrained decoding)".into())); }
+        Ok(r)
     }
 
     /// Text embeddings (granite), each L2-normalised; plus the Backend stamp and the request's cost.
