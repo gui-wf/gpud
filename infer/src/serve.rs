@@ -107,7 +107,8 @@ pub struct ServeConfig {
     pub exit_s: u64,
     /// RAM kept free for the desktop and the jobs beyond what the worker may take.
     pub reserve_mb: u64,
-    /// Memory PSI `some avg10` above this evicts idle models and shrinks batches to 1.
+    /// Memory PSI `some avg10` above this (the max over `psi`) evicts idle models, shrinks batches
+    /// to 1 and makes loads wait.
     pub psi_limit: f64,
     /// Queued work items per model before new requests are answered busy.
     pub max_queue: usize,
@@ -116,7 +117,11 @@ pub struct ServeConfig {
     /// Nemotron files diarized side by side.
     pub diarize_slots: u32,
     pub meminfo: PathBuf,
-    pub psi: PathBuf,
+    /// Pressure files that stand for the human: empty means the user manager's app.slice and
+    /// session.slice (`human_psi`), so neighbours throttling against their own MemoryHigh/MemoryMax
+    /// (agents.slice, build slices) do not make gpud yield. Files that do not exist are dropped;
+    /// with none left the system-wide /proc/pressure/memory is used.
+    pub psi: Vec<PathBuf>,
 }
 
 impl Default for ServeConfig {
@@ -135,7 +140,7 @@ impl Default for ServeConfig {
             validation: false,
             diarize_slots: 1,
             meminfo: "/proc/meminfo".into(),
-            psi: "/proc/pressure/memory".into(),
+            psi: Vec::new(),
         }
     }
 }
@@ -185,7 +190,14 @@ impl ServeConfig {
         if let Some(x) = v.get("validation").and_then(Value::as_bool) { c.validation = x; }
         if let Some(x) = v.get("diarize_slots").and_then(Value::as_u64) { c.diarize_slots = (x as u32).max(1); }
         if let Some(x) = p("meminfo") { c.meminfo = x; }
-        if let Some(x) = p("psi") { c.psi = x; }
+        match v.get("psi") {
+            Some(Value::String(s)) => c.psi = vec![expand(s)],
+            Some(Value::Array(a)) => {
+                c.psi = a.iter().map(|x| x.as_str().map(expand).ok_or_else(|| Error::Input("psi: a path or a list of paths".into()))).collect::<Result<_, _>>()?;
+            }
+            Some(Value::Null) | None => {}
+            Some(_) => return Err(Error::Input("psi: a path or a list of paths".into())),
+        }
         c.models = ModelPaths {
             whisper_dir: mp("whisper_dir"), w2v_checkpoint: mp("w2v_checkpoint"), w2v_vocab: mp("w2v_vocab"),
             resnet_onnx: mp("resnet_onnx"), nemotron_checkpoint: mp("nemotron_checkpoint"), parakeet_checkpoint: mp("parakeet_checkpoint"),
@@ -234,6 +246,56 @@ pub fn psi_some_avg10(psi: &Path) -> Option<f64> {
     let s = std::fs::read_to_string(psi).ok()?;
     let l = s.lines().find(|l| l.starts_with("some "))?;
     l.split_whitespace().find_map(|f| f.strip_prefix("avg10="))?.parse().ok()
+}
+
+pub const SYSTEM_PSI: &str = "/proc/pressure/memory";
+
+/// The user manager's cgroup (`/user.slice/user-1000.slice/user@1000.service`) from a
+/// /proc/self/cgroup (v2 `0::` line), else from the uid.
+fn user_manager_cgroup(self_cgroup: &str, uid: u32) -> String {
+    let own = self_cgroup.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("");
+    let mut acc = String::new();
+    for seg in own.split('/').filter(|s| !s.is_empty()) {
+        acc.push('/');
+        acc.push_str(seg);
+        if seg.starts_with("user@") && seg.ends_with(".service") { return acc; }
+    }
+    format!("/user.slice/user-{uid}.slice/user@{uid}.service")
+}
+
+/// The pressure files gpud yields to: the configured ones, else the human's app.slice and
+/// session.slice under `cgroup_root`; those that exist, else the system-wide file.
+pub fn resolve_psi(configured: &[PathBuf], cgroup_root: &Path, self_cgroup: &str, uid: u32) -> Vec<PathBuf> {
+    let wanted: Vec<PathBuf> = if configured.is_empty() {
+        let um = user_manager_cgroup(self_cgroup, uid);
+        let base = cgroup_root.join(um.trim_start_matches('/'));
+        ["app.slice", "session.slice"].iter().map(|s| base.join(s).join("memory.pressure")).collect()
+    } else { configured.to_vec() };
+    let have: Vec<PathBuf> = wanted.into_iter().filter(|p| p.exists()).collect();
+    if have.is_empty() { vec![PathBuf::from(SYSTEM_PSI)] } else { have }
+}
+
+/// Who a pressure file stands for, in the words of a busy reason.
+pub fn psi_label(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if s == SYSTEM_PSI { return "the whole system".into(); }
+    match p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()) {
+        Some("app.slice") => "your apps".into(),
+        Some("session.slice") => "your session".into(),
+        Some(n) => n.to_string(),
+        None => s.into_owned(),
+    }
+}
+
+/// The highest `some avg10` over `files` and the file it came from; 0 and no source when none reads.
+pub fn psi_max<'a>(files: &'a [PathBuf]) -> (f64, Option<&'a Path>) {
+    files.iter().filter_map(|p| psi_some_avg10(p).map(|v| (v, p.as_path())))
+        .fold((0.0, None), |a, (v, p)| if a.1.is_none() || v > a.0 { (v, Some(p)) } else { a })
+}
+
+/// "memory PSI 23.2 in your apps".
+pub fn psi_reason(v: f64, src: Option<&Path>) -> String {
+    match src { Some(p) => format!("memory PSI {v:.1} in {}", psi_label(p)), None => format!("memory PSI {v:.1}") }
 }
 
 // ------------------------------------------------------------------------------------ domain types
@@ -598,7 +660,7 @@ impl DeviceState {
         let total = mem_total_mb(&self.cfg.meminfo).unwrap_or(u64::MAX);
         loop {
             let avail = mem_available_mb(&self.cfg.meminfo).unwrap_or(u64::MAX);
-            let psi = psi_some_avg10(&self.cfg.psi).unwrap_or(0.0);
+            let (psi, src) = psi_max(&self.cfg.psi);
             match headroom(need_mb, avail, total, self.cfg.reserve_mb, psi, self.cfg.psi_limit) {
                 Headroom::Fits => break,
                 Headroom::Never => return Err(Fail::Input(format!("{model} needs about {need_mb} MiB; this computer has {total} MiB (reserve {} MiB)", self.cfg.reserve_mb))),
@@ -607,7 +669,7 @@ impl DeviceState {
             // evict the least recently used model with no queued or live work
             let idle: Vec<String> = self.loaded.keys().filter(|m| !self.busy(m)).cloned().collect();
             let Some(victim) = idle.into_iter().min_by_key(|m| self.last_use.get(m).copied().unwrap_or_else(Instant::now)) else {
-                return Err(Fail::Busy { retry_after_s: 30, why: format!("{model} needs about {need_mb} MiB; {avail} MiB available (reserve {} MiB), memory PSI {psi:.1}", self.cfg.reserve_mb) });
+                return Err(Fail::Busy { retry_after_s: 30, why: format!("{model} needs about {need_mb} MiB; {avail} MiB available (reserve {} MiB), {}", self.cfg.reserve_mb, psi_reason(psi, src)) });
             };
             self.unload(&victim);
         }
@@ -679,7 +741,7 @@ impl DeviceState {
     /// Batch size that fits what is free now (bits do not depend on it).
     fn batch(&self, per_slot_mb: u64, max: u32) -> u32 {
         let avail = mem_available_mb(&self.cfg.meminfo).unwrap_or(u64::MAX).saturating_sub(self.cfg.reserve_mb);
-        if psi_some_avg10(&self.cfg.psi).unwrap_or(0.0) > self.cfg.psi_limit { return 1; }
+        if psi_max(&self.cfg.psi).0 > self.cfg.psi_limit { return 1; }
         let mut b = max;
         while b > 1 && b as u64 * per_slot_mb > avail { b /= 2; }
         b.max(1)
@@ -1069,7 +1131,7 @@ impl DeviceState {
     /// Idle eviction (time and pressure).
     fn housekeeping(&mut self) {
         let now = Instant::now();
-        let psi = psi_some_avg10(&self.cfg.psi).unwrap_or(0.0);
+        let psi = psi_max(&self.cfg.psi).0;
         let avail = mem_available_mb(&self.cfg.meminfo).unwrap_or(u64::MAX);
         let models: Vec<String> = self.loaded.keys().cloned().collect();
         if psi > self.cfg.psi_limit || avail < self.cfg.reserve_mb {
@@ -1279,7 +1341,11 @@ pub fn plans() -> Value {
 /// The one launch rule: the socket systemd passed (LISTEN_FDS), else bound here at `cfg.socket`
 /// (whoever started this process, jobsd or a person, found nobody answering there). A second worker
 /// on the same socket is refused before it touches the device.
-pub fn serve(cfg: ServeConfig) -> Result<i32, Error> {
+pub fn serve(mut cfg: ServeConfig) -> Result<i32, Error> {
+    let self_cg = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    cfg.psi = resolve_psi(&cfg.psi, Path::new("/sys/fs/cgroup"), &self_cg, unsafe { libc::getuid() });
+    let names: Vec<String> = cfg.psi.iter().map(|p| format!("{} ({})", p.display(), psi_label(p))).collect();
+    eprintln!("spirivia-gpud: memory pressure from {}", names.join(", "));
     let listener = LocalListener::activated_or_bind(&cfg.socket)?;
     let shared = Arc::new(Mutex::new(Shared::default()));
     let (tx, rx) = channel();
@@ -1321,6 +1387,73 @@ mod memory_gate {
         assert_eq!(headroom(1500, 2524, 63000, 1024, 10.0, 10.0), Headroom::Fits, "at the bounds");
         assert_eq!(headroom(63000, 63000, 63000, 1024, 0.0, 10.0), Headroom::Never);
         assert_eq!(headroom(1500, u64::MAX, u64::MAX, 1024, 0.0, 10.0), Headroom::Fits, "no meminfo: no refusal");
+    }
+
+    const UM: &str = "user.slice/user-1000.slice/user@1000.service";
+    const SELF_CG: &str = "0::/user.slice/user-1000.slice/user@1000.service/spirivia.slice/spirivia-gpud.service\n";
+
+    fn pressure(root: &Path, slice: &str, avg10: f64) {
+        let d = root.join(UM).join(slice);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("memory.pressure"), format!("some avg10={avg10:.2} avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")).unwrap();
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gpud-psi-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// The gate yields to the human's slices, not to neighbours throttling against their own caps.
+    #[test]
+    fn agents_pressure_does_not_block_app_pressure_does() {
+        let root = tmp("human");
+        pressure(&root, "agents.slice", 22.0);
+        pressure(&root, "app.slice", 0.0);
+        pressure(&root, "session.slice", 0.0);
+        let files = resolve_psi(&[], &root, SELF_CG, 1000);
+        assert_eq!(files, vec![root.join(UM).join("app.slice/memory.pressure"), root.join(UM).join("session.slice/memory.pressure")]);
+        let (psi, _) = psi_max(&files);
+        assert_eq!(headroom(1500, 20000, 63000, 1024, psi, 10.0), Headroom::Fits, "agents.slice at 22 does not block");
+        pressure(&root, "app.slice", 23.2);
+        let (psi, src) = psi_max(&files);
+        assert_eq!(headroom(1500, 20000, 63000, 1024, psi, 10.0), Headroom::Wait, "app.slice at 23.2 blocks");
+        assert_eq!(psi_reason(psi, src), "memory PSI 23.2 in your apps");
+        // uid fallback when gpud runs outside the user manager
+        assert_eq!(resolve_psi(&[], &root, "0::/system.slice/x.service\n", 1000), files);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn missing_slice_files_fall_back_to_the_system() {
+        let root = tmp("missing");
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(resolve_psi(&[], &root, SELF_CG, 1000), vec![PathBuf::from(SYSTEM_PSI)]);
+        assert_eq!(resolve_psi(&[root.join("nope")], &root, SELF_CG, 1000), vec![PathBuf::from(SYSTEM_PSI)]);
+        pressure(&root, "session.slice", 4.0);
+        assert_eq!(resolve_psi(&[], &root, SELF_CG, 1000), vec![root.join(UM).join("session.slice/memory.pressure")], "one present: only it");
+        assert_eq!(psi_reason(0.0, Some(Path::new(SYSTEM_PSI))), "memory PSI 0.0 in the whole system");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `cargo test -- --ignored live_psi --nocapture`: what this machine resolves, and its values.
+    #[test]
+    #[ignore]
+    fn live_psi() {
+        let cg = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        for p in resolve_psi(&[], Path::new("/sys/fs/cgroup"), &cg, unsafe { libc::getuid() }).iter().chain([PathBuf::from(SYSTEM_PSI)].iter()) {
+            println!("{} ({}): some avg10 {:?}", p.display(), psi_label(p), psi_some_avg10(p));
+        }
+    }
+
+    #[test]
+    fn psi_is_a_path_or_a_list() {
+        assert!(ServeConfig::from_json(&json!({})).unwrap().psi.is_empty());
+        assert_eq!(ServeConfig::from_json(&json!({"psi": "/proc/pressure/memory"})).unwrap().psi, vec![PathBuf::from(SYSTEM_PSI)]);
+        assert_eq!(ServeConfig::from_json(&json!({"psi": ["/a/memory.pressure", "/b/memory.pressure"]})).unwrap().psi,
+            vec![PathBuf::from("/a/memory.pressure"), PathBuf::from("/b/memory.pressure")]);
+        assert!(ServeConfig::from_json(&json!({"psi": 3})).is_err());
+        assert!(ServeConfig::from_json(&json!({"psi": [3]})).is_err());
     }
 }
 
