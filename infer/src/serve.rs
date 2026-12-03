@@ -47,6 +47,8 @@ use spirivia_infer_client::{GenerateRequest, Generated};
 pub const WHISPER: &str = "whisper-large-v3-turbo";
 pub const PARAKEET: &str = "parakeet-tdt-0.6b-v3";
 pub const W2V: &str = "wav2vec2-xlsr-53-pt";
+/// whisperx's en aligner, torchaudio WAV2VEC2_ASR_BASE_960H: `align` requests with `"lang": "en"`.
+pub const W2V_EN: &str = "wav2vec2-base-960h-en";
 pub const RESNET: &str = "resnet293";
 pub const NEMOTRON: &str = "nemotron-3-diarization";
 pub const GRANITE: &str = "granite-embedding-107m";
@@ -73,6 +75,8 @@ pub struct ModelPaths {
     /// wav2vec2: the HF model.safetensors and the checkpoint's vocab.json (whisperx's align dictionary).
     pub w2v_checkpoint: Option<PathBuf>,
     pub w2v_vocab: Option<PathBuf>,
+    /// wav2vec2 en: torchaudio's wav2vec2_fairseq_base_ls960_asr_ls960.pth (its labels are the bundle's).
+    pub w2v_en_checkpoint: Option<PathBuf>,
     /// WeSpeaker resnet293-LM: the production ONNX.
     pub resnet_onnx: Option<PathBuf>,
     /// Nemotron-3-Diarization: the HF model.safetensors.
@@ -88,7 +92,7 @@ pub struct ModelPaths {
 }
 
 /// The config keys of `ModelPaths`, in its order.
-pub const MODEL_KEYS: [&str; 10] = ["whisper_dir", "w2v_checkpoint", "w2v_vocab", "resnet_onnx", "nemotron_checkpoint", "parakeet_checkpoint", "parakeet_tokenizer", "granite_dir", "vad_checkpoint", "granite_lm_dir"];
+pub const MODEL_KEYS: [&str; 11] = ["whisper_dir", "w2v_checkpoint", "w2v_vocab", "w2v_en_checkpoint", "resnet_onnx", "nemotron_checkpoint", "parakeet_checkpoint", "parakeet_tokenizer", "granite_dir", "vad_checkpoint", "granite_lm_dir"];
 
 #[derive(Clone, Debug)]
 pub struct ServeConfig {
@@ -199,7 +203,7 @@ impl ServeConfig {
             Some(_) => return Err(Error::Input("psi: a path or a list of paths".into())),
         }
         c.models = ModelPaths {
-            whisper_dir: mp("whisper_dir"), w2v_checkpoint: mp("w2v_checkpoint"), w2v_vocab: mp("w2v_vocab"),
+            whisper_dir: mp("whisper_dir"), w2v_checkpoint: mp("w2v_checkpoint"), w2v_vocab: mp("w2v_vocab"), w2v_en_checkpoint: mp("w2v_en_checkpoint"),
             resnet_onnx: mp("resnet_onnx"), nemotron_checkpoint: mp("nemotron_checkpoint"), parakeet_checkpoint: mp("parakeet_checkpoint"),
             parakeet_tokenizer: mp("parakeet_tokenizer"), granite_dir: mp("granite_dir"), vad_checkpoint: mp("vad_checkpoint"),
             granite_lm_dir: mp("granite_lm_dir"),
@@ -315,7 +319,7 @@ enum GenInput { Messages(Vec<(String, String)>), Prompt(String) }
 
 enum Work {
     Transcribe { model: String, audio: Arc<Vec<f32>>, windows: Vec<(usize, usize)>, lang: Option<String>, decode: whisper::Decode },
-    Align { audio: Arc<Vec<f32>>, segs: Vec<align::SegIn>, spans: Vec<Vec<(usize, usize)>> },
+    Align { model: &'static str, audio: Arc<Vec<f32>>, segs: Vec<align::SegIn>, spans: Vec<Vec<(usize, usize)>> },
     Diarize { audio: Arc<Vec<f32>> },
     EmbedSpeakers { audio: Arc<Vec<f32>>, spans: Vec<(usize, usize)> },
     EmbedText { texts: Vec<String> },
@@ -325,7 +329,7 @@ enum Work {
 
 impl Work {
     fn model(&self) -> &str {
-        match self { Work::Transcribe { model, .. } => model, Work::Align { .. } => W2V, Work::Diarize { .. } => NEMOTRON, Work::EmbedSpeakers { .. } => RESNET, Work::EmbedText { .. } => GRANITE, Work::Vad { .. } => VAD, Work::Generate { .. } => GRANITE_LM }
+        match self { Work::Transcribe { model, .. } => model, Work::Align { model, .. } => model, Work::Diarize { .. } => NEMOTRON, Work::EmbedSpeakers { .. } => RESNET, Work::EmbedText { .. } => GRANITE, Work::Vad { .. } => VAD, Work::Generate { .. } => GRANITE_LM }
     }
 }
 
@@ -389,7 +393,10 @@ fn parse_work(j: &Value, bin: &[u8]) -> Result<Work, String> {
             let spans: Vec<Vec<(usize, usize)>> = j["sentence_spans"].as_array().ok_or("sentence_spans: per segment [[a, b], ...]")?.iter()
                 .map(|ss| ss.as_array().map(|a| a.iter().map(|p| (p[0].as_u64().unwrap_or(0) as usize, p[1].as_u64().unwrap_or(0) as usize)).collect()).unwrap_or_default()).collect();
             if spans.len() != segs.len() { return Err(format!("{} segments, {} sentence span lists", segs.len(), spans.len())); }
-            Ok(Work::Align { audio: a, segs, spans })
+            // the aligner whisperx picks for the language: en has its own, everything else the pt model
+            // (the only other one this worker packs; a request without `lang` is pt, as before)
+            let model = match j["lang"].as_str() { Some("en") => W2V_EN, None | Some("pt") => W2V, Some(l) => return Err(format!("lang {l}: no aligner (pt, en)")) };
+            Ok(Work::Align { model, audio: a, segs, spans })
         }
         "diarize" => Ok(Work::Diarize { audio: audio() }),
         "vad" => Ok(Work::Vad { audio: audio() }),
@@ -543,7 +550,7 @@ struct DeviceState {
     lm_run: Option<(u64, granite_lm::Run)>,
 }
 
-const MODELS: [&str; 8] = [WHISPER, W2V, NEMOTRON, RESNET, PARAKEET, GRANITE, VAD, GRANITE_LM];
+const MODELS: [&str; 9] = [WHISPER, W2V, W2V_EN, NEMOTRON, RESNET, PARAKEET, GRANITE, VAD, GRANITE_LM];
 
 /// ESTIMATED resident MiB of a model (weights blob + its programs' arenas at the default buckets),
 /// used to decide whether a load fits before it is attempted; the real figure comes from the memory
@@ -562,6 +569,8 @@ fn load_estimate_mb(cfg: &ServeConfig, model: &str) -> u64 {
         // blob about 1.6 GB, caches 0.62 GB, encoder arenas
         WHISPER => size(&m.whisper_dir.as_ref().map(|d| d.join("model.safetensors"))).max(1600) + 620 + 4 * 40 + 200,
         W2V => size(&m.w2v_checkpoint) + 600,
+        // base: a quarter of the large model's weights (370 MB f32 source), arenas at 768 wide
+        W2V_EN => size(&m.w2v_en_checkpoint) + 450,
         RESNET => size(&m.resnet_onnx) + 400,
         NEMOTRON => size(&m.nemotron_checkpoint) + 500,
         PARAKEET => size(&m.parakeet_checkpoint) + 800,
@@ -592,6 +601,7 @@ fn source(model: &str, m: &ModelPaths) -> Result<(&'static str, Vec<PathBuf>, &'
     Ok(match model {
         WHISPER => ("whisper", vec![need(&m.whisper_dir, "whisper_dir")?.join("model.safetensors")], whisper::PACK_OPTIONS),
         W2V => ("w2v", vec![need(&m.w2v_checkpoint, "w2v_checkpoint")?], "wav2vec2-xlsr-53-pt f16rows+split+f32 v1"),
+        W2V_EN => ("w2v-en", vec![need(&m.w2v_en_checkpoint, "w2v_en_checkpoint")?], "wav2vec2-base-960h-en torchaudio f16rows+split+f32 v1"),
         RESNET => ("resnet293", vec![need(&m.resnet_onnx, "resnet_onnx")?], "resnet293 onnx f16rows+f32 v1"),
         NEMOTRON => ("nemotron", vec![need(&m.nemotron_checkpoint, "nemotron_checkpoint")?], "nemotron-3-diarization f16hi+lo+f32 v1"),
         PARAKEET => ("parakeet", vec![need(&m.parakeet_checkpoint, "parakeet_checkpoint")?], "parakeet-tdt-0.6b-v3 f16hi+lo+f32 v1"),
@@ -610,6 +620,7 @@ pub fn model_blob(cfg: &ServeConfig, model: &str) -> Result<PathBuf, Error> {
     blob::cached(&dir, stem, &src, opt, |out| match model {
         WHISPER => whisper::pack_to(&s, out),
         W2V => w2v::pack(&s, out).map(drop),
+        W2V_EN => w2v::pack_torchaudio(&s, out).map(drop),
         RESNET => resnet293::pack(&s, out).map(drop),
         NEMOTRON => nemotron::pack(&s, out).map(drop),
         PARAKEET => parakeet::pack(&s, out).map(drop),
@@ -718,6 +729,10 @@ impl DeviceState {
                 let d = align::dict_from_vocab(&vocab).map_err(Error::Input)?;
                 Loaded::W2v(Box::new(w2v::Wav2Vec2::new(w2v::Weights::load(dev, &b, w2v::Precision::F32Split)?, w2v::SLICE_MS)), d)
             }
+            W2V_EN => {
+                let b = blob::Blob::open(&bp)?;
+                Loaded::W2v(Box::new(w2v::Wav2Vec2::new(w2v::Weights::load(dev, &b, w2v::Precision::F32Split)?, w2v::SLICE_MS)), align::dict_from_labels(&align::EN_LABELS))
+            }
             RESNET => { let b = blob::Blob::open(&bp)?; Loaded::Resnet(Box::new(resnet293::Resnet293::new(resnet293::Weights::load(dev, &b)?, resnet293::SLICE_MS))) }
             NEMOTRON => {
                 let b = blob::Blob::open(&bp)?;
@@ -760,7 +775,7 @@ impl DeviceState {
                 for (index, window) in windows.into_iter().enumerate() { items.push(Item::Window { req, index, window, audio: audio.clone(), lang: lang.clone(), decode: decode.clone() }); }
                 (n, 0)
             }
-            Work::Align { audio, segs, spans } => { items.push(Item::AlignAll { req, audio, segs, spans }); (0, 0) }
+            Work::Align { audio, segs, spans, .. } => { items.push(Item::AlignAll { req, audio, segs, spans }); (0, 0) }
             Work::Diarize { audio } => { items.push(Item::File { req, audio }); (0, 0) }
             Work::EmbedSpeakers { audio, spans } => {
                 let n = spans.len();
@@ -1030,8 +1045,9 @@ impl DeviceState {
                 let waves: Vec<(usize, Vec<f32>)> = preps.iter().enumerate().filter_map(|(i, p)| match p { align::Prep::Run { f1, f2, .. } => Some((i, align::wave(&audio, *f1, *f2))), _ => None }).collect();
                 let refs: Vec<&[f32]> = waves.iter().map(|(_, w)| w.as_slice()).collect();
                 let em = if refs.is_empty() { Vec::new() } else { m.emissions(&mut self.dev, &refs, w2v_batch)? };
+                let vocab = m.weights.arch.vocab as usize;
                 let mut ems: Vec<Option<align::Emission>> = vec![None; preps.len()];
-                for ((i, _), e) in waves.iter().zip(em) { ems[*i] = Some(align::Emission { frames: e.len() / w2v::VOCAB as usize, vocab: w2v::VOCAB as usize, data: e }); }
+                for ((i, _), e) in waves.iter().zip(em) { ems[*i] = Some(align::Emission { frames: e.len() / vocab, vocab, data: e }); }
                 let word = |w: &align::Word| json!({"word": w.word, "start": w.start, "end": w.end, "score": w.score});
                 extra = Some(match align::align(&segs, &spans, dict, &preps, &ems) {
                     Ok(a) => json!({"result": {
@@ -1316,7 +1332,7 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
 /// kernels need. Clients choose their engine from it (the lab's describe stage runs granite-4.2-3b
 /// here whenever it is listed).
 pub fn runnable(m: &ModelPaths, caps: &crate::caps::Caps) -> Vec<String> {
-    [WHISPER, PARAKEET, W2V, RESNET, NEMOTRON, GRANITE, VAD, GRANITE_LM]
+    [WHISPER, PARAKEET, W2V, W2V_EN, RESNET, NEMOTRON, GRANITE, VAD, GRANITE_LM]
         .into_iter()
         .filter(|model| source(model, m).is_ok())
         .filter(|model| *model != GRANITE_LM || granite_lm::runs_on(caps))
@@ -1332,7 +1348,7 @@ fn device_json(dev: &Device) -> Value {
 
 /// Each model's one plan (precision, decoder kernel): part of the identity.
 pub fn plans() -> Value {
-    json!({WHISPER: format!("f16 dec={}", whisper::DEFAULT_DEC.name()), PARAKEET: parakeet::Precision::F32FmaTree.name(), W2V: w2v::Precision::F32Split.name(),
+    json!({WHISPER: format!("f16 dec={}", whisper::DEFAULT_DEC.name()), PARAKEET: parakeet::Precision::F32FmaTree.name(), W2V: w2v::Precision::F32Split.name(), W2V_EN: w2v::Precision::F32Split.name(),
         RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name(), VAD: pyannote::PRECISION, GRANITE_LM: granite_lm::PRECISION})
 }
 

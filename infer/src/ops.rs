@@ -314,6 +314,17 @@ pub fn norm(b: &mut Builder, label: &str, c: NormContract, p: NormPush, x: T, y:
     Ok(())
 }
 
+/// `norm` MODE 3 (GroupNorm per channel over each slot's own length): rows are `p.rpb` channels per
+/// slot, `lens` (u32 per slot) the valid elements of each row of the slot.
+#[allow(clippy::too_many_arguments)]
+pub fn norm_masked(b: &mut Builder, label: &str, c: NormContract, p: NormPush, x: T, y: T, gamma: T, beta: T, lens: T) -> Result<(), Error> {
+    let ce = c.entries();
+    let lab = label.to_string();
+    let realize: Realize = Rc::new(move |b, s| forced::norm_lens(b, &lab, NormSpec::from_entries(&s.entries(&ce)), p, x, y, Some(gamma), Some(beta), Some(lens)));
+    b.scheduled(label, Key::new("norm", &c.entries(), &[p.W]), p.rows, norm_candidates, realize);
+    Ok(())
+}
+
 // ------------------------------------------------------------------------------------- K5 (contract)
 
 /// Candidates for attn_bidir: key chunk and chunked accumulation (orders), workgroup width (tile).
@@ -848,13 +859,20 @@ pub fn gemv(b: &mut Builder, label: &str, s: GemvRowsSpec, p: GemvRowsPush, x: T
 
 // ------------------------------------------------------------------------------------------------ K4
 
-pub fn norm(b: &mut Builder, label: &str, s: NormSpec, mut p: NormPush, x: T, y: T, gamma: Option<T>, beta: Option<T>) -> Result<(), Error> {
+pub fn norm(b: &mut Builder, label: &str, s: NormSpec, p: NormPush, x: T, y: T, gamma: Option<T>, beta: Option<T>) -> Result<(), Error> {
+    norm_lens(b, label, s, p, x, y, gamma, beta, None)
+}
+
+/// `norm` with the per-slot lengths MODE 3 reads (binding 4).
+#[allow(clippy::too_many_arguments)]
+pub fn norm_lens(b: &mut Builder, label: &str, s: NormSpec, mut p: NormPush, x: T, y: T, gamma: Option<T>, beta: Option<T>, lens: Option<T>) -> Result<(), Error> {
     let rt = b.rates;
+    if (s.MODE == 3) != lens.is_some() || (s.MODE == 3 && p.rpb == 0) { return Err(Error::Plan(format!("{label}: MODE 3 and only it takes lens and rpb"))); }
     if !s.WG_X.is_power_of_two() { return Err(Error::Plan(format!("{label}: WG_X must be a power of two (fixed tree)"))); }
     let (rows, w) = (p.rows as u64, p.W as u64);
     need(b, label, x, extent(&[(rows, p.ldi as u64)], w) * e(s.IN_F32))?;
     need(b, label, y, extent(&[(rows, p.ldo as u64)], w) * e(s.OUT_F32))?;
-    let aff = match s.MODE { 0 => w, 1 => rows, _ => 0 };
+    let aff = match s.MODE { 0 => w, 1 => rows, 3 => p.rpb as u64, _ => 0 };
     if aff > 0 {
         let (g, bt) = (gamma.ok_or_else(|| Error::Plan(format!("{label}: affine needs gamma")))?, beta.ok_or_else(|| Error::Plan(format!("{label}: affine needs beta")))?);
         need(b, label, g, aff * 4)?;
@@ -874,10 +892,12 @@ pub fn norm(b: &mut Builder, label: &str, s: NormSpec, mut p: NormPush, x: T, y:
         let gx = nr.min(65535);
         p.gridx = gx as u32;
         p.rows = nr as u32;
+        p.rbase = r0 as u32;
         let mut binds = vec![Bind::r(0, x).at(r0 * p.ldi as u64 * e(s.IN_F32), 0), Bind::w(1, y).at(r0 * p.ldo as u64 * e(s.OUT_F32), 0)];
         let goff = if s.MODE == 1 { r0 * 4 } else { 0 };
         if let Some(g) = gamma { binds.push(Bind::r(2, g).at(goff, 0)); }
         if let Some(bt) = beta { binds.push(Bind::r(3, bt).at(goff, 0)); }
+        if let Some(l) = lens { binds.push(Bind::r(4, l)); }
         let lab = if chunk < rows { format!("{label}#{part}") } else { label.to_string() };
         b.op(&lab, &s, &p, [gx as u32, nr.div_ceil(gx) as u32, 1], &binds, t_of(nr))?;
         r0 += nr;

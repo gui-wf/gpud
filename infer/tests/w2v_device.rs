@@ -13,6 +13,7 @@ use spirivia_infer::vk::Device;
 
 /// The packed blob of the checkpoint, built once into the fixture directory (packing is deterministic).
 fn blob() -> Blob {
+    if let Ok(b) = std::env::var("SPIRIVIA_W2V_BLOB") { return Blob::open(std::path::Path::new(&b)).expect("blob"); }
     let p = dir().join("w2v-pt-split.blob");
     if !p.exists() { w2v::pack(&checkpoint(), &p).expect("pack"); }
     Blob::open(&p).expect("blob")

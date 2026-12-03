@@ -360,7 +360,7 @@ impl<'a> Ctx<'a> {
         let (g, bt) = (self.w(&format!("{ln}.g"))?, self.w(&format!("{ln}.b"))?);
         let y = self.inter(&format!("{label}.y"), rows * D * 2);
         ops::norm(&mut self.b, label, NormContract { MODE: 0, IN_F32: in32, OUT_F32: false },
-            NormPush { rows: rows as u32, W: D as u32, ldi: D as u32, ldo: D as u32, gridx: 0, eps: 1e-5 }, x, y, Some(g), Some(bt))?;
+            NormPush { rows: rows as u32, W: D as u32, ldi: D as u32, ldo: D as u32, gridx: 0, eps: 1e-5, rpb: 0, rbase: 0 }, x, y, Some(g), Some(bt))?;
         Ok(y)
     }
     /// Encoder-side GEMM against a packed weight [n, k] (+ bias), optional residual.

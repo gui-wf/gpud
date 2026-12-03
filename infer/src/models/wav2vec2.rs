@@ -1,5 +1,13 @@
-//! wav2vec2 CTC (jonatasgrosman/wav2vec2-large-xlsr-53-portuguese, the model whisperx aligns pt with):
-//! emissions on the GPU, one static program per bucket (B segments x Tf frames).
+//! wav2vec2 CTC: emissions on the GPU, one static program per bucket (B segments x Tf frames), for the
+//! two architectures whisperx aligns with (`Arch`, read from the blob):
+//! - pt: jonatasgrosman/wav2vec2-large-xlsr-53-portuguese (HF safetensors): layer-norm extractor with
+//!   conv biases, 24 pre-LN layers of 1024, the program below;
+//! - en: torchaudio WAV2VEC2_ASR_BASE_960H (fairseq base, LibriSpeech 960 h; `pack_torchaudio`):
+//!   group-norm extractor without conv biases (L0 a direct f32 conv written channel-major per slot,
+//!   K4 MODE 3 normalising each channel over the slot's own L0 frames, GELU, a 2-D copy to time-major
+//!   rows; L1-L6 im2col + K1 and GELU), the encoder LayerNorm after the positional conv, then 12
+//!   post-LN layers of 768 (attention + residual, K4; FF + residual, K4), no final LayerNorm. Post-LN
+//!   runs on the F32Split plan only.
 //!
 //! Program (time-major activations, rows = batch-major frames):
 //! - extractor: L0 direct K6 conv (k10 s5, f32 waveform in), then K4 LayerNorm over channels (f32) and
@@ -46,6 +54,23 @@ pub const BUCKET_FRAMES: [u32; 7] = [64, 128, 256, 512, 768, 1024, 1536];
 /// slices MEASURED up to 7x their calibrated sum, so 4 ms keeps them under the 50 ms ceiling.
 pub const SLICE_MS: f64 = 4.0;
 pub const BUCKET_BATCH: [u32; 3] = [1, 2, 4];
+
+/// The shape of a checkpoint (read from its blob's entries; see the module doc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arch {
+    pub d: u32,
+    pub heads: u32,
+    pub ff: u32,
+    pub layers: usize,
+    pub vocab: u32,
+    /// pre-LN layers and a final encoder LayerNorm (xlsr); else post-LN with the encoder LayerNorm
+    /// before the layers (fairseq base)
+    pub norm_first: bool,
+    /// the first extractor layer's GroupNorm (one group per channel over time), no norm after the
+    /// others; else a LayerNorm over channels after every extractor layer
+    pub group_norm: bool,
+}
+pub const XLSR53: Arch = Arch { d: D, heads: HEADS, ff: FF, layers: LAYERS, vocab: VOCAB, norm_first: true, group_norm: false };
 
 /// Frames after each extractor layer for `samples` input samples (0 when too short for one frame).
 pub fn layer_frames(samples: u32) -> [u32; 7] {
@@ -116,8 +141,64 @@ pub fn pack(safetensors: &Path, out: &Path) -> Result<Vec<blob::Entry>, Error> {
     }
     let (_, g) = get("wav2vec2.encoder.pos_conv_embed.conv.weight_g")?;
     let (sv, v) = get("wav2vec2.encoder.pos_conv_embed.conv.weight_v")?;
+    ts.push(fold_pos(&sv, &g, &v, D)?);
+    for i in 0..LAYERS { for (a, b) in layer_names(i) { let (s, v) = get(&a)?; ts.push((b, s, v)); } }
+    finish_pack(ts, out)
+}
+
+/// Pack torchaudio's WAV2VEC2_ASR_BASE_960H state dict (`wav2vec2_fairseq_base_ls960_asr_ls960.pth`, the
+/// model whisperx aligns en with) into a weight blob laid out as `pack`'s, plus `c0.wf` (the first conv
+/// in f32 for the direct conv) and the `post_ln` marker. The aux head drops rows 1, 2, 3 as torchaudio's
+/// bundle does (`_remove_aux_axis`), leaving its 29 labels.
+pub fn pack_torchaudio(pth: &Path, out: &Path) -> Result<Vec<blob::Entry>, Error> {
+    let sd = crate::torchzip::state_dict_top(pth)?;
+    let get = |n: &str| -> Result<(Vec<u64>, Vec<f32>), Error> {
+        let t = sd.get(n).ok_or_else(|| Error::Blob(format!("checkpoint lacks {n}")))?;
+        Ok((t.shape.clone(), t.data.clone()))
+    };
+    let mut ts: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
+    for l in 0..7 {
+        let (s, w) = get(&format!("feature_extractor.conv_layers.{l}.conv.weight"))?;
+        if l == 0 { ts.push(("c0.wf".into(), vec![s[0], s[1] * s[2]], w.clone())); }
+        ts.push((format!("c{l}.w"), vec![s[0], s[1] * s[2]], w));
+    }
+    for (a, b) in [("feature_extractor.conv_layers.0.layer_norm.weight", "c0.g"), ("feature_extractor.conv_layers.0.layer_norm.bias", "c0.beta"),
+        ("encoder.feature_projection.layer_norm.weight", "fp.g"), ("encoder.feature_projection.layer_norm.bias", "fp.beta"),
+        ("encoder.feature_projection.projection.weight", "proj.w"), ("encoder.feature_projection.projection.bias", "proj.b"),
+        ("encoder.transformer.pos_conv_embed.conv.bias", "pos.b"), ("encoder.transformer.layer_norm.weight", "enc.g"),
+        ("encoder.transformer.layer_norm.bias", "enc.beta")] {
+        let (s, v) = get(a)?;
+        ts.push((b.into(), s, v));
+    }
+    let (sp, _) = get("encoder.feature_projection.projection.weight")?;
+    let d = sp[0] as u32;
+    let (_, g) = get("encoder.transformer.pos_conv_embed.conv.weight_g")?;
+    let (sv, v) = get("encoder.transformer.pos_conv_embed.conv.weight_v")?;
+    ts.push(fold_pos(&sv, &g, &v, d)?);
+    let mut i = 0;
+    while sd.contains_key(&format!("encoder.transformer.layers.{i}.layer_norm.weight")) {
+        for (a, b) in layer_names(i) {
+            let a = a.replace("wav2vec2.encoder.layers.", "encoder.transformer.layers.");
+            let (s, v) = get(&a)?;
+            ts.push((b, s, v));
+        }
+        i += 1;
+    }
+    if i == 0 { return Err(Error::Blob("checkpoint has no encoder layers".into())); }
+    let (sw, w) = get("aux.weight")?;
+    let (_, bias) = get("aux.bias")?;
+    let (rows, cols) = (sw[0] as usize, sw[1] as usize);
+    let keep: Vec<usize> = (0..rows).filter(|r| ![1, 2, 3].contains(r)).collect();
+    ts.push(("lm.w".into(), vec![keep.len() as u64, cols as u64], keep.iter().flat_map(|&r| w[r * cols..(r + 1) * cols].iter().copied()).collect()));
+    ts.push(("lm.b".into(), vec![keep.len() as u64], keep.iter().map(|&r| bias[r]).collect()));
+    ts.push(("post_ln".into(), vec![1], vec![1.0]));
+    finish_pack(ts, out)
+}
+
+/// The positional conv's weight norm folded as torch folds it (see `pack`).
+fn fold_pos(sv: &[u64], g: &[f32], v: &[f32], d: u32) -> Result<(String, Vec<u64>, Vec<f32>), Error> {
     let (co, ci, k) = (sv[0] as usize, sv[1] as usize, sv[2] as usize);
-    if (co, ci, k) != (D as usize, (D / POS_G) as usize, POS_K as usize) || g.len() != k { return Err(Error::Blob(format!("pos conv shape {sv:?}"))); }
+    if (co, ci, k) != (d as usize, (d / POS_G) as usize, POS_K as usize) || g.len() != k { return Err(Error::Blob(format!("pos conv shape {sv:?}"))); }
     // the production model's effective weight is torch's f32 fold: the norm per tap accumulated
     // sequentially in f32 over (out, in) in memory order (MEASURED bit-equal to torch 2.8's
     // norm_except_dim), then w = v * (g / norm) in f32. An exact (f64) fold differs from it by 1e-5
@@ -126,8 +207,10 @@ pub fn pack(safetensors: &Path, out: &Path) -> Result<Vec<blob::Entry>, Error> {
     for o in 0..co { for i in 0..ci { for t in 0..k { let x = v[(o * ci + i) * k + t]; norm[t] += x * x; } } }
     let scale: Vec<f32> = (0..k).map(|t| g[t] / norm[t].sqrt()).collect();
     let w: Vec<f32> = (0..co * ci * k).map(|idx| v[idx] * scale[idx % k]).collect();
-    ts.push(("pos.w".into(), vec![co as u64, (ci * k) as u64], w));
-    for i in 0..LAYERS { for (a, b) in layer_names(i) { let (s, v) = get(&a)?; ts.push((b, s, v)); } }
+    Ok(("pos.w".into(), vec![co as u64, (ci * k) as u64], w))
+}
+
+fn finish_pack(mut ts: Vec<(String, Vec<u64>, Vec<f32>)>, out: &Path) -> Result<Vec<blob::Entry>, Error> {
     // the split plan's low halves: lo = f16((w - f16(w)) * 2^11), exact in f16 by construction
     let lows: Vec<(String, Vec<u64>, Vec<f32>)> = ts.iter().filter(|(n, s, _)| n.ends_with(".w") && s.len() == 2)
         .map(|(n, s, v)| (format!("{n}l"), s.clone(), blob::split_f16(v).1)).collect();
@@ -136,27 +219,42 @@ pub fn pack(safetensors: &Path, out: &Path) -> Result<Vec<blob::Entry>, Error> {
 }
 
 /// The checkpoint's weights in device memory (GTT), shared by every bucket's program.
-pub struct Weights { bufs: BTreeMap<String, Buffer>, pub address: [u8; 32], pub precision: Precision }
+pub struct Weights { bufs: BTreeMap<String, Buffer>, pub address: [u8; 32], pub precision: Precision, pub arch: Arch }
 
 impl Weights {
     /// Upload what the plan reads (the F16Store plan leaves the low halves on disk).
     pub fn load(dev: &mut Device, b: &Blob, precision: Precision) -> Result<Weights, Error> {
+        let arch = arch_of(b)?;
+        if !arch.norm_first && precision != Precision::F32Split { return Err(Error::Blob("a post-LN checkpoint runs on the split plan only".into())); }
         let mut bufs = BTreeMap::new();
         for name in b.entries.keys() {
             if precision == Precision::F16Store && name.ends_with(".wl") { continue; }
             bufs.insert(name.clone(), b.upload(dev, name, Residence::Gtt)?);
         }
-        let w = Weights { bufs, address: b.index_hash, precision };
+        let w = Weights { bufs, address: b.index_hash, precision, arch };
         if precision == Precision::F32Split && !w.has_split() { return Err(Error::Blob("blob lacks the weight low halves: repack".into())); }
         Ok(w)
     }
     pub fn has_split(&self) -> bool { self.bufs.contains_key("lm.wl") }
+    fn has(&self, name: &str) -> bool { self.bufs.contains_key(name) }
     fn t(&self, b: &mut Builder, name: &str) -> Result<T, Error> {
         let buf = self.bufs.get(name).ok_or_else(|| Error::Blob(format!("weights lack {name}")))?;
         Ok(b.external(name, Kind::Weight, Device::handle(buf)))
     }
     pub fn bytes(&self) -> u64 { self.bufs.values().map(|b| b.bytes).sum() }
     pub fn free(self, dev: &mut Device) { for (_, b) in self.bufs { dev.free(b); } }
+}
+
+/// The architecture a blob holds: widths from its shapes, layers by count, the extractor by its
+/// LayerNorms, the layer order by the `post_ln` marker.
+pub fn arch_of(b: &Blob) -> Result<Arch, Error> {
+    let shape = |n: &str| b.entries.get(n).map(|e| e.shape.clone()).ok_or_else(|| Error::Blob(format!("blob lacks {n}")));
+    let d = shape("proj.w")?[0] as u32;
+    let vocab = shape("lm.w")?[0] as u32;
+    let ff = shape("L0.fc1.w")?[0] as u32;
+    let layers = (0..).take_while(|i| b.entries.contains_key(&format!("L{i}.ln.g"))).count();
+    if d % 64 != 0 || d % POS_G != 0 { return Err(Error::Blob(format!("width {d}"))); }
+    Ok(Arch { d, heads: d / 64, ff, layers, vocab, norm_first: !b.entries.contains_key("post_ln"), group_norm: !b.entries.contains_key("c1.g") })
 }
 
 // -------------------------------------------------------------------------------------------- program
@@ -171,7 +269,10 @@ pub struct W2vProgram {
     pub samples: u32,
     wave: T,
     lens: T,
+    /// group-norm extractor: each slot's L0 frames (K4 MODE 3 normalises over them)
+    lens0: Option<T>,
     em: T,
+    pub vocab: u32,
     pub taps: Vec<Tap>,
 }
 
@@ -202,7 +303,7 @@ fn gp(m: u32, n: u32, k: u32, lda: u32, ldb: u32, ldc: u32, ldr: u32) -> GemmFma
 }
 
 fn ln(b: &mut Builder, label: &str, rows: u32, w: u32, x: T, y: T, g: T, bt: T, in32: bool, out32: bool) -> Result<(), Error> {
-    ops::norm(b, label, NormContract { MODE: 0, IN_F32: in32, OUT_F32: out32 }, NormPush { rows, W: w, ldi: w, ldo: w, gridx: 0, eps: EPS }, x, y, Some(g), Some(bt))
+    ops::norm(b, label, NormContract { MODE: 0, IN_F32: in32, OUT_F32: out32 }, NormPush { rows, W: w, ldi: w, ldo: w, gridx: 0, eps: EPS, rpb: 0, rbase: 0 }, x, y, Some(g), Some(bt))
 }
 
 fn gelu(b: &mut Builder, label: &str, n: u32, x: T, y: T, out32: bool) -> Result<(), Error> {
@@ -221,9 +322,10 @@ impl Ctx<'_> {
     #[allow(clippy::too_many_arguments)]
     fn gemm(&mut self, label: &str, wname: &str, act: u32, out32: bool, p: GemmFmaPush, a: T, c: T, res: Option<T>, off: Offs) -> Result<(), Error> {
         let (w, wl) = self.mat(wname)?;
-        let bias = self.wt(&format!("{wname}.b"))?;
-        let k = k1(self.pr, act, true, res.is_some(), out32);
-        ops::gemm_split(&mut self.b, label, k, p, 1, a, w, wl, c, Some(bias), res, off)
+        // the fairseq base extractor's convs have no bias
+        let bias = if self.w.has(&format!("{wname}.b")) { Some(self.wt(&format!("{wname}.b"))?) } else { None };
+        let k = k1(self.pr, act, bias.is_some(), res.is_some(), out32);
+        ops::gemm_split(&mut self.b, label, k, p, 1, a, w, wl, c, bias, res, off)
     }
 }
 
@@ -232,6 +334,9 @@ pub fn build(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool) -> Resul
 pub fn build_with(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool, pr: Precision) -> Result<W2vProgram, Error> {
     if pr == Precision::F32Split && !w.has_split() { return Err(Error::Blob("the split plan needs a blob packed with weight low halves".into())); }
     let f32p = pr == Precision::F32Split;
+    let a = w.arch;
+    if !a.norm_first && !f32p { return Err(Error::Plan("a post-LN checkpoint runs on the split plan only".into())); }
+    let (dm, heads, ff, vocab) = (a.d, a.heads, a.ff, a.vocab);
     let (bsz, tf) = (bucket.rows, bucket.len);
     let samples = bucket_samples(tf);
     let lf = layer_frames(samples);
@@ -250,9 +355,32 @@ pub fn build_with(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool, pr:
     };
     let wave = cx.b.tensor("wave", Kind::Input, (bsz * samples) as u64 * 4);
     let lens = cx.b.tensor("lens", Kind::Input, bsz as u64 * 4);
+    let lens0 = if a.group_norm { Some(cx.b.tensor("lens0", Kind::Input, bsz as u64 * 4)) } else { None };
     let bt0 = bsz * lf[0];
     let x0 = act(&mut cx.b, "c0.x", lf[0], C, false, false);
-    if f32p {
+    let mut g = 0;
+    if let Some(l0) = lens0 {
+        // L0 as a direct f32 conv written channel-major per slot ([B, C, T0]), K4 MODE 3 over each
+        // slot's own frames (+0.0 beyond), GELU, then a 2-D copy per slot to time-major rows
+        let t0 = lf[0];
+        let xc = act(&mut cx.b, "c0.xc", t0, C, false, false);
+        let cw = cx.wt("c0.wf")?;
+        ops::conv1d(&mut cx.b, "c0", Conv1dContract { MODE: 0, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: true, CO_FAST: false, W_F32: true },
+            Conv1dPush { B: bsz, Cin: 1, T: samples, Cout: C, Tout: t0, KS: 10, S: 5, P: 0, DIL: 1, G: 1, i_sc: samples, i_st: 1, i_sb: samples, o_sc: t0, o_st: 1, o_sb: C * t0, alpha: 1.0 },
+            wave, Some(cw), xc, None, None)?;
+        let yc = act(&mut cx.b, "c0.gn", t0, C, false, false);
+        let (lg, lb) = (cx.wt("c0.g")?, cx.wt("c0.beta")?);
+        ops::norm_masked(&mut cx.b, "c0.norm", NormContract { MODE: 3, IN_F32: true, OUT_F32: true },
+            NormPush { rows: bsz * C, W: t0, ldi: t0, ldo: t0, gridx: 0, eps: EPS, rpb: C, rbase: 0 }, xc, yc, lg, lb, l0)?;
+        let gc = act(&mut cx.b, "c0.gelu", t0, C, false, false);
+        gelu(&mut cx.b, "c0.gelu", bsz * t0 * C, yc, gc, true)?;
+        g = act(&mut cx.b, "conv0", t0, C, false, true);
+        for s in 0..bsz {
+            let off = (s * C * t0) as u64 * 4;
+            ops::eltwise_at(&mut cx.b, &format!("c0.t{s}"), EltwiseContract { OP: 30, IN_F32: true, OUT_F32: true },
+                EltwisePush { n: 0, rows: t0, cols: C, is0: 1, is1: t0, os0: C, os1: 1 }, gc, off, g, off)?;
+        }
+    } else if f32p {
         // extractor L0 as im2col (f32, K = 10) + split GEMM
         let col = act(&mut cx.b, "c0.col", lf[0], 10, false, false);
         ops::conv1d(&mut cx.b, "c0.im2col", Conv1dContract { MODE: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: true, CO_FAST: false, W_F32: false },
@@ -271,9 +399,9 @@ pub fn build_with(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool, pr:
         ops::eltwise(&mut cx.b, "c0.t", EltwiseContract { OP: 30, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows: bt0, cols: C, is0: 1, is1: bt0, os0: C, os1: 1 }, x0c, None, x0)?;
     }
     let mut x = x0;
-    let mut g = 0;
     for l in 0..7 {
         let rows = bsz * lf[l];
+        if a.group_norm && l == 0 { continue; }
         if l > 0 {
             let (ks, s) = CONV[l];
             let col = act(&mut cx.b, &format!("c{l}.col"), lf[l], C * ks, true, false);
@@ -283,9 +411,12 @@ pub fn build_with(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool, pr:
             x = act(&mut cx.b, &format!("c{l}.x"), lf[l], C, false, false);
             cx.gemm(&format!("c{l}.gemm"), &format!("c{l}"), ACT_NONE, true, gp(rows, C, C * ks, C * ks, C * ks, C, C), col, x, None, Offs::default())?;
         }
-        let y = act(&mut cx.b, &format!("c{l}.ln"), lf[l], C, false, false);
-        let (lg, lb) = (cx.wt(&format!("c{l}.g"))?, cx.wt(&format!("c{l}.beta"))?);
-        ln(&mut cx.b, &format!("c{l}.norm"), rows, C, x, y, lg, lb, true, true)?;
+        let y = if a.group_norm { x } else {
+            let y = act(&mut cx.b, &format!("c{l}.ln"), lf[l], C, false, false);
+            let (lg, lb) = (cx.wt(&format!("c{l}.g"))?, cx.wt(&format!("c{l}.beta"))?);
+            ln(&mut cx.b, &format!("c{l}.norm"), rows, C, x, y, lg, lb, true, true)?;
+            y
+        };
         g = act(&mut cx.b, &format!("conv{l}"), lf[l], C, true, true);
         gelu(&mut cx.b, &format!("c{l}.gelu"), rows * C, y, g, f32p)?;
     }
@@ -294,68 +425,104 @@ pub fn build_with(dev: &mut Device, w: &Weights, bucket: Bucket, taps: bool, pr:
     let fy = act(&mut cx.b, "fp.ln", tf, C, true, false);
     let (fg, fb) = (cx.wt("fp.g")?, cx.wt("fp.beta")?);
     ln(&mut cx.b, "fp.norm", rows, C, g, fy, fg, fb, f32p, f32p)?;
-    let h = act(&mut cx.b, "proj", tf, D, false, true);
-    cx.gemm("proj.gemm", "proj", ACT_NONE, true, gp(rows, D, C, C, C, D, D), fy, h, None, Offs::default())?;
+    let h = act(&mut cx.b, "proj", tf, dm, false, true);
+    cx.gemm("proj.gemm", "proj", ACT_NONE, true, gp(rows, dm, C, C, C, dm, dm), fy, h, None, Offs::default())?;
     // padded frames to exactly +0.0, then the positional conv per group with GELU and the residual
-    let hm = act(&mut cx.b, "pos.in", tf, D, false, false);
-    ops::eltwise(&mut cx.b, "pos.mask", EltwiseContract { OP: 31, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows, cols: D, is0: tf, is1: 0, os0: 0, os1: 0 }, h, Some(lens), hm)?;
-    let mut hcur = act(&mut cx.b, "pos", tf, D, false, true);
-    let cg = D / POS_G;
+    let hm = act(&mut cx.b, "pos.in", tf, dm, false, false);
+    ops::eltwise(&mut cx.b, "pos.mask", EltwiseContract { OP: 31, IN_F32: true, OUT_F32: true }, EltwisePush { n: 0, rows, cols: dm, is0: tf, is1: 0, os0: 0, os1: 0 }, h, Some(lens), hm)?;
+    let mut hcur = act(&mut cx.b, "pos", tf, dm, false, true);
+    let cg = dm / POS_G;
     for gi in 0..POS_G {
         let col = act(&mut cx.b, &format!("pos.col{gi}"), tf, cg * POS_K, true, false);
         ops::conv1d_at(&mut cx.b, &format!("pos.im2col{gi}"), Conv1dContract { MODE: 1, ACT: 0, HAS_BIAS: false, HAS_RES: false, RES_FIRST: false, IN_F32: true, OUT_F32: f32p, CO_FAST: false, W_F32: false },
-            Conv1dPush { B: bsz, Cin: cg, T: tf, Cout: cg, Tout: tf, KS: POS_K, S: 1, P: (POS_K / 2) as i32, DIL: 1, G: 1, i_sc: 1, i_st: D, i_sb: tf * D, o_sc: 0, o_st: 0, o_sb: 0, alpha: 1.0 },
+            Conv1dPush { B: bsz, Cin: cg, T: tf, Cout: cg, Tout: tf, KS: POS_K, S: 1, P: (POS_K / 2) as i32, DIL: 1, G: 1, i_sc: 1, i_st: dm, i_sb: tf * dm, o_sc: 0, o_st: 0, o_sb: 0, alpha: 1.0 },
             hm, (gi * cg) as u64 * 4, None, col, None, None)?;
         let k = cg * POS_K;
-        cx.gemm(&format!("pos.gemm{gi}"), "pos", ACT_GELU, true, gp(rows, cg, k, k, k, D, D), col, hcur, Some(h),
+        cx.gemm(&format!("pos.gemm{gi}"), "pos", ACT_GELU, true, gp(rows, cg, k, k, k, dm, dm), col, hcur, Some(h),
             Offs { a: 0, w: (gi * cg * k) as u64 * 2, c: (gi * cg) as u64 * 4, bias: (gi * cg) as u64 * 4, res: (gi * cg) as u64 * 4 })?;
     }
     // encoder layers
     let attn = AttnBidirContract { D: 64, OUT_F32: f32p, HAS_KLEN: true, QKV_F32: f32p };
-    let hd = D / HEADS;
-    for i in 0..LAYERS {
+    let hd = dm / heads;
+    if !a.norm_first {
+        // post-LN (fairseq base): the encoder LayerNorm after the positional conv
+        let hn = act(&mut cx.b, "enc.ln", tf, dm, false, true);
+        let (eg, eb) = (cx.wt("enc.g")?, cx.wt("enc.beta")?);
+        ln(&mut cx.b, "enc.ln", rows, dm, hcur, hn, eg, eb, true, true)?;
+        hcur = hn;
+    }
+    for i in 0..a.layers {
+        if !a.norm_first {
+            let p = |s: &str| format!("L{i}.{s}");
+            let mut qkv = [0; 3];
+            for (j, n) in ["q", "k", "v"].iter().enumerate() {
+                qkv[j] = act(&mut cx.b, &p(n), tf, dm, true, false);
+                cx.gemm(&p(&format!("{n}.gemm")), &p(n), ACT_NONE, false, gp(rows, dm, dm, dm, dm, dm, dm), hcur, qkv[j], None, Offs::default())?;
+            }
+            let ao = act(&mut cx.b, &p("attn"), tf, dm, true, false);
+            let (q_st, q_sh, q_sb) = (dm, hd, tf * dm);
+            ops::attn_bidir(&mut cx.b, &p("attn"), attn, AttnBidirPush { Tq: tf, Tk: tf, q_st, q_sh, q_sb, k_st: q_st, k_sh: q_sh, k_sb: q_sb, v_st: q_st, v_sh: q_sh, v_sb: q_sb, o_st: q_st, o_sh: q_sh, o_sb: q_sb, scale: 0.125 },
+                bsz, heads, qkv[0], qkv[1], qkv[2], ao, Some(lens))?;
+            let hmid = act(&mut cx.b, &p("hmid"), tf, dm, false, false);
+            cx.gemm(&p("o.gemm"), &p("o"), ACT_NONE, true, gp(rows, dm, dm, dm, dm, dm, dm), ao, hmid, Some(hcur), Offs::default())?;
+            let x1 = act(&mut cx.b, &p("x1"), tf, dm, false, false);
+            let (g1, b1) = (cx.wt(&p("ln.g"))?, cx.wt(&p("ln.beta"))?);
+            ln(&mut cx.b, &p("ln"), rows, dm, hmid, x1, g1, b1, true, true)?;
+            let f1 = act(&mut cx.b, &p("fc1"), tf, ff, true, false);
+            cx.gemm(&p("fc1.gemm"), &p("fc1"), ACT_GELU, false, gp(rows, ff, dm, dm, dm, ff, ff), x1, f1, None, Offs::default())?;
+            let h2 = act(&mut cx.b, &p("h2"), tf, dm, false, false);
+            cx.gemm(&p("fc2.gemm"), &p("fc2"), ACT_NONE, true, gp(rows, dm, ff, ff, ff, dm, dm), f1, h2, Some(x1), Offs::default())?;
+            let hout = act(&mut cx.b, &format!("layer{i}"), tf, dm, false, true);
+            let (g2, b2) = (cx.wt(&p("fln.g"))?, cx.wt(&p("fln.beta"))?);
+            ln(&mut cx.b, &p("fln"), rows, dm, h2, hout, g2, b2, true, true)?;
+            hcur = hout;
+            continue;
+        }
         let p = |s: &str| format!("L{i}.{s}");
-        let xa = act(&mut cx.b, &p("xa"), tf, D, true, false);
+        let xa = act(&mut cx.b, &p("xa"), tf, dm, true, false);
         let (g1, b1) = (cx.wt(&p("ln.g"))?, cx.wt(&p("ln.beta"))?);
-        ln(&mut cx.b, &p("ln"), rows, D, hcur, xa, g1, b1, true, f32p)?;
+        ln(&mut cx.b, &p("ln"), rows, dm, hcur, xa, g1, b1, true, f32p)?;
         let mut qkv = [0; 3];
         for (j, n) in ["q", "k", "v"].iter().enumerate() {
-            qkv[j] = act(&mut cx.b, &p(n), tf, D, true, false);
-            cx.gemm(&p(&format!("{n}.gemm")), &p(n), ACT_NONE, false, gp(rows, D, D, D, D, D, D), xa, qkv[j], None, Offs::default())?;
+            qkv[j] = act(&mut cx.b, &p(n), tf, dm, true, false);
+            cx.gemm(&p(&format!("{n}.gemm")), &p(n), ACT_NONE, false, gp(rows, dm, dm, dm, dm, dm, dm), xa, qkv[j], None, Offs::default())?;
         }
-        let ao = act(&mut cx.b, &p("attn"), tf, D, true, false);
-        let (q_st, q_sh, q_sb) = (D, hd, tf * D);
+        let ao = act(&mut cx.b, &p("attn"), tf, dm, true, false);
+        let (q_st, q_sh, q_sb) = (dm, hd, tf * dm);
         ops::attn_bidir(&mut cx.b, &p("attn"), attn, AttnBidirPush { Tq: tf, Tk: tf, q_st, q_sh, q_sb, k_st: q_st, k_sh: q_sh, k_sb: q_sb, v_st: q_st, v_sh: q_sh, v_sb: q_sb, o_st: q_st, o_sh: q_sh, o_sb: q_sb, scale: 0.125 },
-            bsz, HEADS, qkv[0], qkv[1], qkv[2], ao, Some(lens))?;
-        let hmid = act(&mut cx.b, &p("hmid"), tf, D, false, false);
-        cx.gemm(&p("o.gemm"), &p("o"), ACT_NONE, true, gp(rows, D, D, D, D, D, D), ao, hmid, Some(hcur), Offs::default())?;
-        let xf = act(&mut cx.b, &p("xf"), tf, D, true, false);
+            bsz, heads, qkv[0], qkv[1], qkv[2], ao, Some(lens))?;
+        let hmid = act(&mut cx.b, &p("hmid"), tf, dm, false, false);
+        cx.gemm(&p("o.gemm"), &p("o"), ACT_NONE, true, gp(rows, dm, dm, dm, dm, dm, dm), ao, hmid, Some(hcur), Offs::default())?;
+        let xf = act(&mut cx.b, &p("xf"), tf, dm, true, false);
         let (g2, b2) = (cx.wt(&p("fln.g"))?, cx.wt(&p("fln.beta"))?);
-        ln(&mut cx.b, &p("fln"), rows, D, hmid, xf, g2, b2, true, f32p)?;
-        let f1 = act(&mut cx.b, &p("fc1"), tf, FF, true, false);
-        cx.gemm(&p("fc1.gemm"), &p("fc1"), ACT_GELU, false, gp(rows, FF, D, D, D, FF, FF), xf, f1, None, Offs::default())?;
-        let hout = act(&mut cx.b, &format!("layer{i}"), tf, D, false, true);
-        cx.gemm(&p("fc2.gemm"), &p("fc2"), ACT_NONE, true, gp(rows, D, FF, FF, FF, D, D), f1, hout, Some(hmid), Offs::default())?;
+        ln(&mut cx.b, &p("fln"), rows, dm, hmid, xf, g2, b2, true, f32p)?;
+        let f1 = act(&mut cx.b, &p("fc1"), tf, ff, true, false);
+        cx.gemm(&p("fc1.gemm"), &p("fc1"), ACT_GELU, false, gp(rows, ff, dm, dm, dm, ff, ff), xf, f1, None, Offs::default())?;
+        let hout = act(&mut cx.b, &format!("layer{i}"), tf, dm, false, true);
+        cx.gemm(&p("fc2.gemm"), &p("fc2"), ACT_NONE, true, gp(rows, dm, ff, ff, ff, dm, dm), f1, hout, Some(hmid), Offs::default())?;
         hcur = hout;
     }
-    let fin = act(&mut cx.b, "final", tf, D, true, true);
-    let (eg, eb) = (cx.wt("enc.g")?, cx.wt("enc.beta")?);
-    ln(&mut cx.b, "enc.ln", rows, D, hcur, fin, eg, eb, true, f32p)?;
-    let logits = act(&mut cx.b, "logits", tf, VOCAB, false, true);
-    cx.gemm("lm.gemm", "lm", ACT_NONE, true, gp(rows, VOCAB, D, D, D, VOCAB, VOCAB), fin, logits, None, Offs::default())?;
+    let fin = if a.norm_first {
+        let fin = act(&mut cx.b, "final", tf, dm, true, true);
+        let (eg, eb) = (cx.wt("enc.g")?, cx.wt("enc.beta")?);
+        ln(&mut cx.b, "enc.ln", rows, dm, hcur, fin, eg, eb, true, f32p)?;
+        fin
+    } else { hcur };
+    let logits = act(&mut cx.b, "logits", tf, vocab, false, true);
+    cx.gemm("lm.gemm", "lm", ACT_NONE, true, gp(rows, vocab, dm, dm, dm, vocab, vocab), fin, logits, None, Offs::default())?;
     let mut b = cx.b;
     let sup = b.tensor("vocab.sup", Kind::Input, 4);
     let rowp = b.tensor("vocab.rowp", Kind::Input, rows as u64 * 16);
     let ids = b.tensor("vocab.ids", Kind::Intermediate, rows as u64 * 4);
     let lp = b.tensor("vocab.lp", Kind::Intermediate, rows as u64 * 4);
     let stat = b.tensor("vocab.stat", Kind::Intermediate, rows as u64 * 8);
-    let em = b.tensor("emissions", Kind::Output, rows as u64 * VOCAB as u64 * 4);
+    let em = b.tensor("emissions", Kind::Output, rows as u64 * vocab as u64 * 4);
     ops::vocab(&mut b, "logsoftmax", VocabContract { KMAX: 1, LOGIT_F32: true, WRITE_FULL: true, TS_RULE: false, BLANK_ROW: false },
-        VocabPush { V: VOCAB, ld: VOCAB, off: 0, K: 1, nsup: 0, TS: VOCAB, blank0: 0, blank1: 0, use_blank: 0 }, rows, logits, sup, rowp, ids, lp, Some(em), stat)?;
+        VocabPush { V: vocab, ld: vocab, off: 0, K: 1, nsup: 0, TS: vocab, blank0: 0, blank1: 0, use_blank: 0 }, rows, logits, sup, rowp, ids, lp, Some(em), stat)?;
     let prog = b.finish(dev)?;
     prog.write(dev, sup, 0, &[0u8; 4])?;
     prog.write(dev, rowp, 0, &vec![0u8; rows as usize * 16])?;
-    Ok(W2vProgram { prog, bucket, samples, wave, lens, em, taps: tap_list })
+    Ok(W2vProgram { prog, bucket, samples, wave, lens, lens0, em, vocab, taps: tap_list })
 }
 
 impl W2vProgram {
@@ -376,7 +543,8 @@ impl W2vProgram {
                 None => out.push(None),
                 Some(s) => {
                     let f = frames(s.len() as u32) as u64;
-                    let bytes = self.prog.read(dev, self.em, i as u64 * tf * VOCAB as u64 * 4, f * VOCAB as u64 * 4)?;
+                    let v = self.vocab as u64;
+                    let bytes = self.prog.read(dev, self.em, i as u64 * tf * v * 4, f * v * 4)?;
                     out.push(Some(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()));
                 }
             }
@@ -390,6 +558,7 @@ impl W2vProgram {
         if slots.len() != bsz { return Err(Error::Input(format!("{} slots for a batch of {bsz}", slots.len()))); }
         let mut wave = vec![0f32; bsz * self.samples as usize];
         let mut lens = vec![0u32; bsz];
+        let mut lens0 = vec![0u32; bsz];
         for (i, s) in slots.iter().enumerate() {
             if let Some(s) = s {
                 if s.len() > self.samples as usize { return Err(Error::Input(format!("segment of {} samples in a bucket of {}", s.len(), self.samples))); }
@@ -397,11 +566,13 @@ impl W2vProgram {
                 if f == 0 { return Err(Error::Input(format!("segment of {} samples gives no frame", s.len()))); }
                 wave[i * self.samples as usize..i * self.samples as usize + s.len()].copy_from_slice(s);
                 lens[i] = f;
+                lens0[i] = layer_frames(s.len() as u32)[0];
             }
         }
-        if let Some((a, b)) = swap_lens { lens.swap(a, b); }
+        if let Some((a, b)) = swap_lens { lens.swap(a, b); lens0.swap(a, b); }
         let wb: Vec<u8> = wave.iter().flat_map(|x| x.to_le_bytes()).collect();
         self.prog.write(dev, self.wave, 0, &wb)?;
+        if let Some(l0) = self.lens0 { self.prog.write(dev, l0, 0, &lens0.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?; }
         self.prog.write(dev, self.lens, 0, &lens.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
     }
 

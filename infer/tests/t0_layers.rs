@@ -59,7 +59,7 @@ fn k4_norm_modes() {
         let tb = (mode < 2).then(|| run.input("b", f32s(&bt)));
         let ty = run.output("y", (rows * w * 4) as u64);
         ops::forced::norm(&mut run.b, "norm", NormSpec { WG_X: 256, MODE: mode, IN_F32: in32, OUT_F32: true },
-            NormPush { rows: rows as u32, W: w as u32, ldi: w as u32, ldo: w as u32, gridx: 0, eps: 1e-5 }, tx, ty, tg, tb).unwrap();
+            NormPush { rows: rows as u32, W: w as u32, ldi: w as u32, ldo: w as u32, gridx: 0, eps: 1e-5, rpb: 0, rbase: 0 }, tx, ty, tg, tb).unwrap();
         let out = as_f32(&run.go(&mut dev)[0]);
         let (rv, e) = o::layernorm(rows, w, &x, w, (mode < 2).then_some(&g[..]), (mode < 2).then_some(&bt[..]), mode == 1, 1e-5f32 as f64);
         let bd: Vec<f64> = rv.iter().zip(&e).map(|(y, e)| e + o::out32(*y)).collect();
