@@ -371,3 +371,16 @@ fn profile_bucket() {
     p.free(&mut dev);
     w.free(&mut dev);
 }
+
+/// Build and calibrate every bucket the engine schedules (W2V_WARM_CACHE: the pipeline cache whose
+/// tuning records the shipped table is generated from); the blob from SPIRIVIA_W2V_BLOB.
+#[test]
+#[ignore = "needs SPIRIVIA_W2V_BLOB and W2V_WARM_CACHE"]
+fn warm_every_bucket() {
+    let cache = std::path::PathBuf::from(std::env::var("W2V_WARM_CACHE").expect("W2V_WARM_CACHE"));
+    let mut dev = open_cached(&cache);
+    let mut eng = w2v::Wav2Vec2::new(weights(&mut dev), w2v::SLICE_MS);
+    let all = w2v::buckets();
+    for b in &all { let t = std::time::Instant::now(); eng.warm(&mut dev, &[*b]).unwrap(); eprintln!("bucket {}x{}: {:.1} s", b.rows, b.len, t.elapsed().as_secs_f64()); }
+    eng.free(&mut dev);
+}
