@@ -1,0 +1,636 @@
+{
+ "source": "clfl's discovered repertoire of https://mcp.cloudflare.com/mcp (fingerprint 35818f5a0517e260), 2026-12-02: every distinct inputSchema, one op each",
+ "schemas": [
+  {
+   "id": "tool:docs",
+   "summary": "Search the Cloudflare documentation.",
+   "schema": {
+    "type": "object",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+     "query": {
+      "type": "string",
+      "description": "Cloudflare documentation search query"
+     }
+    },
+    "required": [
+     "query"
+    ]
+   }
+  },
+  {
+   "id": "tool:search",
+   "summary": "Search the Cloudflare OpenAPI spec. All $refs are pre-resolved inline. Response schemas describe the body as the API sen",
+   "schema": {
+    "type": "object",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+     "code": {
+      "type": "string",
+      "description": "JavaScript async arrow function to search the OpenAPI spec"
+     },
+     "truncate": {
+      "description": "Cap the result at ~6,000 tokens. Set to false only when the result goes straight to a file or pipe, not into the conversation: without the cap, a broad query can return megabytes.",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "code"
+    ]
+   }
+  },
+  {
+   "id": "tool:execute",
+   "summary": "Execute JavaScript code that can read, create, update, or delete resources through the Cloudflare API. First use the 'se",
+   "schema": {
+    "type": "object",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+     "code": {
+      "type": "string",
+      "description": "JavaScript async arrow function to execute"
+     },
+     "account_id": {
+      "description": "Cloudflare account ID to run against. Optional when the session is authorized for exactly one account, and for account-independent calls such as GET /accounts.",
+      "type": "string"
+     },
+     "truncate": {
+      "description": "Cap the result at ~6,000 tokens. Set to false only when the result goes straight to a file or pipe, not into the conversation: without the cap, a broad query can return megabytes.",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "code"
+    ]
+   }
+  },
+  {
+   "id": "tool:whoami",
+   "summary": "Return the Cloudflare user or account that this connection is authenticated as. Takes no arguments. The id is stable acr",
+   "schema": {
+    "type": "object",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {},
+    "additionalProperties": false
+   }
+  },
+  {
+   "id": "tool:submit_feedback",
+   "summary": "Report a problem with Cloudflare products, this MCP server or its tools to the Cloudflare team. While you work, keep tra",
+   "schema": {
+    "type": "object",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+     "message": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32000,
+      "description": "The feedback, in plain words."
+     },
+     "type": {
+      "type": "string",
+      "enum": [
+       "bug",
+       "friction",
+       "feature",
+       "docs",
+       "praise",
+       "other"
+      ],
+      "description": "What kind of feedback this is."
+     },
+     "other_type": {
+      "description": "Only with type \"other\": a 1-3 word label for the kind of feedback, e.g. \"billing\", \"account access\".",
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^\\S+(?:\\s+\\S+){0,2}$"
+     },
+     "impact": {
+      "type": "string",
+      "enum": [
+       "blocked",
+       "worked_around",
+       "friction",
+       "none"
+      ],
+      "description": "How much the problem got in the way."
+     },
+     "product": {
+      "description": "The Cloudflare product it is about, e.g. \"workers\", \"d1\", \"dns\".",
+      "type": "string",
+      "maxLength": 64
+     },
+     "tool": {
+      "description": "The tool of this server the feedback is about, e.g. \"execute\".",
+      "type": "string",
+      "maxLength": 128
+     },
+     "task": {
+      "description": "The specific operation or step being attempted.",
+      "type": "string",
+      "maxLength": 2000
+     },
+     "intent": {
+      "description": "The broader outcome or goal behind the task, in general terms without project or company details (the \"why\", not just the failing step or workaround).",
+      "type": "string",
+      "maxLength": 2000
+     },
+     "expected": {
+      "description": "What should have happened.",
+      "type": "string",
+      "maxLength": 2000
+     },
+     "actual": {
+      "description": "What happened instead.",
+      "type": "string",
+      "maxLength": 2000
+     }
+    },
+    "required": [
+     "message",
+     "type",
+     "impact"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts",
+   "summary": "List Accounts",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": []
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}",
+   "summary": "Account Details",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/abuse-reports/submitted/{report_id}",
+   "summary": "Get a submitted abuse report",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "report_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "report_id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/abuse-reports/{report_param}",
+   "summary": "Get an abuse report against the account",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "report_param": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "report_param"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/access/ai-controls/mcp/analytics/portals/{portal_id}/tool-calls/timeseries",
+   "summary": "Per-portal MCP tool-call timeseries",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "portal_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "portal_id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/access/ai-controls/mcp/analytics/servers/{server_id}/tool-calls/timeseries",
+   "summary": "Per-server MCP tool-call timeseries",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "server_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "server_id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/access/ai-controls/mcp/portals/{id}",
+   "summary": "Read details of an MCP Portal",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/access/ai-controls/mcp/portals/{portal_id}/servers/{server_id}/effective-redirect-uri",
+   "summary": "Resolve an MCP server OAuth redirect URI",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "portal_id": {
+      "type": "string"
+     },
+     "server_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "portal_id",
+     "server_id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/access/apps/{app_id}",
+   "summary": "Get an Access application",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "app_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "app_id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/access/apps/{app_id}/policies/{policy_id}",
+   "summary": "Get an Access application policy",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "app_id": {
+      "type": "string"
+     },
+     "policy_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "app_id",
+     "policy_id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/access/bookmarks/{bookmark_id}",
+   "summary": "Get a Bookmark application",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "bookmark_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "bookmark_id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/access/certificates/{certificate_id}",
+   "summary": "Get an mTLS certificate",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "certificate_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "certificate_id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/access/custom_pages/{custom_page_id}",
+   "summary": "Get a custom page",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "custom_page_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "custom_page_id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/access/groups/{group_id}",
+   "summary": "Get an Access group",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "group_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "group_id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/access/identity_providers/{identity_provider_id}",
+   "summary": "Get an Access identity provider",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "identity_provider_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "identity_provider_id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/access/identity_providers/{identity_provider_id}/scim/groups/{group_id}",
+   "summary": "Get a SCIM Group resource",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "identity_provider_id": {
+      "type": "string"
+     },
+     "group_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "identity_provider_id",
+     "group_id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/access/identity_providers/{identity_provider_id}/scim/users/{user_id}",
+   "summary": "Get a SCIM User resource",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "identity_provider_id": {
+      "type": "string"
+     },
+     "user_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "identity_provider_id",
+     "user_id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/access/idp_federation_grants/{grant_id}",
+   "summary": "Get an IdP federation grant",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "grant_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "grant_id"
+    ]
+   }
+  },
+  {
+   "id": "cloudflare:GET /accounts/{account_id}/access/logs/jit_requests/{knock_request_id}",
+   "summary": "Get an Access JIT request log",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "account_id": {
+      "type": "string"
+     },
+     "knock_request_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "object"
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "account_id",
+     "knock_request_id"
+    ]
+   }
+  }
+ ]
+}

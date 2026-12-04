@@ -50,7 +50,10 @@ A `generate` request takes either `prompt` or chat `messages`, never both:
  "max_tokens": 512, "temperature": 0.7, "top_p": 0.9, "top_k": 40, "seed": 7, "stop": ["\n\n"]}
 ```
 
-Its `done` frame carries `text`, `finish_reason`, `tokens` and `prompt_tokens`.
+Its `done` frame carries `text`, `finish_reason`, `tokens` and `prompt_tokens`. With `"schema": {...}` (a JSON
+Schema) every token is chosen among those that keep the text a prefix of a value the schema accepts, so a `stop`
+finish is a complete, valid value; a keyword the worker cannot enforce is refused as `input`. Without a schema
+the output is the same, bit for bit, as before the option existed.
 
 `client/` (crate `spirivia-infer-client`) holds the frame format, the request and reply types and a
 blocking client. It has no Vulkan dependency.

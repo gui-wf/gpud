@@ -12,6 +12,7 @@ pub mod schedule;
 pub mod tune;
 pub mod caps;
 pub mod emu;
+pub mod json_schema;
 pub mod models;
 pub mod onnx;
 pub mod oracle;

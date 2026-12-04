@@ -680,12 +680,19 @@ fn granite_lm(args: &[String]) -> Result<(), Error> {
             g.encode(&granite_lm::render(&msgs)?)?
         };
         let forced: Option<Vec<u32>> = l["forced"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect());
+        // decode options per line, as `generate` takes them (temperature, top_k, top_p, seed, schema)
+        let schema = match l.get("schema") {
+            Some(s) => Some(std::sync::Arc::new(spirivia_infer::json_schema::Grammar::compile(s).map_err(|e| Error::Input(format!("schema: {e}")))?)),
+            None => None,
+        };
+        let sampling = granite_lm::Sampling { temperature: l["temperature"].as_f64().unwrap_or(0.0) as f32, top_k: l["top_k"].as_u64().unwrap_or(0) as usize,
+            top_p: l["top_p"].as_f64().unwrap_or(1.0) as f32, seed: l["seed"].as_u64().unwrap_or(0), stop: Vec::new(), schema };
         let (a, tw) = (cpu_s(), std::time::Instant::now());
-        let run = g.generate(&mut dev, ids.clone(), max_new, forced, keep)?;
+        let run = g.generate_with(&mut dev, ids.clone(), max_new, forced, keep, sampling)?;
         let (cpu, wall) = (cpu_s() - a, tw.elapsed().as_secs_f64());
         cw += cpu; gw += run.cost.gpu_s; ww += wall; ptok += ids.len(); ntok += run.tokens.len();
         let steps: Vec<serde_json::Value> = run.steps.iter().map(|s| serde_json::json!({"top": s.top.iter().map(|(i, v)| serde_json::json!([i, v])).collect::<Vec<_>>(), "lse": s.lse})).collect();
-        writeln!(out, "{}", serde_json::json!({"id": l["id"], "prompt_ids": ids, "tokens": run.tokens, "text": g.text(&run), "steps": steps,
+        writeln!(out, "{}", serde_json::json!({"id": l["id"], "prompt_ids": ids, "tokens": run.tokens, "text": g.text(&run), "steps": steps, "finish": run.finish.name(),
             "cached": run.reused, "cpu_s": cpu, "engine_cpu_s": run.cost.cpu_s, "gpu_s": run.cost.gpu_s, "wall_s": wall}))?;
         out.flush()?;
         eprintln!("granite-lm: line {} pt={} cached={} gen={} cpu={cpu:.2} gpu={:.2} wall={wall:.2} max_slice={:.1}ms", l["id"], ids.len(), run.reused, run.tokens.len(), run.cost.gpu_s, g.max_slice_ms);
@@ -695,6 +702,7 @@ fn granite_lm(args: &[String]) -> Result<(), Error> {
         "lines": lines.len(), "prompt_tokens": ptok, "gen_tokens": ntok, "dec": dec.name(), "buckets": g.prefill_buckets(),
         "cpu_load_s": c_load - c0, "gpu_load_s": gpu_load, "wall_load_s": wall_load,
         "cpu_work_s": cw, "gpu_work_s": gw, "wall_work_s": ww, "cpu_total_s": cpu_s() - c0, "max_slice_ms": g.max_slice_ms,
+        "mask_s": g.mask_s, "max_mask_ms": g.max_mask_ms,
         "validation_messages": msgs.len(), "backend": g.backend(&dev).hex(),
     }));
     if !msgs.is_empty() { eprintln!("validation:\n{}", msgs.iter().take(20).cloned().collect::<Vec<_>>().join("\n")); }
