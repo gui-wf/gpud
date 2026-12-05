@@ -5,11 +5,12 @@
 //! (16 kHz mono) on requests and f32 LE vectors on embedding replies. The first frame of a connection
 //! is `{"op": "hello", "version": 1}`; another version is refused, not guessed.
 //!
-//! Requests (`op`): transcribe, align, diarize, embed_speakers, embed_text, vad, generate (work, tagged with the
-//! caller's `job`), status, cancel, pause, resume. A work request is answered by `part` frames in
-//! order (transcribe: one per window as it finishes), then one `done` frame carrying the `Backend`
-//! stamp that decided the bits and the request's `cost` {cpu_s, gpu_s}; or one `error` frame of kind
-//! `busy` (with `retry_after_s`), `paused`, `device_lost`, `cancelled` or `input`.
+//! Requests (`op`): transcribe, align, diarize, embed_speakers, embed_text, vad, generate, speak (work,
+//! tagged with the caller's `job`), status, cancel, pause, resume. A work request is answered by `part`
+//! frames in order (transcribe: one per window as it finishes; speak: one per sentence, its samples as
+//! the binary part), then one `done` frame carrying the `Backend` stamp that decided the bits and the
+//! request's `cost` {cpu_s, gpu_s}; or one `error` frame of kind `busy` (with `retry_after_s`),
+//! `paused`, `device_lost`, `cancelled` or `input`.
 //!
 //! Threads: one accept loop, one thread per connection (parses and validates the request into domain
 //! types, writes the replies) and the device thread, the only one that touches Vulkan. The device

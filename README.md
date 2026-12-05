@@ -37,7 +37,7 @@ Every frame is `u32 LE json length, u32 LE binary length, JSON, binary`. The bin
 audio (16 kHz mono) on requests and f32 LE vectors on embedding replies. A connection opens with
 `{"op": "hello", "version": 1}`; another version is refused.
 
-Operations: `transcribe`, `align`, `diarize`, `embed_speakers`, `embed_text`, `vad`, `generate`, `status`,
+Operations: `transcribe`, `align`, `diarize`, `embed_speakers`, `embed_text`, `vad`, `generate`, `speak`, `status`,
 `cancel`, `pause`, `resume`. A work request is answered by `part` frames, then one `done` frame with the
 `Backend` stamp and the request's cost (`cpu_s`, `gpu_s`), or one `error` frame (`busy`, `paused`,
 `device_lost`, `cancelled`, `input`).

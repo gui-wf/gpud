@@ -32,7 +32,7 @@ Flake packages: `packages.gpud` (both binaries). Dev shell: `nix develop .#gpu`.
 
 - Socket activation. The Nix module listens on `%t/spirivia/gpu.sock` (`spirivia-gpud.socket`). A job of a kind with `gpu = true` gets `SPIRIVIA_GPU_SOCKET`, and its first connection starts the worker.
 - Placement. The worker runs in `spirivia.slice` with `Nice=19`, `CPUWeight=idle`, idle I/O and `CPUAffinity` on the fast physical cores (`processing.gpu.cores`, default `0 2 4 6`).
-- Protocol. Frames are `u32 LE JSON length, u32 LE binary length, JSON, binary`, after a `hello` at version 1. Work ops: `vad`, `transcribe`, `align`, `diarize`, `embed_speakers`, `embed_text`, `generate`. Control ops: `status`, `cancel`, `pause`, `resume`. Errors are `busy` (with `retry_after_s`), `paused`, `device_lost`, `cancelled` or `input`.
+- Protocol. Frames are `u32 LE JSON length, u32 LE binary length, JSON, binary`, after a `hello` at version 1. Work ops: `vad`, `transcribe`, `align`, `diarize`, `embed_speakers`, `embed_text`, `generate`, `speak`. Control ops: `status`, `cancel`, `pause`, `resume`. Errors are `busy` (with `retry_after_s`), `paused`, `device_lost`, `cancelled` or `input`.
 - Scheduling. One device thread keeps a queue per model and serves them round robin, one unit at a time (a Whisper decoder step with continuous batching over every live window, a Nemotron chunk step, one batch of spans, one batch of 32 VAD chunks). Cancel and pause act between units.
 - Cost. Every `done` frame carries `cost {cpu_s, gpu_s}`, from the device thread's CPU clock and the timestamp queries, split by rows. jobsd charges it to the job's stage and checks the sum against the worker's cgroup.
 - Memory. Before a load and at each batch the worker reads `MemAvailable`, memory PSI and `VK_EXT_memory_budget`, and leaves `reserveMb` free. It evicts idle models (LRU) or answers `busy`. Models unused for `idleSeconds` (300) are evicted, and the worker exits after `exitSeconds` (600) with nothing loaded.
@@ -45,7 +45,7 @@ spirivia-jobsd reaches the worker through `client/` (status, cancel, pause, resu
 The contract between `spirivia-gpud` and its clients. Its frames, its shared types and a blocking Rust client live in `client/` (serde and serde_json only, no Vulkan or model code). The worker uses the same definitions, so a program that only asks for work (hypodj, spirivia-embed) depends on that crate alone. The lab's `liblab/gpu.py` is the Python client.
 
 - Socket. `$SPIRIVIA_GPU_SOCKET`, else `$XDG_RUNTIME_DIR/spirivia/gpu.sock` (`default_socket()`). The Nix module's `spirivia-gpud.socket` listens there (mode 0600, directory 0700), and the first connection starts the worker (systemd passes the socket as fd 3, `LISTEN_FDS`). Without the module, `spirivia-gpud --config <json>` binds the configured `socket` itself.
-- Framing. Every frame is `u32 LE JSON length, u32 LE binary length, JSON, binary`, each part at most 1 GiB. The binary part carries f32 LE audio (16 kHz mono) on audio requests and f32 LE vectors on embedding replies; `generate` has none.
+- Framing. Every frame is `u32 LE JSON length, u32 LE binary length, JSON, binary`, each part at most 1 GiB. The binary part carries f32 LE audio (16 kHz mono) on audio requests, f32 LE vectors on embedding replies and the samples of each `speak` part (f32 or s16 LE at the model's own rate); `generate` has none.
 - Handshake. The client sends `{"op": "hello", "version": 1}` and the worker answers `{"type": "hello", "version": 1, "pid"}`. Another version gets an `input` error, never a guess.
 - Requests. A JSON frame with `op` and, for work, `job`: the caller's job id that `cancel`, `pause` and `resume` name, and that the cost is charged to (`""` for none). Requests on one connection are answered in order. A work request gets zero or more `part` frames (transcribe: one per window) and then exactly one `done` frame, or one `error` frame. Control ops: `status` (`resident_mb`, `loaded`, `queued`, `paused`, `attributed {cpu_s, gpu_s}`, `served`, `pid`), `identity`, `cancel`, `pause`, `resume` (each answered `{"type": "ok"}`).
 - Cost. Every `done` frame carries `backend` (the stamp of everything that decided the bits), `model` and `cost {cpu_s, gpu_s}`. `cpu_s` is the worker's CPU time for this request: the device thread's `CLOCK_THREAD_CPUTIME_ID` over each unit, split over the unit's requests by their share of its rows, plus the connection thread's parsing. `gpu_s` comes from the programs' timestamp queries, split the same way. The client's own CPU is not included.
@@ -64,6 +64,21 @@ The contract between `spirivia-gpud` and its clients. Its frames, its shared typ
 | `stop` | none | a string or a list; generation ends at the first occurrence, which is cut from the text |
 
 The `done` frame adds `text`, `finish_reason` (`stop`: the end token or a stop string; `length`: `max_tokens`), `tokens` (the generated ids), `prompt_tokens` and `cached_tokens` (prompt tokens served from the cache, not computed again). Greedy output is deterministic on one device and backend: T8 got identical text in all three rounds for all 30 records. One sequence runs at a time; each prefill chunk or decode step is one scheduling unit, so a long generation interleaves with other models' work.
+
+`speak` (`SpeakRequest`, `SpeakPart`, `SpeakReply`): text to speech, streamed.
+
+| request field | default | meaning |
+|---|---|---|
+| `model` | required | the voice model |
+| `text` | | what to say; the worker splits it into sentences (on `.`, `!`, `?` and newlines) and runs the model's own text front end on each |
+| `phonemes` | | one chunk already in the model's phoneme alphabet, no front end; exactly one of `text` and `phonemes`, at most 20000 characters |
+| `voice` | required | one of the model's voices (`identity` lists them) |
+| `lang` | required | one of the model's languages (`en-us`, `en-gb`, `pt-pt`) |
+| `speed` | 1 | 0.5 to 2, the speaking rate against the model's own |
+| `format` | `f32` | the samples of each part: `f32` LE, or `s16` LE (clamped to [-1, 1], times 32767, rounded) |
+| `seed` | 0 | keys the model's noise, so a request repeated gives the same samples |
+
+The reply is one `part` frame per chunk, in order and as soon as each is ready: `{index, text, phonemes, sample_rate, samples, format, cost}` with the chunk's samples as the binary part, at the model's native rate (mono). The first part's arrival is the time to first audio. Then one `done` frame with `parts`, `samples`, `sample_rate`, `voice`, `backend`, `model` and the utterance's `cost`. A chunk is one scheduling unit, so another model's work interleaves between chunks, and `cancel` (or the connection closing) stops the utterance after the chunk in flight: the request then ends with `cancelled` after the parts already sent. `pause` holds the next chunk until `resume`. A model load that does not fit is `busy` with `retry_after_s`, like every model. A request with an unknown model, voice or language, or a sentence the front end cannot read, is `input`, before any part is sent.
 
 Errors are `{"type": "error", "kind", "message"}` (`Fail`):
 

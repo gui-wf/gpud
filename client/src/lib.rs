@@ -2,7 +2,7 @@
 //! a blocking client over its Unix socket. std, serde and serde_json only: no Vulkan, no models, so a
 //! program that only asks the worker for work (jobsd, spirivia-embed, hypodj) links nothing of the
 //! runtime. The worker (`spirivia-infer`'s serve.rs) uses these same definitions. The contract is in
-//! docs/design/spirivia-infer.md, "Wire protocol".
+//! docs/design.md, "Wire protocol".
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -206,6 +206,113 @@ pub struct GenerateReply {
     pub cost: Cost,
 }
 
+/// The slowest and fastest `speed` a `speak` request may ask for (1 is the model's own rate).
+pub const SPEAK_SPEED: (f32, f32) = (0.5, 2.0);
+/// Longest `text` (or `phonemes`) of one `speak` request, in characters.
+pub const SPEAK_MAX_CHARS: usize = 20_000;
+
+/// How `speak` encodes the samples of its `part` frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioFormat {
+    /// f32 LE in [-1, 1], the model's own output (the default).
+    #[default]
+    F32,
+    /// s16 LE, the f32 samples clamped to [-1, 1], scaled by 32767 and rounded to nearest.
+    S16,
+}
+
+impl AudioFormat {
+    /// The wire bytes of f32 samples in this format.
+    pub fn encode(self, v: &[f32]) -> Vec<u8> {
+        match self {
+            AudioFormat::F32 => f32_bytes(v),
+            AudioFormat::S16 => v.iter().flat_map(|x| ((x.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()).collect(),
+        }
+    }
+    /// f32 samples of wire bytes in this format (s16 scaled back by 1 / 32767).
+    pub fn decode(self, b: &[u8]) -> Vec<f32> {
+        match self {
+            AudioFormat::F32 => f32s(b),
+            AudioFormat::S16 => b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32767.0).collect(),
+        }
+    }
+}
+
+fn d_speed() -> f32 { 1.0 }
+
+/// `speak`: text to speech. Exactly one of `text` (the worker splits it into sentences and runs the
+/// model's own text front end on each) or `phonemes` (the model's phoneme alphabet, one chunk, no front
+/// end). `voice` and `lang` must be ones the model has (the `identity` op lists them). `speed` scales
+/// the speaking rate (1 the model's own); `seed` keys the model's noise, so the same request gives the
+/// same samples on one device and backend.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpeakRequest {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phonemes: Option<String>,
+    pub voice: String,
+    pub lang: String,
+    #[serde(default = "d_speed")]
+    pub speed: f32,
+    #[serde(default)]
+    pub format: AudioFormat,
+    #[serde(default)]
+    pub seed: u64,
+}
+
+impl SpeakRequest {
+    /// Speech of `text` at the model's own rate, f32 samples, seed 0.
+    pub fn text(model: &str, voice: &str, lang: &str, text: &str) -> SpeakRequest {
+        SpeakRequest { model: model.into(), text: Some(text.into()), phonemes: None, voice: voice.into(), lang: lang.into(), speed: 1.0, format: AudioFormat::F32, seed: 0 }
+    }
+
+    /// The checks both sides apply (the worker also checks the model, its voices and languages).
+    pub fn validate(&self) -> Result<(), String> {
+        let body = match (&self.text, &self.phonemes) {
+            (Some(t), None) => t,
+            (None, Some(p)) => p,
+            _ => return Err("speak: exactly one of text or phonemes".into()),
+        };
+        if body.trim().is_empty() { return Err("speak: nothing to say".into()); }
+        if body.chars().count() > SPEAK_MAX_CHARS { return Err(format!("speak: at most {SPEAK_MAX_CHARS} characters")); }
+        if self.voice.is_empty() { return Err("voice: a voice of the model".into()); }
+        if self.lang.is_empty() { return Err("lang: a language of the model".into()); }
+        let (lo, hi) = SPEAK_SPEED;
+        if !(self.speed >= lo && self.speed <= hi) { return Err(format!("speed: {lo}..={hi}")); }
+        Ok(())
+    }
+}
+
+/// One `part` frame of `speak`: one chunk (a sentence) of audio, sent as soon as it is ready. Its
+/// binary part is `samples` samples at `sample_rate` in `format`. `cost` is this chunk's share.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpeakPart {
+    pub index: usize,
+    /// The chunk's text (its phonemes when the request gave phonemes).
+    pub text: String,
+    /// What the model read: the chunk in the model's phoneme alphabet.
+    pub phonemes: String,
+    pub sample_rate: u32,
+    pub samples: usize,
+    pub format: AudioFormat,
+    pub cost: Cost,
+}
+
+/// `speak`'s `done` frame: the whole utterance's totals.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct SpeakReply {
+    pub parts: usize,
+    pub samples: u64,
+    pub sample_rate: u32,
+    pub voice: String,
+    pub backend: String,
+    pub model: String,
+    pub cost: Cost,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WorkerStatus { pub resident_mb: u64, pub loaded: Vec<String>, pub queued: u64, pub attributed_cpu_s: f64, pub attributed_gpu_s: f64, pub pid: u32 }
 
@@ -282,6 +389,32 @@ impl Client {
         serde_json::from_value(d).map_err(|e| Error::Protocol(format!("generate reply: {e}")))
     }
 
+    /// Text to speech (`speak`), charged to `job` ("" for none). `on_part` gets every chunk as it
+    /// arrives, with its samples as f32 (decoded from the requested format); an error it returns stops
+    /// the read and drops the connection (the worker then drops what is left of the request). Cancel
+    /// from another connection (`cancel(job)`) ends it with `Fail::Cancelled` after the chunk in flight.
+    pub fn speak(&mut self, req: &SpeakRequest, job: &str, mut on_part: impl FnMut(&SpeakPart, Vec<f32>) -> Result<(), Error>) -> Result<SpeakReply, Error> {
+        req.validate().map_err(|e| Error::Worker(Fail::Input(e)))?;
+        let mut j = serde_json::to_value(req).map_err(|e| Error::Protocol(e.to_string()))?;
+        j["op"] = json!("speak");
+        j["job"] = json!(job);
+        write_frame(&mut self.s, &j, &[])?;
+        loop {
+            let (r, b) = read_frame(&mut self.s)?;
+            match r["type"].as_str() {
+                Some("part") => {
+                    let p: SpeakPart = serde_json::from_value(r).map_err(|e| Error::Protocol(format!("speak part: {e}")))?;
+                    let v = p.format.decode(&b);
+                    if v.len() != p.samples { return Err(Error::Protocol(format!("speak part {}: {} samples announced, {} sent", p.index, p.samples, v.len()))); }
+                    on_part(&p, v)?;
+                }
+                Some("error") => return Err(Error::Worker(Fail::from_json(&r))),
+                Some("done") => return serde_json::from_value(r).map_err(|e| Error::Protocol(format!("speak reply: {e}"))),
+                other => return Err(Error::Protocol(format!("speak: unexpected frame {other:?}"))),
+            }
+        }
+    }
+
     /// Text embeddings (granite), each L2-normalised; plus the Backend stamp and the request's cost.
     pub fn embed_text(&mut self, chunks: &[String]) -> Result<(Vec<Vec<f32>>, String, f64, f64), Error> {
         let (d, b) = self.call(json!({"op": "embed_text", "job": "", "texts": chunks}), &[])?;
@@ -342,6 +475,33 @@ mod tests {
         assert!(GenerateRequest::chat(GRANITE_LM, vec![Message::new("tool", "x")]).validate().is_err());
         let j = serde_json::to_value(GenerateRequest::chat(GRANITE_LM, vec![Message::new("user", "hi")])).unwrap();
         assert!(j.get("prompt").is_none() && j["messages"][0]["role"] == "user");
+    }
+
+    #[test]
+    fn speak_request_shape_and_checks() {
+        let r: SpeakRequest = serde_json::from_value(json!({"model": "m", "text": "Hello.", "voice": "v", "lang": "en-us"})).unwrap();
+        assert_eq!((r.speed, r.format, r.seed), (1.0, AudioFormat::F32, 0));
+        assert!(r.validate().is_ok());
+        assert!(SpeakRequest { phonemes: Some("x".into()), ..r.clone() }.validate().is_err(), "text and phonemes");
+        assert!(SpeakRequest { text: None, ..r.clone() }.validate().is_err(), "neither");
+        assert!(SpeakRequest { text: Some(" \n".into()), ..r.clone() }.validate().is_err());
+        assert!(SpeakRequest { speed: 0.4, ..r.clone() }.validate().is_err());
+        assert!(SpeakRequest { speed: f32::NAN, ..r.clone() }.validate().is_err());
+        assert!(SpeakRequest { voice: String::new(), ..r.clone() }.validate().is_err());
+        let s: SpeakRequest = serde_json::from_value(json!({"model": "m", "phonemes": "hˈɛloʊ", "voice": "v", "lang": "en-us", "format": "s16", "speed": 1.2, "seed": 9})).unwrap();
+        assert_eq!((s.format, s.seed), (AudioFormat::S16, 9));
+        assert!(serde_json::to_value(&s).unwrap().get("text").is_none());
+    }
+
+    #[test]
+    fn audio_formats_round_trip() {
+        let v = [0.0f32, 0.5, -1.0, 1.5, -0.25];
+        assert_eq!(AudioFormat::F32.decode(&AudioFormat::F32.encode(&v)), v.to_vec());
+        let b = AudioFormat::S16.encode(&v);
+        assert_eq!(b.len(), 10);
+        assert_eq!(i16::from_le_bytes([b[6], b[7]]), 32767, "clamped");
+        let back = AudioFormat::S16.decode(&b);
+        assert!((back[1] - 0.5).abs() < 1e-4 && back[2] == -1.0);
     }
 
     #[test]
