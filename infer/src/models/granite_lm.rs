@@ -18,6 +18,8 @@
 //!   residual. The last layer stops after its K/V: nothing else of it is read. No head.
 //! - decode, one row: the same layers on K3 W_I8 (the same int8 bytes), final RMSNORM, K3 head to
 //!   f32 logits read back; argmax and top-k on the host (K9 takes at most 65536 ids).
+//!   A request's JSON Schema masks the host's choice to the tokens that keep the output valid
+//!   (`json_schema`); without one no mask is built.
 //! A prompt of n tokens prefills tokens 0..n-2 in chunks and feeds token n-1 to the decode step, whose
 //! logits give the first generated token.
 //!
@@ -45,6 +47,8 @@
 
 use crate::backend::Backend;
 use crate::blob::{self, Blob, Format};
+use crate::json_schema::{Grammar, Mask, Matcher, Vocab};
+use std::sync::Arc;
 use crate::ops;
 use crate::plan::{Builder, Kind, Program, RunStats, T};
 use crate::vk::*;
@@ -443,9 +447,11 @@ pub struct Cost { pub cpu_s: f64, pub gpu_s: f64 }
 /// the host samples from softmax(logits / temperature) restricted to the top_k ids (0: all) and then
 /// to the smallest prefix whose mass reaches top_p, in f64, with a draw keyed by (seed, step): the
 /// same request gives the same tokens. Stop strings end the text before their first occurrence.
+/// A schema restricts every choice to the tokens that keep the text a prefix of a value it accepts
+/// (`json_schema`); without one no mask exists and every id is a candidate.
 #[derive(Clone, Debug)]
-pub struct Sampling { pub temperature: f32, pub top_k: usize, pub top_p: f32, pub seed: u64, pub stop: Vec<String> }
-impl Default for Sampling { fn default() -> Self { Sampling { temperature: 0.0, top_k: 0, top_p: 1.0, seed: 0, stop: Vec::new() } } }
+pub struct Sampling { pub temperature: f32, pub top_k: usize, pub top_p: f32, pub seed: u64, pub stop: Vec<String>, pub schema: Option<Arc<Grammar>> }
+impl Default for Sampling { fn default() -> Self { Sampling { temperature: 0.0, top_k: 0, top_p: 1.0, seed: 0, stop: Vec::new(), schema: None } } }
 
 /// Why a run ended: a stop token or stop string, or max_new.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -462,13 +468,23 @@ fn draw(seed: u64, step: u64) -> f64 {
 }
 
 /// The next token of `logits` under `s` at decode step `step`.
-pub fn sample(logits: &[f32], s: &Sampling, step: u64) -> u32 {
+pub fn sample(logits: &[f32], s: &Sampling, step: u64) -> u32 { sample_in(logits, s, step, None) }
+
+/// `sample` among the ids `allowed` lets through (None: every id). The arithmetic over the
+/// candidates is the same either way; a mask only removes candidates.
+pub fn sample_in(logits: &[f32], s: &Sampling, step: u64, allowed: Option<&Mask>) -> u32 {
     if s.temperature <= 0.0 {
-        let mut best = 0usize;
-        for (i, &l) in logits.iter().enumerate() { if l > logits[best] { best = i; } }
+        let Some(m) = allowed else {
+            let mut best = 0usize;
+            for (i, &l) in logits.iter().enumerate() { if l > logits[best] { best = i; } }
+            return best as u32;
+        };
+        let mut it = m.ids().filter(|&i| (i as usize) < logits.len());
+        let mut best = it.next().unwrap_or(0) as usize;
+        for i in it { if logits[i as usize] > logits[best] { best = i as usize; } }
         return best as u32;
     }
-    let mut ids: Vec<u32> = (0..logits.len() as u32).collect();
+    let mut ids: Vec<u32> = match allowed { None => (0..logits.len() as u32).collect(), Some(m) => m.ids().filter(|&i| (i as usize) < logits.len()).collect() };
     ids.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]).then(a.cmp(&b)));
     if s.top_k > 0 { ids.truncate(s.top_k); }
     let t = s.temperature as f64;
@@ -506,6 +522,8 @@ pub struct Run {
     /// Prompt tokens whose cache rows a previous prefill wrote (skipped by this run).
     pub reused: usize,
     feed: u32,
+    /// The schema's automaton, from the first decode step of a run whose sampling has a schema.
+    matcher: Option<Matcher>,
 }
 
 pub struct GraniteLm {
@@ -527,6 +545,11 @@ pub struct GraniteLm {
     tick: u64,
     /// Rows copied out of and back into the cache, and their GPU seconds (the measure).
     pub snap_stats: SnapStats,
+    /// The vocabulary as bytes (schema masks); built at load, used only by constrained runs.
+    pub vocab: Vocab,
+    /// Host time spent building schema masks: the total and the longest single step's.
+    pub mask_s: f64,
+    pub max_mask_ms: f64,
 }
 
 /// A saved prefix: rows 0..tokens.len() of every layer's k and v, layer-major ([layer][k|v][row][KW]).
@@ -573,8 +596,11 @@ impl GraniteLm {
         let mut decode = build(dev, &weights, &cache, 1, Some(dec))?;
         decode.prog.calibrate(dev, slice_ms)?;
         profile("decode", &decode.prog);
-        Ok(GraniteLm { weights, cache, prefill, decode, dec, tokenizer: tokenizer(model_dir)?, gpu_s: 0.0, max_slice_ms: 0.0, busy: false, prefix: Vec::new(),
-            prefix_reuse: std::env::var("GRANITE_LM_PREFIX").map(|v| v != "0").unwrap_or(true), snaps: Vec::new(), snap_budget: 0, tick: 0, snap_stats: SnapStats::default() })
+        let tokenizer = tokenizer(model_dir)?;
+        let vocab = Vocab::from_tokenizer(&tokenizer, &STOP).map_err(Error::Input)?;
+        Ok(GraniteLm { weights, cache, prefill, decode, dec, tokenizer, gpu_s: 0.0, max_slice_ms: 0.0, busy: false, prefix: Vec::new(),
+            prefix_reuse: std::env::var("GRANITE_LM_PREFIX").map(|v| v != "0").unwrap_or(true), snaps: Vec::new(), snap_budget: 0, tick: 0, snap_stats: SnapStats::default(),
+            vocab, mask_s: 0.0, max_mask_ms: 0.0 })
     }
 
     pub fn encode(&self, prompt: &str) -> Result<Vec<u32>, Error> {
@@ -696,7 +722,7 @@ impl GraniteLm {
         self.busy = true;
         let plan = chunk_plan(fill - reused, buckets);
         let feed = *prompt.last().unwrap();
-        Ok(Run { prompt, max_new, forced, keep_steps, plan, next_chunk: 0, pos: reused, reused, tokens: Vec::new(), steps: Vec::new(), done: max_new == 0, cost: Cost { cpu_s: 0.0, gpu_s: copy_s }, sampling: Sampling::default(), finish: Finish::Length, feed })
+        Ok(Run { prompt, max_new, forced, keep_steps, plan, next_chunk: 0, pos: reused, reused, tokens: Vec::new(), steps: Vec::new(), done: max_new == 0, cost: Cost { cpu_s: 0.0, gpu_s: copy_s }, sampling: Sampling::default(), finish: Finish::Length, feed, matcher: None })
     }
 
     /// Advance a run by one unit. The run is done when `run.done`.
@@ -720,11 +746,27 @@ impl GraniteLm {
             let lg = self.decode.logits(dev)?;
             let s = top_k(&lg, 5);
             let i = run.tokens.len();
-            let tok = match &run.forced { Some(f) => f[i], None => sample(&lg, &run.sampling, i as u64) };
+            let tok = match (&run.forced, &run.sampling.schema) {
+                (Some(f), _) => f[i],
+                (None, None) => sample(&lg, &run.sampling, i as u64),
+                (None, Some(g)) => {
+                    let m = run.matcher.get_or_insert_with(|| Matcher::new(g.clone()));
+                    let t0 = std::time::Instant::now();
+                    let mask = m.mask(&self.vocab).map_err(|e| Error::Input(format!("schema: {e} (after {i} tokens)")))?;
+                    let ms = t0.elapsed().as_secs_f64() * 1e3;
+                    self.mask_s += ms / 1e3;
+                    self.max_mask_ms = self.max_mask_ms.max(ms);
+                    let t = sample_in(&lg, &run.sampling, i as u64, Some(&mask));
+                    if !m.advance(&self.vocab, t) { return Err(Error::Plan(format!("schema: token {t} from the mask does not advance the matcher"))); }
+                    t
+                }
+            };
             if run.keep_steps { run.steps.push(s); }
             run.tokens.push(tok);
             run.feed = tok;
-            if run.forced.is_none() && (STOP.contains(&tok) || self.stop_at(run).is_some()) { run.done = true; run.finish = Finish::Stop; }
+            // a schema decides the end: a closed value needs no end token
+            let closed = run.matcher.as_ref().is_some_and(Matcher::closed);
+            if run.forced.is_none() && (STOP.contains(&tok) || closed || self.stop_at(run).is_some()) { run.done = true; run.finish = Finish::Stop; }
             else if run.tokens.len() >= run.max_new { run.done = true; }
             st
         };
@@ -747,7 +789,13 @@ impl GraniteLm {
 
     /// Generate to the end in one call (the bench and the tests).
     pub fn generate(&mut self, dev: &mut Device, prompt: Vec<u32>, max_new: usize, forced: Option<Vec<u32>>, keep_steps: bool) -> Result<Run, Error> {
+        self.generate_with(dev, prompt, max_new, forced, keep_steps, Sampling::default())
+    }
+
+    /// `generate` under decode options (sampling, stop strings, a schema).
+    pub fn generate_with(&mut self, dev: &mut Device, prompt: Vec<u32>, max_new: usize, forced: Option<Vec<u32>>, keep_steps: bool, sampling: Sampling) -> Result<Run, Error> {
         let mut run = self.start(dev, prompt, max_new, forced, keep_steps)?;
+        run.sampling = sampling;
         while !run.done {
             if let Err(e) = self.step(dev, &mut run) { self.busy = false; return Err(e); }
         }
