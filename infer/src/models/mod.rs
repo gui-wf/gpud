@@ -8,6 +8,7 @@ pub mod parakeet;
 pub mod granite;
 pub mod granite_lm;
 pub mod pyannote;
+pub mod qwen_tts;
 
 use crate::Error;
 

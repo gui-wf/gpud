@@ -12,6 +12,8 @@ layout(constant_id = 2) const uint CH = 32; //@order
 layout(constant_id = 3) const uint MAXCH = 128;
 layout(constant_id = 4) const bool OUT_F32 = false;
 layout(constant_id = 5) const uint G = 5;
+// SLOTTED: the cache holds several sequences; row r's keys start at cache row kbase[r] (binding 5).
+layout(constant_id = 6) const bool SLOTTED = false;
 
 layout(std430, binding = 0) readonly buffer BufQ { float16_t q[]; };
 layout(std430, binding = 1) readonly buffer BufK { float16_t kc[]; };
@@ -19,11 +21,13 @@ layout(std430, binding = 2) readonly buffer BufV { float16_t vc[]; };
 layout(std430, binding = 3) writeonly buffer BufO16 { float16_t o16[]; };
 layout(std430, binding = 3) writeonly buffer BufO32 { float o32[]; };
 layout(std430, binding = 4) readonly buffer BufLen { uint rowlen[]; };
+layout(std430, binding = 5) readonly buffer BufBase { uint kbase[]; };
 
 layout(push_constant) uniform Push { uint HKV; uint CTX; uint q_st; uint o_st; float scale; } p;
 
 uint g_kvh;
-#define KEY_BASE(j) (((j) * p.HKV + g_kvh) * D)
+uint g_kb;
+#define KEY_BASE(j) (((g_kb + (j)) * p.HKV + g_kvh) * D)
 #define VAL_BASE(j) KEY_BASE(j)
 #include "attn_split.glsl"
 
@@ -31,6 +35,7 @@ void main() {
     const uint row = gl_WorkGroupID.x;
     const uint h = gl_WorkGroupID.y;
     g_kvh = h / G;
+    g_kb = SLOTTED ? kbase[row] : 0u;
     const uint n = min(rowlen[row], p.CTX);
     split_attend(row * p.q_st + h * D, n, p.scale, row * p.o_st + h * D, OUT_F32);
 }

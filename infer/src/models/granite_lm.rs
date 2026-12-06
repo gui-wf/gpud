@@ -322,7 +322,7 @@ pub fn build(dev: &mut Device, w: &Weights, cache: &Cache, rows: u32, dec: Optio
             ops::attn_flash(&mut c.b, &format!("{p}.attn"), AttnFlashContract { G: (HEADS / HKV) as u32, OUT_F32: false },
                 AttnFlashPush { R: rows, HKV: HKV as u32, CTX: CTX as u32, q_st: QW as u32, o_st: QW as u32, scale: ATTN_SCALE }, HEADS as u32, q, kc, vc, att, len)?;
         } else {
-        ops::attn_gqa(&mut c.b, &format!("{p}.attn"), AttnGqaContract { D: HD as u32, MAXCH: (CTX as u32).div_ceil(32), OUT_F32: false, G: (HEADS / HKV) as u32 },
+        ops::attn_gqa(&mut c.b, &format!("{p}.attn"), AttnGqaContract { D: HD as u32, MAXCH: (CTX as u32).div_ceil(32), OUT_F32: false, G: (HEADS / HKV) as u32, SLOTTED: false },
             AttnGqaPush { HKV: HKV as u32, CTX: CTX as u32, q_st: QW as u32, o_st: QW as u32, scale: ATTN_SCALE }, rows, HEADS as u32, q, kc, vc, att, len)?;
         }
         let x2 = c.lin(&format!("{p}.o"), att, QW, &format!("{p}.o"), D, Some(x), dec, None)?;

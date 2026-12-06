@@ -1,0 +1,158 @@
+#version 460
+// K21 tts: the small ops of Qwen3-TTS (models/qwen_tts.rs) between its GEMVs.
+//   MODE 0 QKN_ROPE  one workgroup of D threads per (row, head) of a fused q|k|v row [HQ | HKV | HKV]
+//                    heads of D (ldi, f32): q and k heads get the per-head RMSNorm (HF Qwen3RMSNorm order:
+//                    the f32 sum of squares as a fixed tree, x * rsqrt(mean + eps), then the weight; q
+//                    weights at g[0, D), k at g[D, 2D)) and HF rotate_half RoPE (table [*, D] f32, cos in
+//                    [0, D/2), sin in [D/2, D), indexed by pos[r]); q goes to o16 [rows, HQ D] (ldo),
+//                    k and v into cache row crow[r] = pos[rows + r] of kc / vc ([*, HKV D] f16).
+//   MODE 1 SAMPLE    one workgroup per row of V f32 logits (ld): the HF logits processors in HF order
+//                    (repetition penalty over the ids in the row's history bitmap, then ids in [lo, hi)
+//                    other than keep are -inf, keep too while rowp.z bit 0 is set), then greedy (the
+//                    rowp.w as f32 <= 0: the highest logit, lowest id on ties) or top-k sampling at that
+//                    temperature with a keyed uniform (rowp.x seed, rowp.y frame, gcol): the K best (logit
+//                    descending, id ascending) in K fixed tree rounds, softmax over them, inverse CDF.
+//                    The id goes to codes[r * ldc + gcol] and into the history bitmap; the row's embedding
+//                    table row (tab + id) of W f16 goes to xo [rows, W] f32 and into the frame sum acc:
+//                    acc_init 1 acc = e, 0 acc = acc + e, 2 acc = (acc + e) + trail (the HF order: the
+//                    sixteen codec embeddings summed in order, then the trailing text row).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint MODE = 0;
+layout(constant_id = 2) const uint D = 128;
+
+layout(std430, binding = 0) readonly buffer BufI { float xi[]; };
+layout(std430, binding = 1) writeonly buffer BufO16 { float16_t o16[]; };
+layout(std430, binding = 2) readonly buffer BufG { float gt[]; };
+layout(std430, binding = 3) readonly buffer BufPos { uint pos[]; };
+layout(std430, binding = 4) writeonly buffer BufK { float16_t kc[]; };
+layout(std430, binding = 5) writeonly buffer BufV { float16_t vc[]; };
+layout(std430, binding = 6) readonly buffer BufTab { float rope[]; };
+layout(std430, binding = 7) readonly buffer BufRow { uvec4 rowp[]; };
+layout(std430, binding = 8) buffer BufHist { uint hist[]; };
+layout(std430, binding = 9) writeonly buffer BufCodes { uint codes[]; };
+layout(std430, binding = 10) readonly buffer BufEmb { float16_t emb[]; };
+layout(std430, binding = 11) writeonly buffer BufXo { float xo[]; };
+layout(std430, binding = 12) buffer BufAcc { float acc[]; };
+layout(std430, binding = 13) readonly buffer BufTrail { float trail[]; };
+
+layout(push_constant) uniform Push {
+    uint rows; uint V; uint HQ; uint HKV; uint ldi; uint ldo; uint lo; uint hi; uint keep; uint topk;
+    uint gcol; uint ldc; uint tab; uint acc_init; uint W; float eps; float rep;
+} p;
+
+const uint WGMAX = 256u;
+const uint KMAX = 64u;
+const uint HWORDS = 128u;   // history bitmap words per row: V <= 4096
+shared float red[WGMAX];
+shared uint rid[WGMAX];
+shared uint taken[HWORDS];
+shared float tv[KMAX];
+shared uint ti[KMAX];
+shared uint chosen;
+
+uint pcg(uint v) {
+    uint s = v * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+// (a, ia) better than (b, ib): higher value, then lower id
+bool better(float a, uint ia, float b, uint ib) { return a > b || (a == b && ia < ib); }
+
+void qkn() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint r = gl_WorkGroupID.x;
+    const uint h = gl_WorkGroupID.y;
+    const uint col = h * D + tid;
+    const float x = xi[r * p.ldi + col];
+    const uint ps = pos[r], crow = pos[p.rows + r];
+    const uint KW = p.HKV * D;
+    if (h >= p.HQ + p.HKV) { vc[crow * KW + (col - (p.HQ + p.HKV) * D)] = float16_t(x); return; }
+    precise float sq = x * x;
+    red[tid] = sq;
+    barrier();
+    TREE_SUM(red, tid, D)
+    const float inv = rsqrt_acc(div_acc(red[0], float(D)) + p.eps);
+    const uint goff = h < p.HQ ? 0u : D;
+    // every thread normalises its own column and its rotate_half partner
+    const uint half_d = D / 2u;
+    const uint pc = tid < half_d ? tid + half_d : tid - half_d;
+    precise float t = x * inv;
+    precise float y = t * gt[goff + tid];
+    precise float tp = xi[r * p.ldi + h * D + pc] * inv;
+    precise float yp = tp * gt[goff + pc];
+    const uint j = tid % half_d;
+    const float cs = rope[ps * D + j], sn = rope[ps * D + half_d + j];
+    const float other = tid < half_d ? -yp : yp;
+    precise float t1 = y * cs;
+    precise float t2 = other * sn;
+    precise float o = t1 + t2;
+    if (h < p.HQ) o16[r * p.ldo + col] = float16_t(o);
+    else kc[crow * KW + (col - p.HQ * D)] = float16_t(o);
+}
+
+void sample_row() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint WG = gl_WorkGroupSize.x;
+    const uint r = gl_WorkGroupID.x;
+    const uvec4 rp = rowp[r];
+    const bool block_keep = (rp.z & 1u) != 0u;
+    const float temp = uintBitsToFloat(rp.w);
+    const bool greedy = !(temp > 0.0);
+    const uint K = greedy ? 1u : min(p.topk, KMAX);
+    for (uint w = tid; w < HWORDS; w += WG) taken[w] = 0u;
+    barrier();
+    for (uint k = 0u; k < K; ++k) {
+        float bv = F_NINF;
+        uint bi = 0xffffffffu;
+        for (uint i = tid; i < p.V; i += WG) {
+            if ((taken[i >> 5u] & (1u << (i & 31u))) != 0u) continue;
+            float l = xi[r * p.ldi + i];
+            if (p.rep != 1.0 && (hist[r * HWORDS + (i >> 5u)] & (1u << (i & 31u))) != 0u) l = l < 0.0 ? l * p.rep : div_acc(l, p.rep);
+            if (i >= p.lo && i < p.hi && (i != p.keep || block_keep)) l = F_NINF;
+            if (bi == 0xffffffffu || better(l, i, bv, bi)) { bv = l; bi = i; }
+        }
+        red[tid] = bv;
+        rid[tid] = bi;
+        barrier();
+        for (uint s = WG / 2u; s > 0u; s >>= 1u) {
+            if (tid < s && rid[tid + s] != 0xffffffffu && (rid[tid] == 0xffffffffu || better(red[tid + s], rid[tid + s], red[tid], rid[tid]))) { red[tid] = red[tid + s]; rid[tid] = rid[tid + s]; }
+            barrier();
+        }
+        if (tid == 0u) { tv[k] = red[0]; ti[k] = rid[0]; taken[rid[0] >> 5u] |= 1u << (rid[0] & 31u); }
+        barrier();
+    }
+    if (tid == 0u) {
+        uint id = ti[0];
+        if (!greedy) {
+            precise float sum = 0.0;
+            for (uint k = 0u; k < K; ++k) { float e = exp_acc(div_acc(tv[k] - tv[0], temp)); tv[k] = e; sum = sum + e; }
+            const uint key = pcg(rp.x ^ pcg(rp.y * 64u + p.gcol));
+            const float u = float(key >> 8u) * (1.0 / 16777216.0);
+            precise float target = u * sum;
+            precise float c = 0.0;
+            id = ti[K - 1u];
+            for (uint k = 0u; k < K; ++k) { c = c + tv[k]; if (target < c && tv[k] > 0.0) { id = ti[k]; break; } }
+        }
+        chosen = id;
+        codes[r * p.ldc + p.gcol] = id;
+        if (p.rep != 1.0) hist[r * HWORDS + (id >> 5u)] |= 1u << (id & 31u);
+    }
+    barrier();
+    const uint id = chosen;
+    for (uint c = tid; c < p.W; c += WG) {
+        const float e = float(emb[(p.tab + id) * p.W + c]);
+        xo[r * p.W + c] = e;
+        const uint k = r * p.W + c;
+        if (p.acc_init == 1u) acc[k] = e;
+        else if (p.acc_init == 0u) { precise float s = acc[k] + e; acc[k] = s; }
+        else { precise float s = acc[k] + e; precise float s2 = s + trail[k]; acc[k] = s2; }
+    }
+}
+
+void main() {
+    if (MODE == 0u) qkn(); else sample_row();
+}

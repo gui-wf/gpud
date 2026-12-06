@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 pub use forced::{grid1d, ConvA, GemmKernel, Offs, SHARED_MAX, blk_shared_bytes, wmma_shared_bytes};
 // K20 (lm_glue) has no device choice: its three modes run at once, from their arguments
-pub use forced::{rmsnorm, rope_kv, swiglu};
+pub use forced::{rmsnorm, rope_kv, swiglu, swiglu_to, tts_qkn, tts_sample};
 
 // ------------------------------------------------------------------------------------ shared helpers
 
@@ -525,9 +525,15 @@ pub fn attn_gqa_candidates(caps: &Caps, k: &Key, _rows: u32, fixed: Option<&(Ker
 /// Causal GQA attention of decoder rows over one sequence's cache (see `forced::attn_gqa`).
 #[allow(clippy::too_many_arguments)]
 pub fn attn_gqa(b: &mut Builder, label: &str, c: AttnGqaContract, p: AttnGqaPush, rows: u32, heads: u32, q: T, kc: T, vc: T, o: T, rowlen: T) -> Result<(), Error> {
+    attn_gqa_slotted(b, label, c, p, rows, heads, q, kc, vc, o, rowlen, None)
+}
+
+/// `attn_gqa` over a multi-sequence cache (see `forced::attn_gqa_slotted`); c.SLOTTED iff `kbase`.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_gqa_slotted(b: &mut Builder, label: &str, c: AttnGqaContract, p: AttnGqaPush, rows: u32, heads: u32, q: T, kc: T, vc: T, o: T, rowlen: T, kbase: Option<T>) -> Result<(), Error> {
     let ce = c.entries();
     let lab = label.to_string();
-    let realize: Realize = Rc::new(move |b, s| forced::attn_gqa(b, &lab, AttnGqaSpec::from_entries(&s.entries(&ce)), p, rows, heads, q, kc, vc, o, rowlen));
+    let realize: Realize = Rc::new(move |b, s| forced::attn_gqa_slotted(b, &lab, AttnGqaSpec::from_entries(&s.entries(&ce)), p, rows, heads, q, kc, vc, o, rowlen, kbase));
     b.scheduled(label, Key::new("attn_gqa", &c.entries(), &[p.CTX, p.HKV]), rows, attn_gqa_candidates, realize);
     Ok(())
 }
@@ -1787,6 +1793,14 @@ pub fn gemm_i8(b: &mut Builder, label: &str, s: GemmI8Spec, p: GemmI8Push, a: T,
 /// G = heads / HKV) over a single-sequence cache [CTX, HKV, D]; rowlen u32 per row.
 #[allow(clippy::too_many_arguments)]
 pub fn attn_gqa(b: &mut Builder, label: &str, s: AttnGqaSpec, p: AttnGqaPush, rows: u32, heads: u32, q: T, kc: T, vc: T, o: T, rowlen: T) -> Result<(), Error> {
+    attn_gqa_slotted(b, label, s, p, rows, heads, q, kc, vc, o, rowlen, None)
+}
+
+/// K19 over a cache of several sequences: with `kbase` (u32 per row, SLOTTED), row r's keys are cache
+/// rows kbase[r] .. kbase[r] + len[r] of kc / vc, which then hold p.CTX rows in all.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_gqa_slotted(b: &mut Builder, label: &str, s: AttnGqaSpec, p: AttnGqaPush, rows: u32, heads: u32, q: T, kc: T, vc: T, o: T, rowlen: T, kbase: Option<T>) -> Result<(), Error> {
+    if s.SLOTTED != kbase.is_some() { return Err(Error::Plan(format!("{label}: SLOTTED and kbase disagree"))); }
     if s.MAXCH * s.CH < p.CTX { return Err(Error::Plan(format!("{label}: MAXCH * CH < CTX"))); }
     if p.HKV == 0 || heads % p.HKV != 0 || s.G != heads / p.HKV { return Err(Error::Plan(format!("{label}: G must be heads / HKV"))); }
     let (r, h, hk, d, ctx) = (rows as u64, heads as u64, p.HKV as u64, s.D as u64, p.CTX as u64);
@@ -1806,7 +1820,8 @@ pub fn attn_gqa(b: &mut Builder, label: &str, s: AttnGqaSpec, p: AttnGqaPush, ro
     let (eo, mut r0, mut part) = (e(s.OUT_F32), 0u64, 0);
     while r0 < r {
         let n = per.min(r - r0);
-        let binds = [Bind::r(0, q).at(r0 * p.q_st as u64 * 2, 0), Bind::r(1, kc), Bind::r(2, vc), Bind::w(3, o).at(r0 * p.o_st as u64 * eo, 0), Bind::r(4, rowlen).at(r0 * 4, n * 4)];
+        let mut binds = vec![Bind::r(0, q).at(r0 * p.q_st as u64 * 2, 0), Bind::r(1, kc), Bind::r(2, vc), Bind::w(3, o).at(r0 * p.o_st as u64 * eo, 0), Bind::r(4, rowlen).at(r0 * 4, n * 4)];
+        if let Some(t) = kbase { binds.push(Bind::r(5, t).at(r0 * 4, n * 4)); }
         let lab = if per < r { format!("{label}#{part}") } else { label.to_string() };
         b.op(&lab, &s, &p, [n as u32, heads, 1], &binds, t_of(n))?;
         r0 += n;
@@ -1842,11 +1857,14 @@ pub fn rope_kv(b: &mut Builder, label: &str, p: LmGluePush, ctx: u32, qkv: T, q:
 }
 
 /// K20 SWIGLU: gate|up rows f32 [rows, 2 W] (ldi) -> silu(gate) * up, f16 [rows, W] (ldo).
-pub fn swiglu(b: &mut Builder, label: &str, p: LmGluePush, gu: T, y: T) -> Result<(), Error> {
+pub fn swiglu(b: &mut Builder, label: &str, p: LmGluePush, gu: T, y: T) -> Result<(), Error> { swiglu_to(b, label, false, p, gu, y) }
+
+/// K20 SWIGLU with f16 (`out_f32` false) or f32 output.
+pub fn swiglu_to(b: &mut Builder, label: &str, out_f32: bool, p: LmGluePush, gu: T, y: T) -> Result<(), Error> {
     let (r, w) = (p.rows as u64, p.W as u64);
     need(b, label, gu, extent(&[(r, p.ldi as u64)], 2 * w) * 4)?;
-    need(b, label, y, extent(&[(r, p.ldo as u64)], w) * 2)?;
-    b.op(label, &LmGlueSpec { MODE: 2, OUT_F32: false }, &p, grid1d(r * w), &[Bind::r(0, gu), Bind::w(1, y)], b.rates.est((r * w * 40) as f64, (r * w * 10) as f64))
+    need(b, label, y, extent(&[(r, p.ldo as u64)], w) * e(out_f32))?;
+    b.op(label, &LmGlueSpec { MODE: 2, OUT_F32: out_f32 }, &p, grid1d(r * w), &[Bind::r(0, gu), Bind::w(1, y)], b.rates.est((r * w * 40) as f64, (r * w * 10) as f64))
 }
 
 /// K18's pre-flight rate: the device's K1 GEMM rate (on the 860M 0.1 TFLOP/s, ESTIMATED and kept low:
@@ -1884,5 +1902,44 @@ pub fn attn_flash(b: &mut Builder, label: &str, s: AttnFlashSpec, p: AttnFlashPu
         part += 1;
     }
     Ok(())
+}
+
+/// K21 QKN_ROPE (Qwen3-TTS): fused q|k|v rows f32 [rows, (HQ + 2 HKV) D] (ldi) -> per-head RMSNorm
+/// (g: q weights [D] then k weights [D], f32) and RoPE (table [*, D] f32 at pos[r]) of q into q16
+/// [rows, HQ D] (ldo), of k into cache row pos[rows + r] of kc, v copied into vc ([*, HKV D] f16).
+#[allow(clippy::too_many_arguments)]
+pub fn tts_qkn(b: &mut Builder, label: &str, p: TtsPush, d: u32, cache_rows: u64, table_rows: u64, qkv: T, q: T, g: T, pos: T, kc: T, vc: T, table: T) -> Result<(), Error> {
+    let (r, dd) = (p.rows as u64, d as u64);
+    let heads = (p.HQ + 2 * p.HKV) as u64;
+    need(b, label, qkv, extent(&[(r, p.ldi as u64)], heads * dd) * 4)?;
+    need(b, label, q, extent(&[(r, p.ldo as u64)], p.HQ as u64 * dd) * 2)?;
+    need(b, label, g, 2 * dd * 4)?;
+    need(b, label, pos, 2 * r * 4)?;
+    need(b, label, kc, cache_rows * p.HKV as u64 * dd * 2)?;
+    need(b, label, vc, cache_rows * p.HKV as u64 * dd * 2)?;
+    need(b, label, table, table_rows * dd * 4)?;
+    let binds = [Bind::r(0, qkv), Bind::w(1, q), Bind::r(2, g), Bind::r(3, pos), Bind::w(4, kc), Bind::w(5, vc), Bind::r(6, table)];
+    b.op(label, &TtsSpec { WG_X: d, MODE: 0, D: d }, &p, [p.rows, heads as u32, 1], &binds, b.rates.est((r * heads * dd * 12) as f64, (r * heads * dd * 8) as f64))
+}
+
+/// K21 SAMPLE (Qwen3-TTS): one code per row from f32 logits [rows, V] (ldi), its id into codes
+/// [rows, ldc] at gcol and the history bitmap hist [rows, 128] u32, its embedding (row tab + id of the
+/// f16 table emb [*, W]) into xo [rows, W] f32 and the frame sum acc (acc_init, trail [rows, W] f32).
+#[allow(clippy::too_many_arguments)]
+pub fn tts_sample(b: &mut Builder, label: &str, p: TtsPush, emb_rows: u64, logits: T, rowp: T, hist: T, codes: T, emb: T, xo: T, acc: T, trail: T) -> Result<(), Error> {
+    let r = p.rows as u64;
+    if p.V > 4096 || p.topk > 64 { return Err(Error::Plan(format!("{label}: V <= 4096 and top-k <= 64"))); }
+    need(b, label, logits, extent(&[(r, p.ldi as u64)], p.V as u64) * 4)?;
+    need(b, label, rowp, r * 16)?;
+    need(b, label, hist, r * 128 * 4)?;
+    need(b, label, codes, extent(&[(r, p.ldc as u64)], p.gcol as u64 + 1) * 4)?;
+    need(b, label, emb, emb_rows * p.W as u64 * 2)?;
+    if emb_rows < p.tab as u64 + p.V as u64 { return Err(Error::Plan(format!("{label}: table rows {emb_rows} < tab + V"))); }
+    need(b, label, xo, r * p.W as u64 * 4)?;
+    need(b, label, acc, r * p.W as u64 * 4)?;
+    need(b, label, trail, r * p.W as u64 * 4)?;
+    let binds = [Bind::r(0, logits), Bind::r(7, rowp), Bind::rw(8, hist), Bind::w(9, codes), Bind::r(10, emb), Bind::w(11, xo), Bind::rw(12, acc), Bind::r(13, trail)];
+    let k = p.topk.max(1) as u64;
+    b.op(label, &TtsSpec { WG_X: 256, MODE: 1, D: 128 }, &p, [p.rows, 1, 1], &binds, b.rates.est((r * p.V as u64 * k * 6) as f64, (r * p.V as u64 * 4 * k + r * p.W as u64 * 14) as f64))
 }
 }

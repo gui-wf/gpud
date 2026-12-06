@@ -82,6 +82,8 @@ fn main() {
         Some("granite-embed") => granite_embed(&args),
         Some("pack-granite-lm") => pack_granite_lm(&args),
         Some("granite-lm") => granite_lm(&args),
+        Some("pack-qwen-tts") => pack_qwen_tts(&args),
+        Some("qwen-tts") => qwen_tts(&args),
         _ => { eprintln!("usage: spirivia-infer facts | verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate] | bench [--rounds N] [--json FILE] | pack-w2v SAFETENSORS BLOB | align --blob BLOB --req REQ.json [--precision f16|split] [--batch N] [--out OUT.json] [--validate]"); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e}"); std::process::exit(1); }
@@ -690,5 +692,54 @@ fn granite_lm(args: &[String]) -> Result<(), Error> {
     }));
     if !msgs.is_empty() { eprintln!("validation:\n{}", msgs.iter().take(20).cloned().collect::<Vec<_>>().join("\n")); }
     g.free(&mut dev);
+    Ok(())
+}
+
+fn pack_qwen_tts(args: &[String]) -> Result<(), Error> {
+    use spirivia_infer::models::qwen_tts;
+    let (Some(dir), Some(out)) = (args.get(2), args.get(3)) else { return Err(Error::Input("pack-qwen-tts <model dir> <out.blob>".into())) };
+    let t0 = std::time::Instant::now();
+    qwen_tts::pack(std::path::Path::new(dir), std::path::Path::new(out))?;
+    let b = blob::Blob::open(std::path::Path::new(out))?;
+    b.verify()?;
+    println!("{}", serde_json::json!({"entries": b.entries.len(), "wall_s": t0.elapsed().as_secs_f64(), "cpu_s": cpu_s()}));
+    Ok(())
+}
+
+/// qwen-tts --model-dir DIR --blob BLOB --voice VOICE --text T [--text T2 ...] [--lang L] [--temp X]
+/// [--seed N] [--max-frames N] [--out codes.json]: codes of each text, generated together.
+fn qwen_tts(args: &[String]) -> Result<(), Error> {
+    use spirivia_infer::models::qwen_tts::{self, QwenTts, Sampling, Voice};
+    let need = |k: &str| arg(args, k).ok_or_else(|| Error::Input(format!("qwen-tts needs {k}")));
+    let texts: Vec<String> = args.windows(2).filter(|w| w[0] == "--text").map(|w| w[1].clone()).collect();
+    if texts.is_empty() { return Err(Error::Input("qwen-tts needs --text".into())); }
+    let t0 = std::time::Instant::now();
+    let c0 = cpu_s();
+    let mut dev = Device::open(DeviceOptions { validation: args.iter().any(|a| a == "--validate"), cache_dir: arg(args, "--cache").map(PathBuf::from) })?;
+    let md = PathBuf::from(need("--model-dir")?);
+    let mut m = QwenTts::load(&mut dev, &md, std::path::Path::new(&need("--blob")?), spirivia_infer::plan::DEFAULT_SLICE_MS, texts.len())?;
+    let wall_load = t0.elapsed().as_secs_f64();
+    let voice = Voice::load(std::path::Path::new(&need("--voice")?))?;
+    let lang = qwen_tts::language_id(&arg(args, "--lang").unwrap_or_else(|| "english".into()))?;
+    let temp: f32 = arg(args, "--temp").and_then(|s| s.parse().ok()).unwrap_or(qwen_tts::TEMPERATURE);
+    let seed: u32 = arg(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let max_frames: usize = arg(args, "--max-frames").and_then(|s| s.parse().ok()).unwrap_or(600);
+    let tp = std::time::Instant::now();
+    let prompts = texts.iter().map(|t| qwen_tts::prompt(&m.weights, &m.tokenizer, &voice, t, lang)).collect::<Result<Vec<_>, _>>()?;
+    let prompt_s = tp.elapsed().as_secs_f64();
+    let samp: Vec<Sampling> = (0..texts.len()).map(|i| Sampling { temperature: temp, seed: seed.wrapping_add(i as u32), max_frames }).collect();
+    let tg = std::time::Instant::now();
+    let g0 = m.gpu_s;
+    let mut first: Option<f64> = None;
+    let codes = m.generate(&mut dev, &prompts, &samp, |_, _| { if first.is_none() { first = Some(tg.elapsed().as_secs_f64()); } })?;
+    let gen_s = tg.elapsed().as_secs_f64();
+    let frames: usize = codes.iter().map(|c| c.len()).sum();
+    if let Some(o) = arg(args, "--out") { std::fs::write(o, serde_json::json!({"codes": codes}).to_string())?; }
+    let msgs = dev.take_messages();
+    println!("{}", serde_json::json!({"texts": texts.len(), "frames": codes.iter().map(|c| c.len()).collect::<Vec<_>>(), "wall_load_s": wall_load, "prompt_s": prompt_s,
+        "gen_wall_s": gen_s, "gen_gpu_s": m.gpu_s - g0, "first_frame_s": first, "ms_per_frame_step": gen_s * 1e3 / (frames as f64 / texts.len() as f64).max(1.0),
+        "audio_s": frames as f64 * 0.08, "max_slice_ms": m.max_slice_ms, "cpu_total_s": cpu_s() - c0, "validation_messages": msgs.len()}));
+    if !msgs.is_empty() { eprintln!("validation:\n{}", msgs.iter().take(20).cloned().collect::<Vec<_>>().join("\n")); }
+    m.free(&mut dev);
     Ok(())
 }
