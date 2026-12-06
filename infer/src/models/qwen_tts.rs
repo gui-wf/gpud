@@ -202,7 +202,12 @@ pub struct Weights {
     /// int8 entries: byte offset of the per-row scales
     scales: HashMap<String, u64>,
     fc1: Vec<f32>, fc1b: Vec<f32>, fc2: Vec<f32>, fc2b: Vec<f32>,
+    /// Projected text rows by token id (a voice's transcript and the special rows recur in every
+    /// prompt); cleared when it passes MEMO_TOKENS.
+    memo: std::sync::Mutex<HashMap<u32, Vec<f32>>>,
 }
+
+const MEMO_TOKENS: usize = 4096;
 
 fn f32_of(b: &[u8]) -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
 fn f16_row(t: &[u8], row: usize, w: usize) -> impl Iterator<Item = f32> + '_ {
@@ -219,7 +224,7 @@ impl Weights {
         }
         let (fc1, fc1b, fc2, fc2b) = (f32_of(b.bytes("text.fc1")?), f32_of(b.bytes("text.fc1b")?), f32_of(b.bytes("text.fc2")?), f32_of(b.bytes("text.fc2b")?));
         let scales = b.entries.values().filter(|e| e.format == Format::I8Rows).map(|e| (e.name.clone(), e.scale_offset)).collect();
-        Ok(Weights { address: b.index_hash, blob: b, bufs, scales, fc1, fc1b, fc2, fc2b })
+        Ok(Weights { address: b.index_hash, blob: b, bufs, scales, fc1, fc1b, fc2, fc2b, memo: Default::default() })
     }
     /// The precision this blob was packed in (by its entries' formats).
     pub fn quant(&self) -> Quant {
@@ -231,6 +236,18 @@ impl Weights {
     /// The text projection of each token: fc2(silu(fc1(emb) + b1)) + b2, f32 with f64 sums, on four
     /// threads.
     pub fn text_rows(&self, ids: &[u32]) -> Result<Vec<f32>, Error> {
+        let mut memo = self.memo.lock().unwrap_or_else(|e| e.into_inner());
+        let mut miss: Vec<u32> = ids.iter().copied().filter(|i| !memo.contains_key(i)).collect();
+        miss.sort_unstable();
+        miss.dedup();
+        if !miss.is_empty() {
+            let rows = self.text_rows_uncached(&miss)?;
+            if memo.len() + miss.len() > MEMO_TOKENS { memo.clear(); }
+            for (i, r) in miss.iter().zip(rows.chunks_exact(D)) { memo.insert(*i, r.to_vec()); }
+        }
+        Ok(ids.iter().flat_map(|i| memo[i].iter().copied()).collect())
+    }
+    fn text_rows_uncached(&self, ids: &[u32]) -> Result<Vec<f32>, Error> {
         let t = self.blob.bytes("text.emb")?;
         if let Some(&id) = ids.iter().find(|&&i| i as usize >= TEXT_VOCAB) { return Err(Error::Input(format!("text token {id} outside the vocabulary"))); }
         let (fc1, fc1b, fc2, fc2b) = (&self.fc1[..], &self.fc1b[..], &self.fc2[..], &self.fc2b[..]);
@@ -532,7 +549,9 @@ impl TtsProg {
     pub fn run_frame(&self, dev: &mut Device, x: Option<&[f32]>, at: &[RowAt], trail: &[f32], rowp: &[[u32; 4]]) -> Result<RunStats, Error> {
         let r = self.rows as usize;
         if at.len() != r || trail.len() != r * D || rowp.len() != r { return Err(Error::Input(format!("frame of {} rows on a {r}-row program", at.len()))); }
-        for (i, a) in at.iter().enumerate() { if a.slot != i { return Err(Error::Input("frame row r must be slot r".into())); } }
+        // row r is slot r (its sampler history and predictor rows are row r); a 1-row program may run
+        // any talker slot (the caller clears history row 0 when the sequence starts)
+        if r > 1 { for (i, a) in at.iter().enumerate() { if a.slot != i { return Err(Error::Input("frame row r must be slot r".into())); } } }
         let len: Vec<u32> = at.iter().map(|a| (a.pos + 1) as u32).collect();
         match x {
             Some(x) => self.write_rows(dev, x, at, &len)?,
@@ -618,7 +637,10 @@ pub fn tokenizer(model_dir: &Path) -> Result<tokenizers::Tokenizer, Error> {
 
 /// A sequence's talker prompt: the prefill rows (f32 [n, D]) and the trailing text rows the frames
 /// add one by one (then tts_pad).
-pub struct Prompt { pub rows: Vec<f32>, pub trailing: Vec<f32>, pub tts_pad: Vec<f32> }
+/// `prefix`: the leading rows that depend only on the voice and the language (the chat header, the
+/// codec tags and the speaker row, then the voice's transcript against its first codes): their keys
+/// and values are the same for every sentence, so `QwenTts::seq` restores them instead of recomputing.
+pub struct Prompt { pub rows: Vec<f32>, pub trailing: Vec<f32>, pub tts_pad: Vec<f32>, pub prefix: usize }
 
 /// The reference's `generate` prompt in voice-clone ICL streaming mode (generate_icl_prompt).
 pub fn prompt(w: &Weights, tok: &tokenizers::Tokenizer, voice: &Voice, text: &str, lang: Option<u32>) -> Result<Prompt, Error> {
@@ -643,6 +665,7 @@ pub fn prompt(w: &Weights, tok: &tokenizers::Tokenizer, voice: &Voice, text: &st
     }
     // ICL: text (reference transcript, then the text, then tts_eos) against codec (bos, then the
     // reference frames as the sum of their 16 code embeddings)
+    let nref = rids.len() - 5;
     let mut tids = rids[3..rids.len() - 2].to_vec();
     tids.extend_from_slice(&ids[3..ids.len() - 5]);
     let mut text_rows = w.text_rows(&tids)?;
@@ -657,6 +680,7 @@ pub fn prompt(w: &Weights, tok: &tokenizers::Tokenizer, voice: &Voice, text: &st
         crow.extend(s);
     }
     let (tl, cl) = (text_rows.len() / D, crow.len() / D);
+    let prefix = rows.len() / D + nref.min(cl);
     let trailing;
     if tl > cl {
         rows.extend(add(&text_rows[..cl * D], &crow));
@@ -668,7 +692,8 @@ pub fn prompt(w: &Weights, tok: &tokenizers::Tokenizer, voice: &Voice, text: &st
         }
         trailing = tts_pad.clone();
     }
-    Ok(Prompt { rows, trailing, tts_pad })
+    let prefix = prefix.min(rows.len() / D - 2);
+    Ok(Prompt { rows, trailing, tts_pad, prefix })
 }
 
 // ------------------------------------------------------------------------------------------- engine
@@ -698,7 +723,19 @@ pub struct QwenTts {
     pub tokenizer: tokenizers::Tokenizer,
     pub gpu_s: f64,
     pub max_slice_ms: f64,
+    /// Cached prompt prefixes: (hash of the prefix rows, rows, K/V [TLAYERS x 2, rows, KW] f32).
+    stash: Vec<([u8; 32], usize, Buffer)>,
 }
+
+/// Prefixes kept (one per voice and language in use).
+const STASH: usize = 4;
+
+/// One sequence driven a step at a time (`QwenTts::seq`): the streaming speak path.
+pub struct Seq { pub slot: usize, pub samp: Sampling, next_row: usize, pos: usize, fs: usize, pub attempt: u32, pub frames: usize, started: bool, pub end: Option<End> }
+
+/// What `QwenTts::seq_frame` did: a frame's codes (None for EOS), and whether the sequence ended
+/// there or starts over (a re-roll: prefill again before the next frame).
+pub struct StepOut { pub codes: Option<[u32; GROUPS]>, pub end: Option<End>, pub reroll: bool }
 
 /// Per sequence options: temperature 0 is greedy; the seed keys its draws. A sequence that reaches
 /// max_frames without EOS starts over on a fresh seed (`reroll_seed`) up to `rerolls` times, then
@@ -738,7 +775,7 @@ impl QwenTts {
             profile(&format!("frame {r}"), &f.prog);
             frames.push(f);
         }
-        Ok(QwenTts { weights, state, prefill, frames, tokenizer: tokenizer(model_dir)?, gpu_s: 0.0, max_slice_ms: 0.0 })
+        Ok(QwenTts { weights, state, prefill, frames, tokenizer: tokenizer(model_dir)?, gpu_s: 0.0, max_slice_ms: 0.0, stash: Vec::new() })
     }
 
     fn note(&mut self, s: &RunStats) { self.gpu_s += s.gpu_s; self.max_slice_ms = self.max_slice_ms.max(s.max_slice_ms()); }
@@ -869,7 +906,109 @@ impl QwenTts {
         Ok(())
     }
 
+    /// Copy the prefix K/V of `slot` to the stash (`out`) or back (`!out`).
+    fn stash_copy(&mut self, dev: &mut Device, slot: usize, rows: usize, buf: &Buffer, out: bool) -> Result<(), Error> {
+        let n = (rows * KW * 4) as u64;
+        let at = (slot * CTX * KW * 4) as u64;
+        let sb = Device::handle(buf);
+        let mut reg = Vec::with_capacity(2 * TLAYERS);
+        for l in 0..TLAYERS {
+            for (k, c) in [(0, &self.state.tk[l]), (1, &self.state.tv[l])] {
+                let so = ((2 * l + k) as u64) * n;
+                reg.push(if out { (Device::handle(c), at, sb, so, n) } else { (sb, so, Device::handle(c), at, n) });
+            }
+        }
+        self.gpu_s += dev.copy_timed(&reg)?;
+        Ok(())
+    }
+
+    fn prefix_key(p: &Prompt) -> [u8; 32] { *blake3::hash(&f32b(&p.rows[..p.prefix * D])).as_bytes() }
+
+    /// Start sequence `p` in talker `slot` (any slot: the 1-row frame program reads it from the row's
+    /// position): its cached prefix K/V restored if this voice and language were seen, so `seq_prefill`
+    /// runs only the rows after it. A row's K/V depend only on the rows before it in its own slot, so
+    /// a restored prefix is bit-identical to a recomputed one.
+    pub fn seq(&mut self, dev: &mut Device, slot: usize, p: &Prompt, samp: Sampling) -> Result<Seq, Error> {
+        let m = p.rows.len() / D;
+        if m < 2 || m >= CTX / 2 || slot >= SLOTS { return Err(Error::Input(format!("qwen-tts: prompt of {m} rows in slot {slot}"))); }
+        let mut s = Seq { slot, samp, next_row: 0, pos: m - 1, fs: 0, attempt: 0, frames: 0, started: false, end: None };
+        self.restore(dev, &mut s, p)?;
+        Ok(s)
+    }
+    fn restore(&mut self, dev: &mut Device, s: &mut Seq, p: &Prompt) -> Result<(), Error> {
+        s.next_row = 0;
+        if p.prefix == 0 { return Ok(()); }
+        let key = Self::prefix_key(p);
+        if let Some(i) = self.stash.iter().position(|e| e.0 == key && e.1 == p.prefix) {
+            let e = self.stash.remove(i);
+            let r = self.stash_copy(dev, s.slot, e.1, &e.2, false);
+            self.stash.push(e);
+            r?;
+            s.next_row = p.prefix;
+        }
+        Ok(())
+    }
+    /// Whether `s` is prefilled (ready for `seq_frame`).
+    pub fn seq_ready(s: &Seq, p: &Prompt) -> bool { s.next_row >= p.rows.len() / D - 1 }
+    /// One prefill run (up to PREFILL_ROWS rows) of `s`; true once it is ready.
+    pub fn seq_prefill(&mut self, dev: &mut Device, s: &mut Seq, p: &Prompt) -> Result<bool, Error> {
+        let m = p.rows.len() / D;
+        if Self::seq_ready(s, p) { return Ok(true); }
+        let k = (PREFILL_ROWS as usize).min(m - 1 - s.next_row);
+        let at: Vec<RowAt> = (s.next_row..s.next_row + k).map(|i| RowAt { slot: s.slot, pos: i }).collect();
+        let before = s.next_row;
+        let st = self.prefill.run_prefill(dev, &p.rows[s.next_row * D..(s.next_row + k) * D], &at)?;
+        self.note(&st);
+        s.next_row += k;
+        // the run that crossed the prefix: stash it once
+        if p.prefix > 0 && before < p.prefix && s.next_row >= p.prefix {
+            let key = Self::prefix_key(p);
+            if !self.stash.iter().any(|e| e.0 == key && e.1 == p.prefix) {
+                if self.stash.len() >= STASH { let e = self.stash.remove(0); dev.free(e.2); }
+                let buf = dev.alloc(Residence::Gtt, (2 * TLAYERS * p.prefix * KW * 4) as u64)?;
+                if let Err(e) = self.stash_copy(dev, s.slot, p.prefix, &buf, true) { dev.free(buf); return Err(e); }
+                self.stash.push((key, p.prefix, buf));
+            }
+        }
+        Ok(Self::seq_ready(s, p))
+    }
+    /// One frame of `s` on the 1-row frame program (prefilled first).
+    pub fn seq_frame(&mut self, dev: &mut Device, s: &mut Seq, p: &Prompt) -> Result<StepOut, Error> {
+        if !Self::seq_ready(s, p) || s.end.is_some() { return Err(Error::Plan("qwen-tts: a frame of a sequence not ready".into())); }
+        let m = p.rows.len() / D;
+        let x = if s.started { None } else {
+            // the 1-row program's sampler history is row 0, whatever the talker slot
+            self.state.clear_hist(dev, 0)?;
+            Some(&p.rows[(m - 1) * D..])
+        };
+        s.started = true;
+        let t = p.trailing.len() / D;
+        let trail = if s.fs < t { &p.trailing[s.fs * D..(s.fs + 1) * D] } else { &p.tts_pad[..] };
+        let rowp = [[reroll_seed(s.samp.seed, s.attempt), s.fs as u32, (s.fs < 2) as u32, s.samp.temperature.to_bits()]];
+        let prog = &self.frames[0];
+        let st = prog.run_frame(dev, x, &[RowAt { slot: s.slot, pos: s.pos.min(CTX - 2) }], trail, &rowp)?;
+        let codes = prog.codes(dev)?[0];
+        self.note(&st);
+        s.fs += 1;
+        let eos = codes[0] == CODEC_EOS;
+        if !eos { s.frames += 1; s.pos += 1; }
+        let cap = s.frames >= s.samp.max_frames || s.pos >= CTX - 2;
+        if cap && !eos && s.attempt < s.samp.rerolls {
+            s.attempt += 1;
+            s.frames = 0;
+            s.fs = 0;
+            s.pos = m - 1;
+            s.started = false;
+            self.restore(dev, s, p)?;
+            return Ok(StepOut { codes: Some(codes), end: None, reroll: true });
+        }
+        let end = if eos { Some(End::Eos) } else if cap { Some(End::Cap) } else { None };
+        s.end = end;
+        Ok(StepOut { codes: (!eos).then_some(codes), end, reroll: false })
+    }
+
     pub fn free(self, dev: &mut Device) {
+        for e in self.stash { dev.free(e.2); }
         self.prefill.free(dev);
         for f in self.frames { f.free(dev); }
         self.state.free(dev);

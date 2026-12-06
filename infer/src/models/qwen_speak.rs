@@ -10,7 +10,7 @@
 //! fades, so a join with a gap never clicks.
 
 use crate::models::qwen_codec::{self, Codec};
-use crate::models::qwen_tts::{self, Event, Prompt, QwenTts, Sampling, Voice, GROUPS};
+use crate::models::qwen_tts::{self, Prompt, QwenTts, Sampling, Voice, GROUPS};
 use crate::vk::Device;
 use crate::Error;
 use std::path::Path;
@@ -22,11 +22,25 @@ pub const FADE: usize = 288;
 pub const MAX_GAP_S: f32 = 10.0;
 
 /// The built-in voices: (name, prompt bytes). p231: VCTK p231 (CC BY 4.0, CSTR VCTK Corpus, Yamagishi,
-/// Veaux, MacDonald, University of Edinburgh), utterances 003 and 004.
-pub const VOICES: [(&str, &[u8]); 1] = [("p231", include_bytes!("../../voices/p231.prompt.safetensors"))];
+/// Veaux, MacDonald, University of Edinburgh), utterances 003 and 004. porto-u: Mozilla Common Voice
+/// 17 pt clip common_voice_pt_37116060 (CC0-1.0), a speaker from Porto. Each prompt was made by the
+/// reference's create_voice_clone_prompt; its metadata carries the transcript, source and licence.
+pub const VOICES: [(&str, &[u8]); 2] = [
+    ("p231", include_bytes!("../../voices/p231.prompt.safetensors")),
+    ("porto-u", include_bytes!("../../voices/porto-u.prompt.safetensors")),
+];
+
+/// `voice` "auto": the voice of the language (codec language id): Portuguese speaks in porto-u,
+/// everything else in p231.
+pub const AUTO: &str = "auto";
+pub fn voice_for(name: &str, lang: Option<u32>) -> &str {
+    if name != AUTO { return name; }
+    if lang == qwen_tts::language_id("portuguese").ok().flatten() { "porto-u" } else { "p231" }
+}
 
 pub fn voice(name: &str) -> Result<Voice, Error> {
-    let (_, b) = VOICES.iter().find(|(n, _)| *n == name).ok_or_else(|| Error::Input(format!("speak: unknown voice {name} (p231)")))?;
+    let (_, b) = VOICES.iter().find(|(n, _)| *n == name)
+        .ok_or_else(|| Error::Input(format!("speak: unknown voice {name} ({}, or {AUTO}: by language)", VOICES.map(|v| v.0).join(", "))))?;
     Voice::from_bytes(b)
 }
 
@@ -122,71 +136,119 @@ pub const BOUND_PAD: usize = 25;
 /// The talker and the codec.
 pub struct Speaker { pub tts: QwenTts, pub codec: Codec }
 
-/// Frame buckets of the codec programs (a sentence decodes in pieces of the largest, after LEFT).
-pub const CODEC_BUCKETS: [u32; 2] = [64, 160];
+/// Streaming: a sentence's first chunk is decoded once STREAM_FIRST frames are past it, every later
+/// one STREAM_NEXT frames (a fixed plan, so a request's audio does not depend on timing: a paused
+/// request resumes on the same samples). The codec halves read LM_LEFT and VOC_LEFT frames before a
+/// chunk (qwen_codec::decode_chunk).
+pub const STREAM_FIRST: usize = 4;
+pub const STREAM_NEXT: usize = 16;
+/// Lead (seconds of audio handed over ahead of the wall clock since the first) above which the next
+/// sentence prefills between frames, so its first frame follows the last frame of the one before.
+pub const LOOKAHEAD_S: f64 = 0.5;
+
+pub fn fade_in(v: &mut [f32]) { let n = FADE.min(v.len()); for (i, x) in v[..n].iter_mut().enumerate() { *x *= i as f32 / FADE as f32; } }
+pub fn fade_out(v: &mut [f32]) { let n = FADE.min(v.len()); let l = v.len(); for i in 0..n { v[l - 1 - i] *= i as f32 / FADE as f32; } }
 
 impl Speaker {
     pub fn load(dev: &mut Device, model_dir: &Path, tts_blob: &Path, codec_blob: &Path, slice_ms: f64) -> Result<Speaker, Error> {
-        let tts = QwenTts::load(dev, model_dir, tts_blob, slice_ms, qwen_tts::SLOTS)?;
+        let tts = QwenTts::load(dev, model_dir, tts_blob, slice_ms, 1)?;
         // f32 FMA by default; QWEN_CODEC_SPLIT=1 runs the split GEMM form where the device has the
         // matrix units: MEASURED 22 percent less codec GPU time, but its GEMM keys tune for about 40
         // minutes on the 860M at the first load after every source change (records are keyed by
         // SRC_HASH), a stall the first speak request of a deploy would wait through
         let split = dev.caps().has_k1() && std::env::var_os("QWEN_CODEC_SPLIT").is_some();
-        let codec = Codec::load(dev, codec_blob, &CODEC_BUCKETS, slice_ms, split)?;
+        let mut codec = Codec::load(dev, codec_blob, &[], slice_ms, split)?;
+        let vl = qwen_codec::VOC_LEFT as u32;
+        codec.load_stream(dev, qwen_codec::LM_LEFT as u32, STREAM_NEXT as u32, &[vl + STREAM_FIRST as u32, vl + STREAM_NEXT as u32], slice_ms)?;
         Ok(Speaker { tts, codec })
     }
     pub fn gpu_s(&self) -> f64 { self.tts.gpu_s + self.codec.gpu_s }
     pub fn max_slice_ms(&self) -> f64 { self.tts.max_slice_ms.max(self.codec.max_slice_ms) }
 
-    /// Speak up to SLOTS sentences together, sentence i on seeds[i]; `on_audio(i, samples, gpu_s)`
-    /// gets sentence i's faded samples in sentence order, each as soon as it and every earlier one are
-    /// decoded (gpu_s: the talker's and codec's GPU seconds so far). `halt()` is asked after every
-    /// frame: true stops the batch there (the sentences not yet handed over are dropped).
+    /// Speak sentences one after another, sentence i on seeds[i], streamed: `on_audio(i, samples,
+    /// last, gpu_s)` gets each chunk of sentence i as soon as it is decoded (STREAM_FIRST frames in,
+    /// then every STREAM_NEXT), `last` on the sentence's final chunk (gpu_s: the talker's and codec's
+    /// GPU seconds so far). The first `skip` samples of sentence 0 are not handed over (a resumed
+    /// request). `halt()` is asked after every frame and prefill run: true stops there.
+    /// A sentence's 12 ms edge fades are on its first and last chunk.
+    /// A sentence that passes its frame bound ends there: audio already heard cannot be re-rolled.
     #[allow(clippy::too_many_arguments)]
-    pub fn say(&mut self, dev: &mut Device, voice: &Voice, lang: Option<u32>, texts: &[String], seeds: &[u32], temperature: f32,
-        mut halt: impl FnMut() -> bool, mut on_audio: impl FnMut(usize, Vec<f32>, f64) -> Result<(), Error>) -> Result<(), Error> {
+    pub fn say(&mut self, dev: &mut Device, voice: &Voice, lang: Option<u32>, texts: &[String], seeds: &[u32], temperature: f32, skip: usize,
+        mut halt: impl FnMut() -> bool, mut on_audio: impl FnMut(usize, Vec<f32>, bool, f64) -> Result<(), Error>) -> Result<(), Error> {
         if seeds.len() != texts.len() { return Err(Error::Input("speak: one seed per sentence".into())); }
         let t0 = std::time::Instant::now();
-        let prompts: Vec<Prompt> = texts.iter().map(|t| qwen_tts::prompt(&self.tts.weights, &self.tts.tokenizer, voice, t, lang)).collect::<Result<_, _>>()?;
-        let prompt_s = t0.elapsed().as_secs_f64();
-        let mut codec_s = 0.0;
-        let mut nf = 0usize;
-        let samp: Vec<Sampling> = texts.iter().zip(seeds).map(|(t, &seed)| Sampling { temperature, seed, max_frames: max_frames(voice, t), rerolls: REROLLS }).collect();
-        let mut done: Vec<Option<Vec<[u32; GROUPS]>>> = vec![None; texts.len()];
-        let mut next = 0;
-        let mut err = None;
-        let (tts, codec) = (&mut self.tts, &mut self.codec);
-        let ctx = voice.ref_code.clone();
         let trace = std::env::var_os("QWEN_TTS_PROFILE").is_some();
-        tts.generate_with(dev, &prompts, &samp, |_, e| {
-            if let Event::Frame { .. } = e { nf += 1; }
-            if trace { if let Event::Reroll { s, attempt, frames } = e { eprintln!("qwen-tts: sentence {s} passed {frames} frames without EOS: attempt {attempt}"); } }
-            !halt()
-        }, |dev, s, codes, end, tg| {
-            if trace { eprintln!("qwen-tts: sentence {s}: {} frames ({end:?}), cap {}", codes.len(), samp[s].max_frames); }
-            done[s] = Some(codes);
-            while next < done.len() {
-                let Some(c) = done[next].take() else { break };
-                let tc = std::time::Instant::now();
-                let mut w = match codec.decode(dev, &ctx, &c) { Ok(w) => w, Err(e) => { err = Some(e); return false; } };
-                codec_s += tc.elapsed().as_secs_f64();
-                fade_edges(&mut w);
-                if let Err(e) = on_audio(next, w, tg + codec.gpu_s) { err = Some(e); return false; }
-                next += 1;
+        let prompts: Vec<Prompt> = texts.iter().map(|t| qwen_tts::prompt(&self.tts.weights, &self.tts.tokenizer, voice, t, lang)).collect::<Result<_, _>>()?;
+        if trace { eprintln!("qwen-tts: {} prompts {:.3} s", texts.len(), t0.elapsed().as_secs_f64()); }
+        let samp: Vec<Sampling> = texts.iter().zip(seeds).map(|(t, &seed)| Sampling { temperature, seed, max_frames: max_frames(voice, t), rerolls: 0 }).collect();
+        let (tts, codec) = (&mut self.tts, &mut self.codec);
+        // the wall clock of what was handed over: (first audio, seconds of audio since)
+        let mut heard: Option<(std::time::Instant, f64)> = None;
+        let lead = |h: &Option<(std::time::Instant, f64)>| h.map_or(f64::NEG_INFINITY, |(t, a)| a - t.elapsed().as_secs_f64());
+        let mut ahead: Option<qwen_tts::Seq> = None;
+        for i in 0..texts.len() {
+            let p = &prompts[i];
+            let tp = std::time::Instant::now();
+            let mut s = match ahead.take() { Some(s) => s, None => tts.seq(dev, i % 2, p, samp[i])? };
+            while !QwenTts::seq_ready(&s, p) {
+                tts.seq_prefill(dev, &mut s, p)?;
+                if halt() { return Ok(()); }
             }
-            true
-        })?;
-        if trace { eprintln!("qwen-tts: batch of {}: prompt {prompt_s:.3} s, codec {codec_s:.3} s, {nf} frames, total {:.3} s", texts.len(), t0.elapsed().as_secs_f64()); }
-        match err { Some(e) => Err(e), None => Ok(()) }
+            let prefill_s = tp.elapsed().as_secs_f64();
+            let mut codes: Vec<[u32; GROUPS]> = Vec::new();
+            let mut done = 0;
+            let mut skip_left = if i == 0 { skip } else { 0 };
+            let (mut codec_s, tg) = (0.0, std::time::Instant::now());
+            loop {
+                let o = tts.seq_frame(dev, &mut s, p)?;
+                if let Some(c) = o.codes { codes.push(c); }
+                let ended = o.end.is_some();
+                // decode every chunk the plan has ready (at the end, the rest in chunks of at most STREAM_NEXT)
+                loop {
+                    let want = if done == 0 { STREAM_FIRST } else { STREAM_NEXT };
+                    let have = codes.len() - done;
+                    if !(have > want || (ended && have > 0)) { break; }
+                    let to = done + have.min(want);
+                    let last = ended && to == codes.len();
+                    let tc = std::time::Instant::now();
+                    let mut before = voice.ref_code.clone();
+                    before.extend_from_slice(&codes[..done]);
+                    let mut w = codec.decode_chunk(dev, &before, &codes[done..to], qwen_codec::LM_LEFT, qwen_codec::VOC_LEFT)?;
+                    codec_s += tc.elapsed().as_secs_f64();
+                    if done == 0 { fade_in(&mut w); }
+                    if last { fade_out(&mut w); }
+                    done = to;
+                    let k = skip_left.min(w.len());
+                    skip_left -= k;
+                    let w = w.split_off(k);
+                    let secs = w.len() as f64 / SAMPLE_RATE as f64;
+                    heard = Some(heard.map_or((std::time::Instant::now(), secs), |(t, a)| (t, a + secs)));
+                    on_audio(i, w, last, tts.gpu_s + codec.gpu_s)?;
+                }
+                if ended && done == codes.len() {
+                    if codes.is_empty() { on_audio(i, Vec::new(), true, tts.gpu_s + codec.gpu_s)?; }
+                    break;
+                }
+                // the next sentence prefills a run at a time while what was handed over keeps ahead
+                if i + 1 < texts.len() && lead(&heard) > LOOKAHEAD_S {
+                    let n = match ahead.take() { Some(n) => n, None => tts.seq(dev, (i + 1) % 2, &prompts[i + 1], samp[i + 1])? };
+                    let mut n = n;
+                    tts.seq_prefill(dev, &mut n, &prompts[i + 1])?;
+                    ahead = Some(n);
+                }
+                if halt() { return Ok(()); }
+            }
+            if trace { eprintln!("qwen-tts: sentence {i}: prefill {prefill_s:.3} s (prefix {}), {} frames ({:?}) in {:.3} s, codec {codec_s:.3} s, lead {:.3} s", p.prefix, codes.len(), s.end, tg.elapsed().as_secs_f64(), lead(&heard)); }
+        }
+        Ok(())
     }
 
     pub fn backend(&self, dev: &Device) -> crate::backend::Backend {
         let mut pipes: Vec<&crate::vk::Pipeline> = self.tts.prefill.prog.pipelines().iter().collect();
         for f in &self.tts.frames { pipes.extend(f.prog.pipelines()); }
-        for p in &self.codec.progs { pipes.extend(p.prog.pipelines()); }
+        for p in self.codec.progs.iter().chain(&self.codec.lm).chain(&self.codec.voc) { pipes.extend(p.prog.pipelines()); }
         let addr = blake3::hash(&[self.tts.weights.address, self.codec.weights.address].concat());
-        crate::backend::Backend::derive(addr.as_bytes(), &format!("{}+{}", self.tts.weights.quant().precision(), self.codec.weights.precision()), "voice=p231 top_k=50 rep=1.05", &pipes, dev.facts())
+        crate::backend::Backend::derive(addr.as_bytes(), &format!("{}+{}", self.tts.weights.quant().precision(), self.codec.weights.precision()), "voices=p231,porto-u top_k=50 rep=1.05", &pipes, dev.facts())
     }
 
     pub fn free(self, dev: &mut Device) { self.tts.free(dev); self.codec.free(dev); }
@@ -209,6 +271,10 @@ mod tests {
     }
     #[test]
     fn bounds_and_seeds() {
+        for n in ["p231", "porto-u"] { let v = voice(n).unwrap(); assert!(v.ref_code.len() > 50 && !v.ref_text.is_empty(), "{n}"); }
+        assert_eq!(voice_for(AUTO, qwen_tts::language_id("pt-PT").unwrap()), "porto-u");
+        assert_eq!(voice_for(AUTO, qwen_tts::language_id("en").unwrap()), "p231");
+        assert_eq!(voice_for("p231", qwen_tts::language_id("pt").unwrap()), "p231");
         let v = voice("p231").unwrap();
         // the bound grows with the text and stays inside the cache
         let (a, b) = (max_frames(&v, "Next up."), max_frames(&v, "Coming up next\u{2026} something warm from Lisbon: Carlos Paredes, on the guitarra."));

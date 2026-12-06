@@ -784,6 +784,32 @@ fn qwen_codec(args: &[String]) -> Result<(), Error> {
     let left: usize = arg(args, "--left").and_then(|s| s.parse().ok()).unwrap_or(qwen_codec::LEFT);
     let wav = c.decode_left(&mut dev, &ctx, &codes, left)?;
     let dec_s = t1.elapsed().as_secs_f64();
+    // --stream FIRST,NEXT[,LM_LEFT,VOC_LEFT]: the streamed decode (chunks of FIRST then NEXT frames,
+    // Codec::decode_chunk) against the whole decode above: SNR over all and over the 80 ms around each
+    // seam, and the GPU seconds of each
+    if let Some(sp) = arg(args, "--stream") {
+        let v: Vec<usize> = sp.split(',').filter_map(|s| s.parse().ok()).collect();
+        let (first, next) = (v[0], v[1]);
+        let (ll, vl) = (v.get(2).copied().unwrap_or(qwen_codec::LM_LEFT), v.get(3).copied().unwrap_or(qwen_codec::VOC_LEFT));
+        c.load_stream(&mut dev, ll as u32, first.max(next) as u32, &[(vl + first) as u32, (vl + next) as u32], spirivia_infer::plan::DEFAULT_SLICE_MS)?;
+        let g0 = c.gpu_s;
+        let mut st = Vec::with_capacity(wav.len());
+        let mut seams = Vec::new();
+        let mut done = 0;
+        while done < codes.len() {
+            let to = (done + if done == 0 { first } else { next }).min(codes.len());
+            let mut before = ctx.clone();
+            before.extend_from_slice(&codes[..done]);
+            st.extend(c.decode_chunk(&mut dev, &before, &codes[done..to], ll, vl)?);
+            if done > 0 { seams.push(done * qwen_codec::UPSAMPLE); }
+            done = to;
+        }
+        let snr = |a: &[f32], b: &[f32]| { let (mut s, mut e) = (0f64, 0f64); for (x, y) in a.iter().zip(b) { s += (*x as f64).powi(2); e += (*x as f64 - *y as f64).powi(2); } 10.0 * (s / e.max(1e-30)).log10() };
+        let w = qwen_codec::UPSAMPLE;
+        let per: Vec<f64> = seams.iter().map(|&k| { let (a, b) = (k.saturating_sub(w / 2), (k + w / 2).min(wav.len())); (snr(&wav[a..b], &st[a..b]) * 10.0).round() / 10.0 }).collect();
+        println!("{}", serde_json::json!({"stream": [first, next, ll, vl], "snr_db": snr(&wav, &st), "seam_snr_db": per, "stream_gpu_s": c.gpu_s - g0}));
+        if let Some(o) = arg(args, "--stream-out") { std::fs::write(o, st.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?; }
+    }
     std::fs::write(need("--out")?, wav.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
     let msgs = dev.take_messages();
     println!("{}", serde_json::json!({"frames": codes.len(), "samples": wav.len(), "audio_s": wav.len() as f64 / qwen_codec::SR as f64, "load_s": load_s, "decode_wall_s": dec_s, "decode_gpu_s": c.gpu_s, "max_slice_ms": c.max_slice_ms, "validation_messages": msgs.len()}));
@@ -793,8 +819,8 @@ fn qwen_codec(args: &[String]) -> Result<(), Error> {
 }
 
 /// qwen-say --model-dir DIR --tts-blob B --codec-blob B --lang L [--seed N] [--temp X] --in LINKS.txt
-/// --out-dir DIR: each non-empty line of LINKS.txt is one link, spoken in voice p231 (sentences
-/// generated together, gaps as silence) into OUT/NN.wav (24 kHz s16); one JSON line per link with its
+/// --out-dir DIR [--voice V]: each non-empty line of LINKS.txt is one link, spoken in voice V (default
+/// auto: by language), sentences streamed one after another as the daemon does, gaps as silence, into OUT/NN.wav (24 kHz s16); one JSON line per link with its
 /// time to first audio and real-time factor (wall / audio), and a summary.
 fn qwen_say(args: &[String]) -> Result<(), Error> {
     use spirivia_infer::models::{qwen_speak::{self, Chunk, Speaker}, qwen_tts};
@@ -805,11 +831,13 @@ fn qwen_say(args: &[String]) -> Result<(), Error> {
     let t0 = std::time::Instant::now();
     let mut sp = Speaker::load(&mut dev, std::path::Path::new(&need("--model-dir")?), std::path::Path::new(&need("--tts-blob")?), std::path::Path::new(&need("--codec-blob")?), spirivia_infer::plan::DEFAULT_SLICE_MS)?;
     let load_s = t0.elapsed().as_secs_f64();
-    let voice = qwen_speak::voice("p231")?;
     let lang = qwen_tts::language_id(&arg(args, "--lang").unwrap_or_else(|| "english".into()))?;
+    let voice = qwen_speak::voice(qwen_speak::voice_for(&arg(args, "--voice").unwrap_or_else(|| qwen_speak::AUTO.into()), lang))?;
     let seed: u64 = arg(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(0);
     let temp: f32 = arg(args, "--temp").and_then(|s| s.parse().ok()).unwrap_or(qwen_tts::TEMPERATURE);
     let legacy_seeds = args.iter().any(|a| a == "--legacy-seeds");
+    // --seed-per-link: link li on seed + li (one sentence under many seeds)
+    let seed_per_link = args.iter().any(|a| a == "--seed-per-link");
     let (mut tw, mut ta) = (0.0, 0.0);
     for (li, link) in links.iter().enumerate() {
         let tl = std::time::Instant::now();
@@ -827,8 +855,8 @@ fn qwen_say(args: &[String]) -> Result<(), Error> {
                     while i < chunks.len() && batch.len() < qwen_tts::SLOTS { if let Chunk::Say(s) = &chunks[i] { batch.push(s.clone()); i += 1; } else { break; } }
                     // the daemon's seed ladder (sentence_seed(seed, index0, k)); this tool used to key a
                     // batch by the chunk after it
-                    let seeds: Vec<u32> = (0..batch.len()).map(|k| qwen_speak::sentence_seed(seed, if legacy_seeds { i } else { i0 }, k)).collect();
-                    sp.say(&mut dev, &voice, lang, &batch, &seeds, temp, || false, |_, w, _| { if first.is_none() { first = Some(tl.elapsed().as_secs_f64()); } pcm.extend(w); Ok(()) })?;
+                    let seeds: Vec<u32> = (0..batch.len()).map(|k| qwen_speak::sentence_seed(if seed_per_link { seed + li as u64 } else { seed }, if legacy_seeds { i } else { i0 }, k)).collect();
+                    sp.say(&mut dev, &voice, lang, &batch, &seeds, temp, 0, || false, |_, w, _, _| { if first.is_none() { first = Some(tl.elapsed().as_secs_f64()); } pcm.extend(w); Ok(()) })?;
                 }
             }
         }

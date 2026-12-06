@@ -330,12 +330,29 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// The decoder for a bucket of `frames` frames.
-pub struct CodecProg { pub prog: Program, pub frames: u32, x: T, wav: T, tap: Option<T> }
+/// Which half of the decoder a program runs: all of it (RVQ rows to samples), the transformer (RVQ
+/// rows to its output [frames, 1024]: long context, cheap) or the vocoder (that output to samples:
+/// short receptive field, nearly all the cost). Streaming runs the halves apart so a chunk's vocoder
+/// recomputes only a few frames before it while its transformer still sees a long context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part { Whole, Lm, Voc }
 
-pub fn build(dev: &mut Device, w: &Weights, frames: u32) -> Result<CodecProg, Error> {
+/// The decoder (or a half of it) for a bucket of `frames` frames.
+pub struct CodecProg { pub prog: Program, pub frames: u32, pub part: Part, x: T, wav: T, tap: Option<T> }
+
+pub fn build(dev: &mut Device, w: &Weights, frames: u32) -> Result<CodecProg, Error> { build_part(dev, w, frames, Part::Whole) }
+
+pub fn build_part(dev: &mut Device, w: &Weights, frames: u32, part: Part) -> Result<CodecProg, Error> {
     let f = frames as usize;
     let mut c = Ctx { b: Builder::for_device(dev), w, ext: HashMap::new() };
+    if part == Part::Voc {
+        let y0 = c.b.tensor("y", Kind::Input, (f * LAT * 4) as u64);
+        let wav = vocoder(&mut c, y0, f)?;
+        let prog = c.b.finish(dev)?;
+        let p = CodecProg { prog, frames, part, x: y0, wav, tap: None };
+        p.prog.write(dev, y0, 0, &f32b(&vec![0f32; f * LAT]))?;
+        return Ok(p);
+    }
     let x0 = c.b.tensor("x", Kind::Input, (f * HID * 4) as u64);
     let pos = c.b.tensor("pos", Kind::Input, (2 * f * 4) as u64);
     let len = c.b.tensor("len", Kind::Input, (f * 4) as u64);
@@ -370,13 +387,33 @@ pub fn build(dev: &mut Device, w: &Weights, frames: u32) -> Result<CodecProg, Er
     let nw = c.w("norm")?;
     let xn = c.inter("norm.y", f * HID);
     ops::rmsnorm(&mut c.b, "norm", true, glue(f, HID, 1e-5), x, xn, nw)?;
-    let mut y = c.mm("out", xn, f, HID, "out.w", LAT, Some("out.b"), 0, None, None)?;
+    let y = c.mm("out", xn, f, HID, "out.w", LAT, Some("out.b"), 0, None, None)?;
     // QWEN_CODEC_TAP=1: the transformer's output [frames, 1024] as an output (the stage check)
     let tap = if std::env::var_os("QWEN_CODEC_TAP").is_some() {
         let t = c.b.tensor("tap", Kind::Output, (f * LAT * 4) as u64);
         ops::eltwise(&mut c.b, "tap", EltwiseContract { OP: 11, IN_F32: true, OUT_F32: true }, EltwisePush { n: (f * LAT) as u32, ..Default::default() }, y, None, t)?;
         Some(t)
     } else { None };
+    let wav = if part == Part::Lm {
+        let t = c.b.tensor("lm", Kind::Output, (f * LAT * 4) as u64);
+        ops::eltwise(&mut c.b, "lm.out", EltwiseContract { OP: 11, IN_F32: true, OUT_F32: true }, EltwisePush { n: (f * LAT) as u32, ..Default::default() }, y, None, t)?;
+        t
+    } else { vocoder(&mut c, y, f)? };
+    let prog = c.b.finish(dev)?;
+    let p = CodecProg { prog, frames, part, x: x0, wav, tap };
+    p.prog.write(dev, table, 0, &f32b(&rope_table(f)))?;
+    p.prog.write(dev, ones, 0, &f32b(&vec![1f32; 2 * HDIM]))?;
+    let pv: Vec<u32> = (0..f as u32).chain(0..f as u32).collect();
+    p.prog.write(dev, pos, 0, &u32b(&pv))?;
+    let kb: Vec<u32> = (0..f).map(|t| t.saturating_sub(WINDOW - 1) as u32).collect();
+    p.prog.write(dev, kbase, 0, &u32b(&kb))?;
+    p.prog.write(dev, len, 0, &u32b(&(0..f).map(|t| (t + 1 - kb[t] as usize) as u32).collect::<Vec<_>>()))?;
+    p.prog.write(dev, x0, 0, &f32b(&vec![0f32; f * HID]))?;
+    Ok(p)
+}
+
+/// The vocoder on the transformer output y [f, 1024]: upsamplers, decoder, the samples [f x 1920].
+fn vocoder(c: &mut Ctx, mut y: T, f: usize) -> Result<T, Error> {
     let mut l = f;
     for u in 0..2 {
         let t = c.mm(&format!("up{u}.t"), y, l, LAT, &format!("up{u}.t"), 2 * LAT, Some(&format!("up{u}.tb")), 0, None, None)?;
@@ -413,29 +450,22 @@ pub fn build(dev: &mut Device, w: &Weights, frames: u32) -> Result<CodecProg, Er
     ops::conv1d(&mut c.b, "fin", Conv1dContract { MODE: 0, HAS_BIAS: true, IN_F32: true, OUT_F32: true, W_F32: true, CO_FAST: true, ..Default::default() },
         Conv1dPush { B: 1, Cin: (DEC >> 4) as u32, T: l as u32, Cout: 1, Tout: l as u32, KS: 7, S: 1, P: 6, DIL: 1, G: 1, i_sc: 1, i_st: (DEC >> 4) as u32, i_sb: (l * (DEC >> 4)) as u32, o_sc: 1, o_st: 1, o_sb: l as u32, alpha: 1.0 },
         s, Some(fw), wav, Some(fb), None)?;
-    let prog = c.b.finish(dev)?;
-    let p = CodecProg { prog, frames, x: x0, wav, tap };
-    p.prog.write(dev, table, 0, &f32b(&rope_table(f)))?;
-    p.prog.write(dev, ones, 0, &f32b(&vec![1f32; 2 * HDIM]))?;
-    let pv: Vec<u32> = (0..f as u32).chain(0..f as u32).collect();
-    p.prog.write(dev, pos, 0, &u32b(&pv))?;
-    let kb: Vec<u32> = (0..f).map(|t| t.saturating_sub(WINDOW - 1) as u32).collect();
-    p.prog.write(dev, kbase, 0, &u32b(&kb))?;
-    p.prog.write(dev, len, 0, &u32b(&(0..f).map(|t| (t + 1 - kb[t] as usize) as u32).collect::<Vec<_>>()))?;
-    p.prog.write(dev, x0, 0, &f32b(&vec![0f32; f * HID]))?;
-    Ok(p)
+    Ok(wav)
 }
 
 impl CodecProg {
-    /// Decode the RVQ rows (n <= frames) to n x 1920 samples, clamped to [-1, 1].
+    /// Decode the RVQ rows (n <= frames) to n x 1920 samples, clamped to [-1, 1] (Whole); the RVQ rows
+    /// to the transformer output [n, 1024] (Lm); that output to the samples (Voc).
     pub fn run(&self, dev: &mut Device, rows: &[f32]) -> Result<(Vec<f32>, RunStats), Error> {
-        let n = rows.len() / HID;
+        let (win, wout) = match self.part { Part::Whole => (HID, UPSAMPLE), Part::Lm => (HID, LAT), Part::Voc => (LAT, UPSAMPLE) };
+        let n = rows.len() / win;
         if n == 0 || n > self.frames as usize { return Err(Error::Input(format!("codec: {n} frames on a {}-frame program", self.frames))); }
         let mut x = rows.to_vec();
-        x.resize(self.frames as usize * HID, 0.0);
+        x.resize(self.frames as usize * win, 0.0);
         self.prog.write(dev, self.x, 0, &f32b(&x))?;
         let st = self.prog.run(dev)?;
-        let w = f32_of(&self.prog.read(dev, self.wav, 0, (n * UPSAMPLE * 4) as u64)?);
+        let w = f32_of(&self.prog.read(dev, self.wav, 0, (n * wout * 4) as u64)?);
+        if self.part == Part::Lm { return Ok((w, st)); }
         if let (Some(t), Ok(path)) = (self.tap, std::env::var("QWEN_CODEC_TAP")) {
             std::fs::write(path, self.prog.read(dev, t, 0, (n * LAT * 4) as u64)?)?;
         }
@@ -486,24 +516,60 @@ pub fn first_piece(sizes: &[usize], n: usize) -> usize {
     take[n]
 }
 
-pub struct Codec { pub weights: Weights, pub progs: Vec<CodecProg>, pub gpu_s: f64, pub max_slice_ms: f64 }
+pub struct Codec { pub weights: Weights, pub progs: Vec<CodecProg>, pub lm: Vec<CodecProg>, pub voc: Vec<CodecProg>, pub gpu_s: f64, pub max_slice_ms: f64 }
+
+/// Streaming chunks (`Codec::decode_chunk`): the transformer reads LM_LEFT frames before a chunk, the
+/// vocoder VOC_LEFT (its receptive field is about 11 frames: the convolutions' taps at each rate).
+pub const LM_LEFT: usize = 72;
+pub const VOC_LEFT: usize = 12;
 
 impl Codec {
     /// `split`: the split GEMM form (needs the matrix units, caps.has_k1()), else f32 FMA.
     pub fn load(dev: &mut Device, blob_path: &Path, buckets: &[u32], slice_ms: f64, split: bool) -> Result<Codec, Error> {
         let weights = Weights::load(dev, blob_path, split)?;
+        let progs = Self::bucket_progs(dev, &weights, buckets, slice_ms, Part::Whole)?;
+        Ok(Codec { weights, progs, lm: Vec::new(), voc: Vec::new(), gpu_s: 0.0, max_slice_ms: 0.0 })
+    }
+    fn bucket_progs(dev: &mut Device, weights: &Weights, buckets: &[u32], slice_ms: f64, part: Part) -> Result<Vec<CodecProg>, Error> {
         let mut progs = Vec::new();
         let mut b = buckets.to_vec();
         b.sort();
         for f in b {
             let t0 = std::time::Instant::now();
-            let mut p = build(dev, &weights, f)?;
+            let mut p = build_part(dev, weights, f, part)?;
             let tb = t0.elapsed().as_secs_f64();
             p.prog.calibrate(dev, slice_ms)?;
             profile(f, &p.prog, tb, t0.elapsed().as_secs_f64());
             progs.push(p);
         }
-        Ok(Codec { weights, progs, gpu_s: 0.0, max_slice_ms: 0.0 })
+        Ok(progs)
+    }
+    /// The streaming programs: chunks of up to `max_chunk` frames after up to `lm_left` frames, the
+    /// vocoder in buckets `voc`.
+    pub fn load_stream(&mut self, dev: &mut Device, lm_left: u32, max_chunk: u32, voc: &[u32], slice_ms: f64) -> Result<(), Error> {
+        self.lm = Self::bucket_progs(dev, &self.weights, &[lm_left + max_chunk], slice_ms, Part::Lm)?;
+        self.voc = Self::bucket_progs(dev, &self.weights, voc, slice_ms, Part::Voc)?;
+        Ok(())
+    }
+    fn note(&mut self, st: &RunStats) { self.gpu_s += st.gpu_s; self.max_slice_ms = self.max_slice_ms.max(st.max_slice_ms()); }
+
+    /// Samples of `codes` (a streaming chunk) decoded after the frames `before` (the voice prompt's
+    /// codes, then the sentence's codes so far): the transformer over `lm_left` frames before it, the
+    /// vocoder over `voc_left` of them (their samples dropped).
+    pub fn decode_chunk(&mut self, dev: &mut Device, before: &[[u32; Q]], codes: &[[u32; Q]], lm_left: usize, voc_left: usize) -> Result<Vec<f32>, Error> {
+        let la = lm_left.min(before.len());
+        let mut a: Vec<[u32; Q]> = before[before.len() - la..].to_vec();
+        a.extend_from_slice(codes);
+        let pa = self.lm.iter().position(|p| p.frames as usize >= a.len()).ok_or_else(|| Error::Plan(format!("codec: no transformer program of {} frames", a.len())))?;
+        let rows = self.weights.rvq(&a)?;
+        let (y, st) = self.lm[pa].run(dev, &rows)?;
+        self.note(&st);
+        let lb = voc_left.min(la);
+        let nb = lb + codes.len();
+        let pb = self.voc.iter().position(|p| p.frames as usize >= nb).ok_or_else(|| Error::Plan(format!("codec: no vocoder program of {nb} frames")))?;
+        let (w, st) = self.voc[pb].run(dev, &y[(a.len() - nb) * LAT..])?;
+        self.note(&st);
+        Ok(w[lb * UPSAMPLE..].to_vec())
     }
     /// Samples of `codes` decoded after `context` frames (their samples dropped), in pieces of at most
     /// the largest bucket, each after LEFT frames of the codes before it.
@@ -526,14 +592,13 @@ impl Codec {
             let n = end - c0;
             let p = self.progs.iter().find(|p| p.frames as usize >= n).unwrap();
             let (w, st) = p.run(dev, &rows)?;
-            self.gpu_s += st.gpu_s;
-            self.max_slice_ms = self.max_slice_ms.max(st.max_slice_ms());
+            self.note(&st);
             out.extend_from_slice(&w[(start - c0) * UPSAMPLE..]);
             start = end;
         }
         Ok(out)
     }
-    pub fn free(self, dev: &mut Device) { for p in self.progs { p.free(dev); } self.weights.free(dev); }
+    pub fn free(self, dev: &mut Device) { for p in self.progs.into_iter().chain(self.lm).chain(self.voc) { p.free(dev); } self.weights.free(dev); }
 }
 
 #[cfg(test)]

@@ -286,11 +286,16 @@ impl SpeakRequest {
     }
 }
 
-/// One `part` frame of `speak`: one chunk (a sentence) of audio, sent as soon as it is ready. Its
-/// binary part is `samples` samples at `sample_rate` in `format`. `cost` is this chunk's share.
+/// One `part` frame of `speak`: audio of chunk `index` (a sentence or a phrase gap), sent as soon as
+/// it is decoded. A sentence streams as several parts in order, the final one `last`; play them back
+/// to back. Its binary part is `samples` samples at `sample_rate` in `format`. `cost` is this part's
+/// share.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpeakPart {
     pub index: usize,
+    /// The chunk's final part (a worker that sends one part per chunk omits it).
+    #[serde(default = "d_last")]
+    pub last: bool,
     /// The chunk's text (its phonemes when the request gave phonemes).
     pub text: String,
     /// What the model read: the chunk in the model's phoneme alphabet.
@@ -300,6 +305,8 @@ pub struct SpeakPart {
     pub format: AudioFormat,
     pub cost: Cost,
 }
+
+fn d_last() -> bool { true }
 
 /// `speak`'s `done` frame: the whole utterance's totals.
 #[derive(Clone, Debug, PartialEq, Deserialize)]

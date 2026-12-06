@@ -7,8 +7,8 @@
 //!
 //! Requests (`op`): transcribe, align, diarize, embed_speakers, embed_text, vad, generate, speak (work,
 //! tagged with the caller's `job`), status, cancel, pause, resume. A work request is answered by `part`
-//! frames in order (transcribe: one per window as it finishes; speak: one per sentence, its samples as
-//! the binary part), then one `done` frame carrying the `Backend` stamp that decided the bits and the
+//! frames in order (transcribe: one per window as it finishes; speak: each sentence streamed in
+//! parts as its frames decode, the last flagged `last`, its samples as the binary part), then one `done` frame carrying the `Backend` stamp that decided the bits and the
 //! request's `cost` {cpu_s, gpu_s}; or one `error` frame of kind `busy` (with `retry_after_s`),
 //! `paused`, `device_lost`, `cancelled` or `input`.
 //!
@@ -54,7 +54,7 @@ pub const NEMOTRON: &str = "nemotron-3-diarization";
 pub const GRANITE: &str = "granite-embedding-107m";
 /// The text model of `generate` (session descriptions, and any caller that needs local text generation).
 pub const GRANITE_LM: &str = "granite-4.2-3b";
-/// Qwen3-TTS-12Hz-0.6B-Base, the `speak` model (voice p231).
+/// Qwen3-TTS-12Hz-0.6B-Base, the `speak` model (voices p231 and porto-u; "auto" picks by language).
 pub const QWEN_TTS: &str = "qwen3-tts-0.6b";
 #[cfg(test)]
 const MAX_GEN: usize = spirivia_infer_client::GENERATE_MAX_TOKENS as usize;
@@ -248,7 +248,7 @@ enum Work {
     EmbedText { texts: Vec<String> },
     Vad { audio: Arc<Vec<f32>> },
     Generate { input: GenInput, max_new: usize, sampling: granite_lm::Sampling },
-    Speak { chunks: Vec<qwen_speak::Chunk>, lang: Option<u32>, format: crate::client::AudioFormat, seed: u64 },
+    Speak { chunks: Vec<qwen_speak::Chunk>, voice: String, lang: Option<u32>, format: crate::client::AudioFormat, seed: u64 },
 }
 
 impl Work {
@@ -341,11 +341,12 @@ fn parse_work(j: &Value, bin: &[u8]) -> Result<Work, String> {
             if r.model != QWEN_TTS { return Err(format!("speak: unknown model {} ({QWEN_TTS})", r.model)); }
             if r.phonemes.is_some() { return Err(format!("speak: {QWEN_TTS} reads text, not phonemes")); }
             if r.speed != 1.0 { return Err(format!("speak: {QWEN_TTS} speaks at its own rate (speed 1)")); }
-            qwen_speak::voice(&r.voice).map_err(|e| e.to_string())?;
             let lang = qwen_tts::language_id(&r.lang).map_err(|e| e.to_string())?;
+            let voice = qwen_speak::voice_for(&r.voice, lang).to_string();
+            qwen_speak::voice(&voice).map_err(|e| e.to_string())?;
             let chunks = qwen_speak::chunks(r.text.as_deref().unwrap_or("")).map_err(|e| e.to_string())?;
             if !chunks.iter().any(|c| matches!(c, qwen_speak::Chunk::Say(_))) { return Err("speak: nothing to say".into()); }
-            Ok(Work::Speak { chunks, lang, format: r.format, seed: r.seed })
+            Ok(Work::Speak { chunks, voice, lang, format: r.format, seed: r.seed })
         }
         other => Err(format!("unknown op {other}")),
     }
@@ -452,7 +453,8 @@ enum Item {
     /// Chunks index0.. of a `speak`: up to SLOTS sentences generated together, or one phrase gap.
     /// `seeds`: one per sentence (none for a gap), fixed at accept so a batch cut short by a pause
     /// resumes to the same audio.
-    Speak { req: u64, index0: usize, chunks: Vec<qwen_speak::Chunk>, seeds: Vec<u32>, lang: Option<u32>, format: crate::client::AudioFormat },
+    /// `skip`: samples of chunk index0 already sent (a paused request resumes after them).
+    Speak { req: u64, index0: usize, chunks: Vec<qwen_speak::Chunk>, seeds: Vec<u32>, voice: String, lang: Option<u32>, format: crate::client::AudioFormat, skip: usize },
 }
 
 impl Item {
@@ -732,14 +734,14 @@ impl DeviceState {
             }
             Work::EmbedText { texts } => { items.push(Item::Texts { req, texts }); (0, 0) }
             Work::Generate { input, max_new, sampling } => { items.push(Item::Gen { req, input, max_new, sampling }); (0, 0) }
-            Work::Speak { chunks, lang, format, seed } => {
+            Work::Speak { chunks, voice, lang, format, seed } => {
                 let n = chunks.len();
                 let mut i = 0;
                 while i < n {
                     let mut j = i + 1;
                     if matches!(chunks[i], qwen_speak::Chunk::Say(_)) { while j < n && j - i < qwen_tts::SLOTS && matches!(chunks[j], qwen_speak::Chunk::Say(_)) { j += 1; } }
                     let seeds = (0..j - i).filter(|_| matches!(chunks[i], qwen_speak::Chunk::Say(_))).map(|k| qwen_speak::sentence_seed(seed, i, k)).collect();
-                    items.push(Item::Speak { req, index0: i, chunks: chunks[i..j].to_vec(), seeds, lang, format });
+                    items.push(Item::Speak { req, index0: i, chunks: chunks[i..j].to_vec(), seeds, voice: voice.clone(), lang, format, skip: 0 });
                     i = j;
                 }
                 (n, 0)
@@ -1111,35 +1113,37 @@ impl DeviceState {
     /// each sent as its part as soon as it and the ones before it are decoded. A cancel or pause of the
     /// job stops it at the next frame.
     fn unit_speak(&mut self) -> Result<(), Error> {
-        let Some(Item::Speak { req, index0, chunks, seeds, lang, format }) = self.take_next(QWEN_TTS) else { return Ok(()) };
+        let Some(Item::Speak { req, index0, chunks, seeds, voice, lang, format, skip }) = self.take_next(QWEN_TTS) else { return Ok(()) };
         let job = self.reqs.get(&req).map(|r| r.job.clone()).unwrap_or_default();
         let shared = self.shared.clone();
         let DeviceState { loaded, reqs, dev, .. } = self;
         let Some(Loaded::Speak(m)) = loaded.get_mut(QWEN_TTS) else { return Ok(()) };
         let sr = qwen_speak::SAMPLE_RATE;
-        let send = |reqs: &mut HashMap<u64, Req>, index: usize, text: &str, w: &[f32], cost: Cost| {
+        let send = |reqs: &mut HashMap<u64, Req>, index: usize, text: &str, w: &[f32], last: bool, cost: Cost| {
             let Some(r) = reqs.get_mut(&req) else { return };
             r.cost.add(cost);
-            let p = json!({"type": "part", "index": index, "text": text, "phonemes": "", "sample_rate": sr, "samples": w.len(), "format": format, "cost": cost.json()});
+            let p = json!({"type": "part", "index": index, "last": last, "text": text, "phonemes": "", "sample_rate": sr, "samples": w.len(), "format": format, "cost": cost.json()});
             let n = r.extra.get("samples").and_then(Value::as_u64).unwrap_or(0) + w.len() as u64;
-            r.extra = json!({"parts": index + 1, "samples": n, "sample_rate": sr, "voice": "p231"});
+            r.extra = json!({"parts": index + 1, "samples": n, "sample_rate": sr, "voice": voice});
             let _ = r.tx.send(Reply::Part(p, format.encode(w)));
         };
         // a cancel or pause of the job stops the batch at the next frame, not after its last sentence
         let halted = || { let g = shared.lock().unwrap(); g.halt.contains(&job) || g.paused.contains(&job) };
         let mut sent = 0;
+        // samples of chunk `sent` handed over so far (it streams in parts)
+        let mut partial = skip;
         match &chunks[0] {
-            qwen_speak::Chunk::Gap(t) => { send(reqs, index0, "", &vec![0f32; (*t * sr as f32).round() as usize], Cost::default()); sent = 1; }
+            qwen_speak::Chunk::Gap(t) => { send(reqs, index0, "", &vec![0f32; (*t * sr as f32).round() as usize], true, Cost::default()); sent = 1; }
             qwen_speak::Chunk::Say(_) => {
                 let texts: Vec<String> = chunks.iter().filter_map(|c| match c { qwen_speak::Chunk::Say(s) => Some(s.clone()), _ => None }).collect();
-                let voice = qwen_speak::voice("p231")?;
+                let v = qwen_speak::voice(&voice)?;
                 // each part is charged the CPU and GPU time since the previous one
                 let (mut c0, mut g0) = (thread_cpu(), m.gpu_s());
-                m.say(dev, &voice, lang, &texts, &seeds, qwen_tts::TEMPERATURE, halted, |i, w, g1| {
+                m.say(dev, &v, lang, &texts, &seeds, qwen_tts::TEMPERATURE, skip, halted, |i, w, last, g1| {
                     let c1 = thread_cpu();
-                    send(reqs, index0 + i, &texts[i], &w, Cost { cpu_s: c1 - c0, gpu_s: g1 - g0 });
+                    send(reqs, index0 + i, &texts[i], &w, last, Cost { cpu_s: c1 - c0, gpu_s: g1 - g0 });
                     (c0, g0) = (c1, g1);
-                    sent = i + 1;
+                    if last { sent = i + 1; partial = 0; } else { partial += w.len(); }
                     Ok(())
                 })?;
             }
@@ -1149,7 +1153,7 @@ impl DeviceState {
             // sentences not yet sent back at the front, on their own seeds
             let cancelled = self.shared.lock().unwrap().halt.contains(&job);
             if !cancelled && self.reqs.contains_key(&req) {
-                let it = Item::Speak { req, index0: index0 + sent, chunks: chunks[sent..].to_vec(), seeds: seeds[sent..].to_vec(), lang, format };
+                let it = Item::Speak { req, index0: index0 + sent, chunks: chunks[sent..].to_vec(), seeds: seeds[sent..].to_vec(), voice, lang, format, skip: partial };
                 self.queues.entry(QWEN_TTS.to_string()).or_default().push_front(it);
             }
             return Ok(());
