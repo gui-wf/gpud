@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 pub use forced::{grid1d, ConvA, GemmKernel, Offs, SHARED_MAX, blk_shared_bytes, wmma_shared_bytes};
 // K20 (lm_glue) has no device choice: its three modes run at once, from their arguments
-pub use forced::{rmsnorm, rope_kv, swiglu, swiglu_to, tts_qkn, tts_sample};
+pub use forced::{rmsnorm, rope_kv, swiglu, swiglu_to, tts_qkn, tts_sample, tts_snake};
 
 // ------------------------------------------------------------------------------------ shared helpers
 
@@ -1804,9 +1804,10 @@ pub fn attn_gqa_slotted(b: &mut Builder, label: &str, s: AttnGqaSpec, p: AttnGqa
     if s.MAXCH * s.CH < p.CTX { return Err(Error::Plan(format!("{label}: MAXCH * CH < CTX"))); }
     if p.HKV == 0 || heads % p.HKV != 0 || s.G != heads / p.HKV { return Err(Error::Plan(format!("{label}: G must be heads / HKV"))); }
     let (r, h, hk, d, ctx) = (rows as u64, heads as u64, p.HKV as u64, s.D as u64, p.CTX as u64);
-    need(b, label, q, extent(&[(r, p.q_st as u64), (h, d)], d) * 2)?;
-    need(b, label, kc, ctx * hk * d * 2)?;
-    need(b, label, vc, ctx * hk * d * 2)?;
+    let ei = e(s.IN_F32);
+    need(b, label, q, extent(&[(r, p.q_st as u64), (h, d)], d) * ei)?;
+    need(b, label, kc, ctx * hk * d * ei)?;
+    need(b, label, vc, ctx * hk * d * ei)?;
     need(b, label, o, extent(&[(r, p.o_st as u64), (h, d)], d) * e(s.OUT_F32))?;
     need(b, label, rowlen, r * 4)?;
     // the estimate assumes every row attends the whole cache (the pessimistic bound of a chunk); rows
@@ -1816,11 +1817,11 @@ pub fn attn_gqa_slotted(b: &mut Builder, label: &str, s: AttnGqaSpec, p: AttnGqa
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let mut per = r;
     while per > 1 && t_of(per) > cap { per = per.div_ceil(2); }
-    let per = b.aligned_chunk(per, r, 1, &[p.q_st as u64 * 2, p.o_st as u64 * e(s.OUT_F32), 4]);
+    let per = b.aligned_chunk(per, r, 1, &[p.q_st as u64 * ei, p.o_st as u64 * e(s.OUT_F32), 4]);
     let (eo, mut r0, mut part) = (e(s.OUT_F32), 0u64, 0);
     while r0 < r {
         let n = per.min(r - r0);
-        let mut binds = vec![Bind::r(0, q).at(r0 * p.q_st as u64 * 2, 0), Bind::r(1, kc), Bind::r(2, vc), Bind::w(3, o).at(r0 * p.o_st as u64 * eo, 0), Bind::r(4, rowlen).at(r0 * 4, n * 4)];
+        let mut binds = vec![Bind::r(0, q).at(r0 * p.q_st as u64 * ei, 0), Bind::r(1, kc), Bind::r(2, vc), Bind::w(3, o).at(r0 * p.o_st as u64 * eo, 0), Bind::r(4, rowlen).at(r0 * 4, n * 4)];
         if let Some(t) = kbase { binds.push(Bind::r(5, t).at(r0 * 4, n * 4)); }
         let lab = if per < r { format!("{label}#{part}") } else { label.to_string() };
         b.op(&lab, &s, &p, [n as u32, heads, 1], &binds, t_of(n))?;
@@ -1908,18 +1909,19 @@ pub fn attn_flash(b: &mut Builder, label: &str, s: AttnFlashSpec, p: AttnFlashPu
 /// (g: q weights [D] then k weights [D], f32) and RoPE (table [*, D] f32 at pos[r]) of q into q16
 /// [rows, HQ D] (ldo), of k into cache row pos[rows + r] of kc, v copied into vc ([*, HKV D] f16).
 #[allow(clippy::too_many_arguments)]
-pub fn tts_qkn(b: &mut Builder, label: &str, p: TtsPush, d: u32, cache_rows: u64, table_rows: u64, qkv: T, q: T, g: T, pos: T, kc: T, vc: T, table: T) -> Result<(), Error> {
+pub fn tts_qkn(b: &mut Builder, label: &str, p: TtsPush, d: u32, f32_out: bool, cache_rows: u64, table_rows: u64, qkv: T, q: T, g: T, pos: T, kc: T, vc: T, table: T) -> Result<(), Error> {
     let (r, dd) = (p.rows as u64, d as u64);
+    let eo = if f32_out { 4 } else { 2 };
     let heads = (p.HQ + 2 * p.HKV) as u64;
     need(b, label, qkv, extent(&[(r, p.ldi as u64)], heads * dd) * 4)?;
-    need(b, label, q, extent(&[(r, p.ldo as u64)], p.HQ as u64 * dd) * 2)?;
+    need(b, label, q, extent(&[(r, p.ldo as u64)], p.HQ as u64 * dd) * eo)?;
     need(b, label, g, 2 * dd * 4)?;
     need(b, label, pos, 2 * r * 4)?;
-    need(b, label, kc, cache_rows * p.HKV as u64 * dd * 2)?;
-    need(b, label, vc, cache_rows * p.HKV as u64 * dd * 2)?;
+    need(b, label, kc, cache_rows * p.HKV as u64 * dd * eo)?;
+    need(b, label, vc, cache_rows * p.HKV as u64 * dd * eo)?;
     need(b, label, table, table_rows * dd * 4)?;
     let binds = [Bind::r(0, qkv), Bind::w(1, q), Bind::r(2, g), Bind::r(3, pos), Bind::w(4, kc), Bind::w(5, vc), Bind::r(6, table)];
-    b.op(label, &TtsSpec { WG_X: d, MODE: 0, D: d }, &p, [p.rows, heads as u32, 1], &binds, b.rates.est((r * heads * dd * 12) as f64, (r * heads * dd * 8) as f64))
+    b.op(label, &TtsSpec { WG_X: d, MODE: 0, D: d, F32_OUT: f32_out }, &p, [p.rows, heads as u32, 1], &binds, b.rates.est((r * heads * dd * 12) as f64, (r * heads * dd * 8) as f64))
 }
 
 /// K21 SAMPLE (Qwen3-TTS): one code per row from f32 logits [rows, V] (ldi), its id into codes
@@ -1940,6 +1942,33 @@ pub fn tts_sample(b: &mut Builder, label: &str, p: TtsPush, emb_rows: u64, logit
     need(b, label, trail, r * p.W as u64 * 4)?;
     let binds = [Bind::r(0, logits), Bind::r(7, rowp), Bind::rw(8, hist), Bind::w(9, codes), Bind::r(10, emb), Bind::w(11, xo), Bind::rw(12, acc), Bind::r(13, trail)];
     let k = p.topk.max(1) as u64;
-    b.op(label, &TtsSpec { WG_X: 256, MODE: 1, D: 128 }, &p, [p.rows, 1, 1], &binds, b.rates.est((r * p.V as u64 * k * 6) as f64, (r * p.V as u64 * 4 * k + r * p.W as u64 * 14) as f64))
+    b.op(label, &TtsSpec { WG_X: 256, MODE: 1, D: 128, F32_OUT: false }, &p, [p.rows, 1, 1], &binds, b.rates.est((r * p.V as u64 * k * 6) as f64, (r * p.V as u64 * 4 * k + r * p.W as u64 * 14) as f64))
+}
+
+/// K21 SNAKE: SnakeBeta over rows x W f32 (row stride W) with g = exp(alpha) [W] then
+/// 1 / (exp(beta) + 1e-9) [W]: y = x + ib * sin(x * a)^2, f32.
+pub fn tts_snake(b: &mut Builder, label: &str, rows: u32, w: u32, x: T, g: T, y: T) -> Result<(), Error> {
+    let n = rows as u64 * w as u64;
+    need(b, label, x, n * 4)?;
+    need(b, label, y, n * 4)?;
+    need(b, label, g, 2 * w as u64 * 4)?;
+    // split by rows under half the pre-flight cap (an element's bits do not depend on the split)
+    let rt = b.rates;
+    let t_of = |r: u64| rt.est((r * w as u64 * 40) as f64, (r * w as u64 * 8) as f64);
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let mut per = rows as u64;
+    while per > 1 && t_of(per) > cap { per = per.div_ceil(2); }
+    let per = b.aligned_chunk(per, rows as u64, 1, &[w as u64 * 4]);
+    let (mut r0, mut part) = (0u64, 0);
+    while r0 < rows as u64 {
+        let m = per.min(rows as u64 - r0);
+        let p = TtsPush { rows: m as u32, W: w, ..Default::default() };
+        let o = r0 * w as u64 * 4;
+        let lab = if per < rows as u64 { format!("{label}#{part}") } else { label.to_string() };
+        b.op(&lab, &TtsSpec { WG_X: 256, MODE: 2, D: 128, F32_OUT: false }, &p, grid1d(m * w as u64), &[Bind::r(0, x).at(o, m * w as u64 * 4), Bind::r(2, g), Bind::w(11, y).at(o, m * w as u64 * 4)], t_of(m))?;
+        r0 += m;
+        part += 1;
+    }
+    Ok(())
 }
 }

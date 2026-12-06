@@ -151,7 +151,7 @@ fn t0_attn_gqa_causal() {
     let mut b = Builder::for_device(&dev);
     let (tq, tk, tv) = (b.tensor("q", Kind::Input, (q.len() * 2) as u64), b.tensor("k", Kind::Input, (kc.len() * 2) as u64), b.tensor("v", Kind::Input, (vc.len() * 2) as u64));
     let (to, tl) = (b.tensor("o", Kind::Output, (rows * heads * hd * 4) as u64), b.tensor("l", Kind::Input, (rows * 4) as u64));
-    ops::forced::attn_gqa(&mut b, "a", AttnGqaSpec { WG_X: 64, D: 64, CH: 32, MAXCH: 8, OUT_F32: true, G: 5, SLOTTED: false }, AttnGqaPush { HKV: hkv as u32, CTX: ctx as u32, q_st: (heads * hd) as u32, o_st: (heads * hd) as u32, scale }, rows as u32, heads as u32, tq, tk, tv, to, tl).unwrap();
+    ops::forced::attn_gqa(&mut b, "a", AttnGqaSpec { WG_X: 64, D: 64, CH: 32, MAXCH: 8, OUT_F32: true, G: 5, SLOTTED: false, IN_F32: false }, AttnGqaPush { HKV: hkv as u32, CTX: ctx as u32, q_st: (heads * hd) as u32, o_st: (heads * hd) as u32, scale }, rows as u32, heads as u32, tq, tk, tv, to, tl).unwrap();
     let (p, _) = build_run(&mut dev, b, |d, p| { p.write(d, tq, 0, &f16s(&q)).unwrap(); p.write(d, tk, 0, &f16s(&kc)).unwrap(); p.write(d, tv, 0, &f16s(&vc)).unwrap(); p.write(d, tl, 0, &u32s(&lens)).unwrap(); });
     let o = as_f32(&p.read(&mut dev, to, 0, (rows * heads * hd * 4) as u64).unwrap());
     p.free(&mut dev);

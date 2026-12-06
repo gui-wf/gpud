@@ -16,12 +16,18 @@
 //                    table row (tab + id) of W f16 goes to xo [rows, W] f32 and into the frame sum acc:
 //                    acc_init 1 acc = e, 0 acc = acc + e, 2 acc = (acc + e) + trail (the HF order: the
 //                    sixteen codec embeddings summed in order, then the trailing text row).
+//   MODE 2 SNAKE     one thread per element of rows x W f32 (row stride W): SnakeBeta with per-column
+//                    a = exp(alpha), ib = 1 / (exp(beta) + 1e-9) precomputed (g: a [W] then ib [W]):
+//                    y = x + ib * sin(x * a)^2, into xo.
+// MODE 0 with eps < 0 skips the norm (the codec's attention: RoPE and the KV write only).
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint MODE = 0;
 layout(constant_id = 2) const uint D = 128;
+// F32_OUT: MODE 0 writes q, k and v as f32 (an f32 attention).
+layout(constant_id = 3) const bool F32_OUT = false;
 
 layout(std430, binding = 0) readonly buffer BufI { float xi[]; };
 layout(std430, binding = 1) writeonly buffer BufO16 { float16_t o16[]; };
@@ -29,6 +35,9 @@ layout(std430, binding = 2) readonly buffer BufG { float gt[]; };
 layout(std430, binding = 3) readonly buffer BufPos { uint pos[]; };
 layout(std430, binding = 4) writeonly buffer BufK { float16_t kc[]; };
 layout(std430, binding = 5) writeonly buffer BufV { float16_t vc[]; };
+layout(std430, binding = 1) writeonly buffer BufO32 { float o32[]; };
+layout(std430, binding = 4) writeonly buffer BufK32 { float kc32[]; };
+layout(std430, binding = 5) writeonly buffer BufV32 { float vc32[]; };
 layout(std430, binding = 6) readonly buffer BufTab { float rope[]; };
 layout(std430, binding = 7) readonly buffer BufRow { uvec4 rowp[]; };
 layout(std430, binding = 8) buffer BufHist { uint hist[]; };
@@ -70,28 +79,30 @@ void qkn() {
     const float x = xi[r * p.ldi + col];
     const uint ps = pos[r], crow = pos[p.rows + r];
     const uint KW = p.HKV * D;
-    if (h >= p.HQ + p.HKV) { vc[crow * KW + (col - (p.HQ + p.HKV) * D)] = float16_t(x); return; }
+    if (h >= p.HQ + p.HKV) { const uint vi = crow * KW + (col - (p.HQ + p.HKV) * D); if (F32_OUT) vc32[vi] = x; else vc[vi] = float16_t(x); return; }
+    const bool nrm = p.eps >= 0.0;
     precise float sq = x * x;
     red[tid] = sq;
     barrier();
     TREE_SUM(red, tid, D)
-    const float inv = rsqrt_acc(div_acc(red[0], float(D)) + p.eps);
+    const float inv = nrm ? rsqrt_acc(div_acc(red[0], float(D)) + p.eps) : 1.0;
     const uint goff = h < p.HQ ? 0u : D;
     // every thread normalises its own column and its rotate_half partner
     const uint half_d = D / 2u;
     const uint pc = tid < half_d ? tid + half_d : tid - half_d;
+    const float xp = xi[r * p.ldi + h * D + pc];
     precise float t = x * inv;
-    precise float y = t * gt[goff + tid];
-    precise float tp = xi[r * p.ldi + h * D + pc] * inv;
-    precise float yp = tp * gt[goff + pc];
+    precise float y = nrm ? t * gt[goff + tid] : x;
+    precise float tp = xp * inv;
+    precise float yp = nrm ? tp * gt[goff + pc] : xp;
     const uint j = tid % half_d;
     const float cs = rope[ps * D + j], sn = rope[ps * D + half_d + j];
     const float other = tid < half_d ? -yp : yp;
     precise float t1 = y * cs;
     precise float t2 = other * sn;
     precise float o = t1 + t2;
-    if (h < p.HQ) o16[r * p.ldo + col] = float16_t(o);
-    else kc[crow * KW + (col - p.HQ * D)] = float16_t(o);
+    if (h < p.HQ) { if (F32_OUT) o32[r * p.ldo + col] = o; else o16[r * p.ldo + col] = float16_t(o); }
+    else { const uint ki = crow * KW + (col - p.HQ * D); if (F32_OUT) kc32[ki] = o; else kc[ki] = float16_t(o); }
 }
 
 void sample_row() {
@@ -153,6 +164,19 @@ void sample_row() {
     }
 }
 
+void snake() {
+    const uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    if (gid >= p.rows * p.W) return;
+    const uint c = gid % p.W;
+    const float x = xi[gid];
+    precise float u = x * gt[c];
+    const float sn = sin_acc(u);
+    precise float s2 = sn * sn;
+    precise float t = gt[p.W + c] * s2;
+    precise float y = x + t;
+    xo[gid] = y;
+}
+
 void main() {
-    if (MODE == 0u) qkn(); else sample_row();
+    if (MODE == 0u) qkn(); else if (MODE == 1u) sample_row(); else snake();
 }

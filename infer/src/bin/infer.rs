@@ -84,6 +84,8 @@ fn main() {
         Some("granite-lm") => granite_lm(&args),
         Some("pack-qwen-tts") => pack_qwen_tts(&args),
         Some("qwen-tts") => qwen_tts(&args),
+        Some("pack-qwen-codec") => pack_qwen_codec(&args),
+        Some("qwen-codec") => qwen_codec(&args),
         _ => { eprintln!("usage: spirivia-infer facts | verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate] | bench [--rounds N] [--json FILE] | pack-w2v SAFETENSORS BLOB | align --blob BLOB --req REQ.json [--precision f16|split] [--batch N] [--out OUT.json] [--validate]"); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e}"); std::process::exit(1); }
@@ -741,5 +743,40 @@ fn qwen_tts(args: &[String]) -> Result<(), Error> {
         "audio_s": frames as f64 * 0.08, "max_slice_ms": m.max_slice_ms, "cpu_total_s": cpu_s() - c0, "validation_messages": msgs.len()}));
     if !msgs.is_empty() { eprintln!("validation:\n{}", msgs.iter().take(20).cloned().collect::<Vec<_>>().join("\n")); }
     m.free(&mut dev);
+    Ok(())
+}
+
+fn pack_qwen_codec(args: &[String]) -> Result<(), Error> {
+    let (Some(dir), Some(out)) = (args.get(2), args.get(3)) else { return Err(Error::Input("pack-qwen-codec <speech_tokenizer dir> <out.blob>".into())) };
+    let t0 = std::time::Instant::now();
+    spirivia_infer::models::qwen_codec::pack(std::path::Path::new(dir), std::path::Path::new(out))?;
+    let b = blob::Blob::open(std::path::Path::new(out))?;
+    b.verify()?;
+    println!("{}", serde_json::json!({"entries": b.entries.len(), "wall_s": t0.elapsed().as_secs_f64(), "cpu_s": cpu_s()}));
+    Ok(())
+}
+
+/// qwen-codec --blob BLOB --codes CODES.json --out OUT.f32 [--buckets 64,128]: decode {"context":
+/// [[16]...], "codes": [[16]...]} to raw f32 LE samples (24 kHz).
+fn qwen_codec(args: &[String]) -> Result<(), Error> {
+    use spirivia_infer::models::qwen_codec::{self, Codec};
+    let need = |k: &str| arg(args, k).ok_or_else(|| Error::Input(format!("qwen-codec needs {k}")));
+    let j: serde_json::Value = serde_json::from_slice(&std::fs::read(need("--codes")?)?).map_err(|e| Error::Input(e.to_string()))?;
+    let frames = |k: &str| -> Vec<[u32; 16]> { j[k].as_array().map(|a| a.iter().map(|f| { let mut r = [0u32; 16]; for (i, x) in f.as_array().unwrap().iter().enumerate().take(16) { r[i] = x.as_u64().unwrap() as u32; } r }).collect()).unwrap_or_default() };
+    let (ctx, codes) = (frames("context"), frames("codes"));
+    let buckets: Vec<u32> = arg(args, "--buckets").unwrap_or_else(|| "64,128".into()).split(',').filter_map(|s| s.parse().ok()).collect();
+    let mut dev = Device::open(DeviceOptions { validation: args.iter().any(|a| a == "--validate"), cache_dir: arg(args, "--cache").map(PathBuf::from) })?;
+    let t0 = std::time::Instant::now();
+    let mut c = Codec::load(&mut dev, std::path::Path::new(&need("--blob")?), &buckets, spirivia_infer::plan::DEFAULT_SLICE_MS)?;
+    let load_s = t0.elapsed().as_secs_f64();
+    let t1 = std::time::Instant::now();
+    let left: usize = arg(args, "--left").and_then(|s| s.parse().ok()).unwrap_or(qwen_codec::LEFT);
+    let wav = c.decode_left(&mut dev, &ctx, &codes, left)?;
+    let dec_s = t1.elapsed().as_secs_f64();
+    std::fs::write(need("--out")?, wav.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+    let msgs = dev.take_messages();
+    println!("{}", serde_json::json!({"frames": codes.len(), "samples": wav.len(), "audio_s": wav.len() as f64 / qwen_codec::SR as f64, "load_s": load_s, "decode_wall_s": dec_s, "decode_gpu_s": c.gpu_s, "max_slice_ms": c.max_slice_ms, "validation_messages": msgs.len()}));
+    if !msgs.is_empty() { eprintln!("validation:\n{}", msgs.iter().take(20).cloned().collect::<Vec<_>>().join("\n")); }
+    c.free(&mut dev);
     Ok(())
 }

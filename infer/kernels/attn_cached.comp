@@ -26,6 +26,9 @@ uint g_row;
 uint g_h;
 #define KEY_BASE(j) (((ind[g_row * p.CTX + (j)] * p.CTX + (j)) * p.H + g_h) * D)
 #define VAL_BASE(j) KEY_BASE(j)
+#define LDQ(i) float(q[i])
+#define LDK(i) float(kc[i])
+#define LDV(i) float(vc[i])
 #include "attn_split.glsl"
 
 void main() {

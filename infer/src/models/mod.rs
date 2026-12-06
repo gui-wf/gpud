@@ -9,6 +9,7 @@ pub mod granite;
 pub mod granite_lm;
 pub mod pyannote;
 pub mod qwen_tts;
+pub mod qwen_codec;
 
 use crate::Error;
 

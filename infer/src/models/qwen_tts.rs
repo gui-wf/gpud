@@ -304,9 +304,9 @@ impl<'a> Ctx<'a> {
         let q = self.inter(&format!("{label}.q"), self.rows * QW * 2);
         let g = self.ext(&format!("{pre}.qkn"))?;
         ops::tts_qkn(&mut self.b, &format!("{label}.qkn"), TtsPush { rows, HQ: HQ as u32, HKV: HKV as u32, ldi: QKV as u32, ldo: QW as u32, eps: EPS, ..Default::default() },
-            HD as u32, cache_rows as u64, CTX as u64, qkv, q, g, pos, kc, vc, table)?;
+            HD as u32, false, cache_rows as u64, CTX as u64, qkv, q, g, pos, kc, vc, table)?;
         let att = self.inter(&format!("{label}.att"), self.rows * QW * 4);
-        ops::attn_gqa_slotted(&mut self.b, &format!("{label}.attn"), AttnGqaContract { D: HD as u32, MAXCH: (ctx as u32).div_ceil(32), OUT_F32: true, G: (HQ / HKV) as u32, SLOTTED: true },
+        ops::attn_gqa_slotted(&mut self.b, &format!("{label}.attn"), AttnGqaContract { D: HD as u32, MAXCH: (ctx as u32).div_ceil(32), OUT_F32: true, G: (HQ / HKV) as u32, SLOTTED: true, IN_F32: false },
             AttnGqaPush { HKV: HKV as u32, CTX: ctx as u32, q_st: QW as u32, o_st: QW as u32, scale: ATTN_SCALE }, rows, HQ as u32, q, kc, vc, att, len, Some(kbase))?;
         let wo = self.ext(&format!("{pre}.o"))?;
         let x2 = self.lin(&format!("{label}.o"), att, QW, wo, D, Some(x), None)?;

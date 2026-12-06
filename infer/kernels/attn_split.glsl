@@ -1,7 +1,8 @@
 // Shared by K5c and K5d: one workgroup per (row, head). Keys are cut into chunks of CH from index 0;
 // thread t computes chunk t's (max, sum, out[D]) in key order, then thread d combines dimension d over
 // chunks in order 0..n-1. Chunk boundaries depend only on the key index, so a row's bits depend on its
-// own key count and nothing else. The including kernel defines KEY_BASE(j) and VAL_BASE(j).
+// own key count and nothing else. The including kernel defines KEY_BASE(j) and VAL_BASE(j), and the
+// loads LDQ, LDK, LDV (f32 values of q, k and v elements).
 shared float s_m[MAXCH];
 shared float s_l[MAXCH];
 shared float s_o[MAXCH * D];
@@ -13,25 +14,25 @@ void split_attend(uint qbase, uint nkeys, float scale, uint obase, bool out_f32)
     for (uint c = tid; c < nch; c += WG) {
         float qv[D];
         float ov[D];
-        [[unroll]] for (uint d = 0u; d < D; ++d) { qv[d] = float(q[qbase + d]); ov[d] = 0.0; }
+        [[unroll]] for (uint d = 0u; d < D; ++d) { qv[d] = LDQ(qbase + d); ov[d] = 0.0; }
         float m = F_NINF;
         float l = 0.0;
         const uint j1 = min(nkeys, (c + 1u) * CH);
         for (uint j = c * CH; j < j1; ++j) {
             const uint kb = KEY_BASE(j);
             precise float s = 0.0;
-            [[unroll]] for (uint d = 0u; d < D; ++d) s = fma(qv[d], float(kc[kb + d]), s);
+            [[unroll]] for (uint d = 0u; d < D; ++d) s = fma(qv[d], LDK(kb + d), s);
             s = s * scale;
             const uint vb = VAL_BASE(j);
             if (s > m) {
                 precise float corr = exp_acc(m - s);
                 l = fma(l, corr, 1.0);
-                [[unroll]] for (uint d = 0u; d < D; ++d) ov[d] = fma(ov[d], corr, float(vc[vb + d]));
+                [[unroll]] for (uint d = 0u; d < D; ++d) ov[d] = fma(ov[d], corr, LDV(vb + d));
                 m = s;
             } else {
                 precise float e = exp_acc(s - m);
                 l = l + e;
-                [[unroll]] for (uint d = 0u; d < D; ++d) ov[d] = fma(e, float(vc[vb + d]), ov[d]);
+                [[unroll]] for (uint d = 0u; d < D; ++d) ov[d] = fma(e, LDV(vb + d), ov[d]);
             }
         }
         s_m[c] = m;

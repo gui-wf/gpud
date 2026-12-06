@@ -14,10 +14,15 @@ layout(constant_id = 4) const bool OUT_F32 = false;
 layout(constant_id = 5) const uint G = 5;
 // SLOTTED: the cache holds several sequences; row r's keys start at cache row kbase[r] (binding 5).
 layout(constant_id = 6) const bool SLOTTED = false;
+// IN_F32: q, k and v are f32 (bindings 0..2 read as float).
+layout(constant_id = 7) const bool IN_F32 = false;
 
 layout(std430, binding = 0) readonly buffer BufQ { float16_t q[]; };
 layout(std430, binding = 1) readonly buffer BufK { float16_t kc[]; };
 layout(std430, binding = 2) readonly buffer BufV { float16_t vc[]; };
+layout(std430, binding = 0) readonly buffer BufQ32 { float q32[]; };
+layout(std430, binding = 1) readonly buffer BufK32 { float kc32[]; };
+layout(std430, binding = 2) readonly buffer BufV32 { float vc32[]; };
 layout(std430, binding = 3) writeonly buffer BufO16 { float16_t o16[]; };
 layout(std430, binding = 3) writeonly buffer BufO32 { float o32[]; };
 layout(std430, binding = 4) readonly buffer BufLen { uint rowlen[]; };
@@ -29,6 +34,9 @@ uint g_kvh;
 uint g_kb;
 #define KEY_BASE(j) (((g_kb + (j)) * p.HKV + g_kvh) * D)
 #define VAL_BASE(j) KEY_BASE(j)
+#define LDQ(i) (IN_F32 ? q32[i] : float(q[i]))
+#define LDK(i) (IN_F32 ? kc32[i] : float(kc[i]))
+#define LDV(i) (IN_F32 ? vc32[i] : float(vc[i]))
 #include "attn_split.glsl"
 
 void main() {

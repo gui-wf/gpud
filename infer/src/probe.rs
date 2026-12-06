@@ -195,7 +195,7 @@ fn build(caps: &crate::caps::Caps) -> Result<Bat, Error> {
     }
     let tl = s.inp("gqa.rowlen", u32b(&[24, 9]));
     let to = s.out("attn_gqa", (2 * g5 * hd * 4) as u64);
-    ops::forced::attn_gqa(&mut s.b, "k19", AttnGqaSpec { WG_X: 64, D: hd, CH: 8, MAXCH: 4, OUT_F32: true, G: g5, SLOTTED: false },
+    ops::forced::attn_gqa(&mut s.b, "k19", AttnGqaSpec { WG_X: 64, D: hd, CH: 8, MAXCH: 4, OUT_F32: true, G: g5, SLOTTED: false, IN_F32: false },
         AttnGqaPush { HKV: 1, CTX: ctx, q_st: g5 * hd, o_st: g5 * hd, scale: 0.125 }, 2, g5, tq5, tk, tv, to, tl)?;
     let tx = s.in32("glue.x", 4 * 3 * hd as usize, 1.0);
     let tg = s.in32("glue.g", hd as usize, 1.0);
