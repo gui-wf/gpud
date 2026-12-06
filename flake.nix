@@ -28,13 +28,14 @@
         craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
 
         # Kernels (*.comp, *.glsl) are compiled by glslang at build time; the
-        # fixtures (*.f32) are include_bytes!'d; tools (*.py) are read by tests.
+        # fixtures (*.f32) and voice prompts (*.safetensors) are include_bytes!'d; tools (*.py) are
+        # read by tests.
         src = pkgs.lib.cleanSourceWith {
           src = ./.;
           filter =
             path: type:
             (craneLib.filterCargoSources path type)
-            || (builtins.match ".*\\.(toml|json|sha256|md|comp|glsl|f32|py)$" path != null);
+            || (builtins.match ".*\\.(toml|json|sha256|md|comp|glsl|f32|py|safetensors)$" path != null);
         };
         commonArgs = {
           inherit src;
