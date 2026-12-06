@@ -128,8 +128,11 @@ pub const CODEC_BUCKETS: [u32; 2] = [64, 160];
 impl Speaker {
     pub fn load(dev: &mut Device, model_dir: &Path, tts_blob: &Path, codec_blob: &Path, slice_ms: f64) -> Result<Speaker, Error> {
         let tts = QwenTts::load(dev, model_dir, tts_blob, slice_ms, qwen_tts::SLOTS)?;
-        // the split GEMM form where the device has the matrix units (QWEN_CODEC_F32=1 keeps f32 FMA)
-        let split = dev.caps().has_k1() && std::env::var_os("QWEN_CODEC_F32").is_none();
+        // f32 FMA by default; QWEN_CODEC_SPLIT=1 runs the split GEMM form where the device has the
+        // matrix units: MEASURED 22 percent less codec GPU time, but its GEMM keys tune for about 40
+        // minutes on the 860M at the first load after every source change (records are keyed by
+        // SRC_HASH), a stall the first speak request of a deploy would wait through
+        let split = dev.caps().has_k1() && std::env::var_os("QWEN_CODEC_SPLIT").is_some();
         let codec = Codec::load(dev, codec_blob, &CODEC_BUCKETS, slice_ms, split)?;
         Ok(Speaker { tts, codec })
     }

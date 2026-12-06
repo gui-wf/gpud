@@ -1161,7 +1161,12 @@ pub fn conv1d_at(b: &mut Builder, label: &str, s: Conv1dSpec, mut p: Conv1dPush,
     if let Some(r) = res { binds.push(Bind::r(4, r)); }
     let taps = (cin / p.G as u64) * p.KS as u64;
     // x4: MEASURED 2.7x slower than the generic estimate on the 860M (Cin 1, K 10, 4 M outputs: 6.1 ms)
-    let t_of = |nt: u64| { let n = bb * cout * nt; 4.0 * rt.est((n * taps * 2) as f64, (n * taps * 2) as f64 * 0.1) };
+    // a time-major input read by few output channels (CO_FAST, Cout < 16: the qwen codec's last conv,
+    // 96 -> 1, k7) is one serial chain of strided loads per output: MEASURED 1.07 us per output of 672
+    // taps on the 860M (a 33 ms dispatch the generic estimate put under the cap, 55.7 ms under load),
+    // so it is charged 2 ns per output tap
+    let chain = s.CO_FAST && cout < 16;
+    let t_of = |nt: u64| { let n = bb * cout * nt; let g = 4.0 * rt.est((n * taps * 2) as f64, (n * taps * 2) as f64 * 0.1); if chain { g.max((n * taps) as f64 * 2e-9) } else { g } };
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     if t_of(tout) <= cap { return b.op(label, &s, &p, grid1d(bb * cout * tout), &binds, t_of(tout)); }
     // split along output time: frames [t0, t0 + nt) read input from t0 * S - P on (the first chunk
