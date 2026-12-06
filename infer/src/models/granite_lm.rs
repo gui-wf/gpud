@@ -810,6 +810,21 @@ impl GraniteLm {
         match self.stop_at_text(&t, &run.sampling.stop) { Some(k) => t[..k].to_string(), None => t }
     }
 
+    /// The part of `text(run)` no later token can change: the text without an incomplete UTF-8
+    /// sequence at its end (decoded as U+FFFD until its last byte arrives) and without a tail that
+    /// could still grow into a stop string. Equal to `text(run)` once the run is done, so the
+    /// stable texts of successive steps extend each other up to the final text.
+    pub fn stable_text(&self, run: &Run) -> String {
+        let mut t = self.text(run);
+        if run.done { return t; }
+        while t.ends_with('\u{FFFD}') { t.pop(); }
+        let hold = run.sampling.stop.iter().filter(|x| !x.is_empty())
+            .filter_map(|x| (1..x.len()).rev().filter(|&k| x.is_char_boundary(k)).find(|&k| t.ends_with(&x[..k])))
+            .max().unwrap_or(0);
+        t.truncate(t.len() - hold);
+        t
+    }
+
     fn stop_at_text(&self, t: &str, stop: &[String]) -> Option<usize> {
         stop.iter().filter(|x| !x.is_empty()).filter_map(|x| t.find(x.as_str())).min()
     }
