@@ -110,7 +110,9 @@ pub const CODEC_BUCKETS: [u32; 2] = [64, 160];
 impl Speaker {
     pub fn load(dev: &mut Device, model_dir: &Path, tts_blob: &Path, codec_blob: &Path, slice_ms: f64) -> Result<Speaker, Error> {
         let tts = QwenTts::load(dev, model_dir, tts_blob, slice_ms, qwen_tts::SLOTS)?;
-        let codec = Codec::load(dev, codec_blob, &CODEC_BUCKETS, slice_ms)?;
+        // the split GEMM form where the device has the matrix units (QWEN_CODEC_F32=1 keeps f32 FMA)
+        let split = dev.caps().has_k1() && std::env::var_os("QWEN_CODEC_F32").is_none();
+        let codec = Codec::load(dev, codec_blob, &CODEC_BUCKETS, slice_ms, split)?;
         Ok(Speaker { tts, codec })
     }
     pub fn gpu_s(&self) -> f64 { self.tts.gpu_s + self.codec.gpu_s }
@@ -148,7 +150,7 @@ impl Speaker {
         for f in &self.tts.frames { pipes.extend(f.prog.pipelines()); }
         for p in &self.codec.progs { pipes.extend(p.prog.pipelines()); }
         let addr = blake3::hash(&[self.tts.weights.address, self.codec.weights.address].concat());
-        crate::backend::Backend::derive(addr.as_bytes(), &format!("{}+{}", qwen_tts::PRECISION, qwen_codec::PRECISION), "voice=p231 top_k=50 rep=1.05", &pipes, dev.facts())
+        crate::backend::Backend::derive(addr.as_bytes(), &format!("{}+{}", self.tts.weights.quant().precision(), self.codec.weights.precision()), "voice=p231 top_k=50 rep=1.05", &pipes, dev.facts())
     }
 
     pub fn free(self, dev: &mut Device) { self.tts.free(dev); self.codec.free(dev); }

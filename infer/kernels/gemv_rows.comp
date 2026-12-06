@@ -29,6 +29,7 @@ layout(constant_id = 12) const uint HW = 64; //@tile
 
 layout(std430, binding = 0) readonly buffer BufX16 { float16_t x16[]; };
 layout(std430, binding = 0) readonly buffer BufX32 { float x32[]; };
+layout(std430, binding = 0) readonly buffer BufX4 { vec4 x4[]; };
 layout(std430, binding = 1) readonly buffer BufW16 { float16_t w16[]; };
 layout(std430, binding = 1) readonly buffer BufW4 { uvec4 w4[]; };
 layout(std430, binding = 1) readonly buffer BufW4F { vec4 w4f[]; };
@@ -54,6 +55,9 @@ shared float red[gl_WorkGroupSize.x];
 
 float i8(uint word, uint byte) { return float(bitfieldExtract(int(word), int(byte * 8u), 8)); }
 
+// x[r, k0 .. k0 + 4) of f32 x as one vec4 load (k0 % 4 == 0, ldx % 4 == 0: the caller checks X4)
+vec4 xv4(uint r, uint k0) { return x4[(r * p.ldx + k0) / 4u]; }
+
 void main() {
     const bool one_sg = HW == SG;
     const uint lane = one_sg ? gl_SubgroupInvocationID : gl_LocalInvocationID.x % SG;
@@ -67,6 +71,9 @@ void main() {
     float acc[RMAX];
     [[unroll]] for (uint r = 0u; r < RMAX; ++r) acc[r] = 0.0;
 
+    // f32 x read four at a time: the same values in the same fma order, a quarter of the load
+    // instructions per row (with several rows those loads, not the weight stream, set the pace)
+    const bool X4 = X_F32 && p.ldx % 4u == 0u;
     if (W_F32) {
         const uint K4 = KA / 4u;
         for (uint c = lane; c < K4; c += SG) {
@@ -85,12 +92,19 @@ void main() {
         const uint K16 = KA / 16u;
         for (uint c = lane; c < K16; c += SG) {
             uvec4 q = w4[(n * p.K) / 16u + c];
+            float wl[16];
+            [[unroll]] for (uint t = 0u; t < 16u; ++t) wl[t] = i8(t < 4u ? q.x : (t < 8u ? q.y : (t < 12u ? q.z : q.w)), t % 4u);
             [[unroll]] for (uint r = 0u; r < RMAX; ++r) {
                 if (r < p.R) {
                     float s = acc[r];
-                    [[unroll]] for (uint t = 0u; t < 16u; ++t) {
-                        uint word = t < 4u ? q.x : (t < 8u ? q.y : (t < 12u ? q.z : q.w));
-                        s = fma(xval(r, c * 16u + t), i8(word, t % 4u), s);
+                    if (X4) {
+                        [[unroll]] for (uint g = 0u; g < 4u; ++g) {
+                            vec4 xv = xv4(r, c * 16u + g * 4u);
+                            s = fma(xv.x, wl[g * 4u], s); s = fma(xv.y, wl[g * 4u + 1u], s);
+                            s = fma(xv.z, wl[g * 4u + 2u], s); s = fma(xv.w, wl[g * 4u + 3u], s);
+                        }
+                    } else {
+                        [[unroll]] for (uint t = 0u; t < 16u; ++t) s = fma(xval(r, c * 16u + t), wl[t], s);
                     }
                     acc[r] = s;
                 }
@@ -106,7 +120,13 @@ void main() {
             [[unroll]] for (uint r = 0u; r < RMAX; ++r) {
                 if (r < p.R) {
                     float s = acc[r];
-                    [[unroll]] for (uint t = 0u; t < 8u; ++t) s = fma(xval(r, c * 8u + t), wl[t], s);
+                    if (X4) {
+                        vec4 a = xv4(r, c * 8u), b = xv4(r, c * 8u + 4u);
+                        s = fma(a.x, wl[0], s); s = fma(a.y, wl[1], s); s = fma(a.z, wl[2], s); s = fma(a.w, wl[3], s);
+                        s = fma(b.x, wl[4], s); s = fma(b.y, wl[5], s); s = fma(b.z, wl[6], s); s = fma(b.w, wl[7], s);
+                    } else {
+                        [[unroll]] for (uint t = 0u; t < 8u; ++t) s = fma(xval(r, c * 8u + t), wl[t], s);
+                    }
                     acc[r] = s;
                 }
             }

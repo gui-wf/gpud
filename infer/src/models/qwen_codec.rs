@@ -52,6 +52,20 @@ pub const LEFT: usize = 25;
 /// Column buffer bound of one im2col + GEMM piece (bytes).
 const COL_BYTES: usize = 48 << 20;
 pub const PRECISION: &str = "qwen3-tts-codec-f32-v1";
+/// The split form: every GEMM on the matrix units with f32 activations split hi/lo and the weights
+/// split hi/lo at load (blob::split_f16), three f16 products summed in f32: close to f32, not its bits.
+pub const PRECISION_SPLIT: &str = "qwen3-tts-codec-f32split-v1";
+
+/// Whether the weight `n` is a GEMM matrix (dense layers, and the convolutions that run as im2col +
+/// GEMM): the split form holds these as hi/lo f16.
+fn gemm_weight(n: &str) -> bool {
+    let p: Vec<&str> = n.split('.').collect();
+    matches!(n, "pre.w" | "in.w" | "out.w" | "dec0.w")
+        || (p.len() == 2 && p[0].starts_with('l') && matches!(p[1], "qkv" | "o" | "gu" | "down"))
+        || (p.len() == 2 && p[0].starts_with("up") && matches!(p[1], "t" | "pw1" | "pw2"))
+        || (p.len() == 2 && p[0].starts_with('b') && p[1] == "t")
+        || (p.len() == 3 && p[0].starts_with('b') && p[1].starts_with('u') && matches!(p[2], "c1" | "c2"))
+}
 pub const PACK_OPTIONS: &str = "qwen3-tts-12hz codec f32 time-major layerscale-folded v1";
 
 fn f32_of(b: &[u8]) -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
@@ -185,17 +199,35 @@ pub fn pack(tokenizer_dir: &Path, out: &Path) -> Result<(), Error> {
 
 // ------------------------------------------------------------------------------------------- weights
 
-pub struct Weights { pub address: [u8; 32], blob: Blob, bufs: HashMap<String, Buffer>, cb: Vec<f32>, out0: Vec<f32>, out1: Vec<f32> }
+/// `lo`: the split form's low halves (the GEMM weights in `bufs` are then their f16 high halves).
+pub struct Weights { pub address: [u8; 32], blob: Blob, bufs: HashMap<String, Buffer>, lo: HashMap<String, Buffer>, cb: Vec<f32>, out0: Vec<f32>, out1: Vec<f32> }
 
 impl Weights {
-    pub fn load(dev: &mut Device, path: &Path) -> Result<Weights, Error> {
+    pub fn load(dev: &mut Device, path: &Path, split: bool) -> Result<Weights, Error> {
         let b = Blob::open(path)?;
         let mut bufs = HashMap::new();
-        for n in b.entries.keys() { if !n.starts_with("rvq.") { bufs.insert(n.clone(), b.upload(dev, n, Residence::Gtt)?); } }
+        let mut lo = HashMap::new();
+        for n in b.entries.keys() {
+            if n.starts_with("rvq.") { continue; }
+            if split && gemm_weight(n) {
+                let (h, l) = blob::split_f16(&f32_of(b.bytes(n)?));
+                for (map, v) in [(&mut bufs, h), (&mut lo, l)] {
+                    let bytes: Vec<u8> = blob::to_f16(&v).iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let buf = dev.alloc(Residence::Gtt, bytes.len() as u64)?;
+                    dev.upload(&buf, 0, &bytes)?;
+                    map.insert(n.clone(), buf);
+                }
+            } else {
+                bufs.insert(n.clone(), b.upload(dev, n, Residence::Gtt)?);
+            }
+        }
         let (cb, out0, out1) = (f32_of(b.bytes("rvq.cb")?), f32_of(b.bytes("rvq.out0")?), f32_of(b.bytes("rvq.out1")?));
-        Ok(Weights { address: b.index_hash, blob: b, bufs, cb, out0, out1 })
+        Ok(Weights { address: b.index_hash, blob: b, bufs, lo, cb, out0, out1 })
     }
+    pub fn split(&self) -> bool { !self.lo.is_empty() }
+    pub fn precision(&self) -> &'static str { if self.split() { PRECISION_SPLIT } else { PRECISION } }
     fn get(&self, n: &str) -> Result<BufRef, Error> { self.bufs.get(n).map(Device::handle).ok_or_else(|| Error::Blob(format!("no codec weight {n}"))) }
+    fn get_lo(&self, n: &str) -> Option<BufRef> { self.lo.get(n).map(Device::handle) }
     /// The RVQ decode of frames [n][16] to [n, 512] f32 (time-major).
     pub fn rvq(&self, codes: &[[u32; Q]]) -> Result<Vec<f32>, Error> {
         let mut out = Vec::with_capacity(codes.len() * HID);
@@ -215,7 +247,7 @@ impl Weights {
         }
         Ok(out)
     }
-    pub fn free(self, dev: &mut Device) { for (_, b) in self.bufs { dev.free(b); } let _ = self.blob; }
+    pub fn free(self, dev: &mut Device) { for (_, b) in self.bufs.into_iter().chain(self.lo) { dev.free(b); } let _ = self.blob; }
 }
 
 /// RoPE table [positions, 64] f32, theta 1e4 (cos in [0, 32), sin in [32, 64)).
@@ -243,13 +275,24 @@ impl<'a> Ctx<'a> {
         Ok(t)
     }
     fn inter(&mut self, n: &str, floats: usize) -> T { self.b.tensor(n, Kind::Intermediate, (floats * 4) as u64) }
+    /// The GEMM contract and weight low halves of matrix `wn`: f32 FMA, or the split form.
+    fn gemm_of(&mut self, wn: &str, act: u32, bias: bool, res: bool) -> Result<(ops::Gemm, Option<T>), Error> {
+        let Some(lo) = self.w.get_lo(wn) else {
+            if self.w.split() { return Err(Error::Plan(format!("codec: GEMM weight {wn} has no split form (gemm_weight)"))); }
+            return Ok((gemm32(act, bias, res), None));
+        };
+        let key = format!("{wn}#lo");
+        let t = match self.ext.get(&key) { Some(t) => *t, None => { let t = self.b.external(&key, Kind::Weight, lo); self.ext.insert(key, t); t } };
+        Ok((ops::Gemm { act, bias, res, out_f32: true, res_f32: true, a_split: true, b_split: true, ..Default::default() }, Some(t)))
+    }
     /// y [m, n] = x [m, k] . W^T (+ bias) (act) (+ res), f32.
     #[allow(clippy::too_many_arguments)]
     fn mm(&mut self, label: &str, x: T, m: usize, k: usize, wn: &str, n: usize, bias: Option<&str>, act: u32, res: Option<T>, out: Option<T>) -> Result<T, Error> {
         let wt = self.w(wn)?;
         let bt = match bias { Some(b) => Some(self.w(b)?), None => None };
         let y = match out { Some(y) => y, None => self.inter(&format!("{label}.y"), m * n) };
-        ops::gemm(&mut self.b, label, gemm32(act, bt.is_some(), res.is_some()), push(m, n, k), 1, x, wt, y, bt, res)?;
+        let (g, lo) = self.gemm_of(wn, act, bt.is_some(), res.is_some())?;
+        ops::gemm_split(&mut self.b, label, g, push(m, n, k), 1, x, wt, lo, y, bt, res, Offs::default())?;
         Ok(y)
     }
     /// Causal conv over time-major x [l, cin] (k taps, dilation dil, stride 1) to [l, cout], im2col +
@@ -272,7 +315,8 @@ impl<'a> Ctx<'a> {
                 Conv1dPush { B: 1, Cin: cin as u32, T: tin as u32, Cout: cout as u32, Tout: n as u32, KS: k as u32, S: 1, P: pad as i32, DIL: dil as u32, G: 1, i_sc: 1, i_st: cin as u32, i_sb: (l * cin) as u32, ..Default::default() },
                 x, xoff as u64, None, col, None, None)?;
             let off = Offs { a: 0, w: 0, c: (t0 * cout * 4) as u64, bias: 0, res: (t0 * cout * 4) as u64 };
-            ops::gemm_at(&mut self.b, &format!("{label}.gemm#{part}"), gemm32(0, true, res.is_some()), push(n, cout, cin * k), 1, col, wt, y, Some(bt), res, off)?;
+            let (g, lo) = self.gemm_of(wn, 0, true, res.is_some())?;
+            ops::gemm_split(&mut self.b, &format!("{label}.gemm#{part}"), g, push(n, cout, cin * k), 1, col, wt, lo, y, Some(bt), res, off)?;
             t0 += n;
             part += 1;
         }
@@ -401,15 +445,64 @@ impl CodecProg {
 }
 
 /// The decoder with its bucket programs.
+/// QWEN_TTS_PROFILE=1: a frame bucket's calibrated GPU ms by op kind (the label's first part, without
+/// its layer number), and its build and calibration wall time.
+fn profile(frames: u32, p: &Program, build_s: f64, total_s: f64) {
+    if std::env::var_os("QWEN_TTS_PROFILE").is_none() { return; }
+    let Some(m) = &p.measured else { return };
+    let mut by: std::collections::BTreeMap<String, (f64, usize)> = Default::default();
+    for (t, l) in m.iter().zip(p.op_labels()) {
+        let l = l.split('#').next().unwrap_or("");
+        let k: String = l.split('.').map(|x| x.trim_end_matches(|c: char| c.is_ascii_digit())).collect::<Vec<_>>().join(".");
+        let e = by.entry(k).or_default();
+        e.0 += t * 1e3;
+        e.1 += 1;
+    }
+    let mut v: Vec<_> = by.into_iter().collect();
+    v.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
+    eprintln!("profile codec {frames}: {} ops, {:.1} ms, build {build_s:.1} s, load {total_s:.1} s; {:?}", m.len(), m.iter().sum::<f64>() * 1e3,
+        v.iter().take(14).map(|(k, (t, n))| format!("{k} {t:.1}ms/{n}")).collect::<Vec<_>>());
+}
+
+/// The frames of the first piece of a decode of `n` frames (from its first context frame) over the
+/// buckets `sizes` (ascending): the plan that runs the fewest bucket frames in all, each later piece
+/// repeating the LEFT frames before it. 73 frames run as 64 + 64 (39 + 34 new after the context)
+/// rather than one 160, half of it padding; a bucket never changes a live sample (every op is causal),
+/// a seam is the reference's own chunked_decode seam.
+pub fn first_piece(sizes: &[usize], n: usize) -> usize {
+    let big = *sizes.last().unwrap_or(&n);
+    // cost[r]: bucket frames to decode r frames; take[r]: the first piece's frames
+    let mut cost = vec![0usize; n + 1];
+    let mut take = vec![0usize; n + 1];
+    for r in 1..=n {
+        let mut best = (usize::MAX, big.min(r));
+        for &b in sizes.iter().filter(|&&b| b > LEFT) {
+            let c = if b >= r { b } else { b + cost[r - (b - LEFT)] };
+            if c < best.0 || (c == best.0 && b.min(r) > best.1) { best = (c, b.min(r)); }
+        }
+        cost[r] = best.0;
+        take[r] = best.1;
+    }
+    take[n]
+}
+
 pub struct Codec { pub weights: Weights, pub progs: Vec<CodecProg>, pub gpu_s: f64, pub max_slice_ms: f64 }
 
 impl Codec {
-    pub fn load(dev: &mut Device, blob_path: &Path, buckets: &[u32], slice_ms: f64) -> Result<Codec, Error> {
-        let weights = Weights::load(dev, blob_path)?;
+    /// `split`: the split GEMM form (needs the matrix units, caps.has_k1()), else f32 FMA.
+    pub fn load(dev: &mut Device, blob_path: &Path, buckets: &[u32], slice_ms: f64, split: bool) -> Result<Codec, Error> {
+        let weights = Weights::load(dev, blob_path, split)?;
         let mut progs = Vec::new();
         let mut b = buckets.to_vec();
         b.sort();
-        for f in b { let mut p = build(dev, &weights, f)?; p.prog.calibrate(dev, slice_ms)?; progs.push(p); }
+        for f in b {
+            let t0 = std::time::Instant::now();
+            let mut p = build(dev, &weights, f)?;
+            let tb = t0.elapsed().as_secs_f64();
+            p.prog.calibrate(dev, slice_ms)?;
+            profile(f, &p.prog, tb, t0.elapsed().as_secs_f64());
+            progs.push(p);
+        }
         Ok(Codec { weights, progs, gpu_s: 0.0, max_slice_ms: 0.0 })
     }
     /// Samples of `codes` decoded after `context` frames (their samples dropped), in pieces of at most
@@ -424,10 +517,11 @@ impl Codec {
         let ctx0 = all.len();
         all.extend_from_slice(codes);
         let mut out = Vec::with_capacity(codes.len() * UPSAMPLE);
+        let sizes: Vec<usize> = self.progs.iter().map(|p| p.frames as usize).collect();
         let mut start = ctx0;
         while start < all.len() {
             let c0 = if start == ctx0 { 0 } else { start - LEFT };
-            let end = (c0 + maxb).min(all.len());
+            let end = (c0 + first_piece(&sizes, all.len() - c0)).min(all.len());
             let rows = self.weights.rvq(&all[c0..end])?;
             let n = end - c0;
             let p = self.progs.iter().find(|p| p.frames as usize >= n).unwrap();
@@ -440,4 +534,28 @@ impl Codec {
         Ok(out)
     }
     pub fn free(self, dev: &mut Device) { for p in self.progs { p.free(dev); } self.weights.free(dev); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn piece_plan() {
+        let b = [64, 160];
+        assert_eq!(first_piece(&b, 50), 50);
+        assert_eq!(first_piece(&b, 64), 64);
+        // 25 + 48 frames: 64 + 64 bucket frames, not one 160
+        assert_eq!(first_piece(&b, 73), 64);
+        assert_eq!(first_piece(&b, 103), 64);
+        assert_eq!(first_piece(&b, 120), 120);
+        assert_eq!(first_piece(&b, 300), 160);
+        // every plan covers the frames: walk it
+        for n in 26..400 {
+            let (mut r, mut runs) = (n, 0);
+            loop { let p = first_piece(&b, r); runs += 1; if p >= r { break; } r -= p - LEFT; }
+            assert!(runs < 20, "{n}");
+        }
+        for n in ["pre.w", "l0.qkv", "l7.down", "up1.pw2", "b3.t", "b0.u2.c1"] { assert!(gemm_weight(n), "{n}"); }
+        for n in ["up0.dw", "fin.w", "b0.s", "b0.u0.s1", "l0.n1", "norm", "pre.b"] { assert!(!gemm_weight(n), "{n}"); }
+    }
 }

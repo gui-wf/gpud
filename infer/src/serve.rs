@@ -546,7 +546,7 @@ fn source(model: &str, m: &ModelPaths) -> Result<(&'static str, Vec<PathBuf>, &'
         GRANITE => ("granite", vec![need(&m.granite_dir, "granite_dir")?.join("model.onnx")], granite::PACK_OPTIONS),
         VAD => ("pyannote-vad", vec![need(&m.vad_checkpoint, "vad_checkpoint")?], pyannote::PACK_OPTIONS),
         GRANITE_LM => ("granite-lm", granite_lm::shards(&need(&m.granite_lm_dir, "granite_lm_dir")?)?, granite_lm::PACK_OPTIONS),
-        QWEN_TTS => ("qwen-tts", qwen_tts::sources(&need(&m.qwen_tts_dir, "qwen_tts_dir")?), qwen_tts::PACK_OPTIONS),
+        QWEN_TTS => ("qwen-tts", qwen_tts::sources(&need(&m.qwen_tts_dir, "qwen_tts_dir")?), qwen_tts::SERVE_QUANT.pack_options()),
         other => return Err(Error::Input(format!("unknown model {other}"))),
     })
 }
@@ -565,7 +565,7 @@ pub fn model_blob(cfg: &ServeConfig, model: &str) -> Result<PathBuf, Error> {
         GRANITE => granite::pack_onnx(&s, out).map(drop),
         VAD => pyannote::pack(&s, out).map(drop),
         GRANITE_LM => granite_lm::pack(&src, out),
-        QWEN_TTS => qwen_tts::pack(s.parent().unwrap_or(Path::new(".")), out),
+        QWEN_TTS => qwen_tts::pack(s.parent().unwrap_or(Path::new(".")), out, qwen_tts::SERVE_QUANT),
         _ => unreachable!(),
     })
 }
@@ -1340,7 +1340,7 @@ fn device_json(dev: &Device) -> Value {
 /// Each model's one plan (precision, decoder kernel): part of the identity.
 pub fn plans() -> Value {
     json!({WHISPER: format!("f16 dec={}", whisper::DEFAULT_DEC.name()), PARAKEET: parakeet::Precision::F32FmaTree.name(), W2V: w2v::Precision::F32Split.name(),
-        RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name(), VAD: pyannote::PRECISION, GRANITE_LM: granite_lm::PRECISION, QWEN_TTS: qwen_tts::PRECISION})
+        RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name(), VAD: pyannote::PRECISION, GRANITE_LM: granite_lm::PRECISION, QWEN_TTS: qwen_tts::SERVE_QUANT.precision()})
 }
 
 /// The socket systemd passed (LISTEN_PID/LISTEN_FDS, fd 3), if any.

@@ -700,9 +700,10 @@ fn granite_lm(args: &[String]) -> Result<(), Error> {
 
 fn pack_qwen_tts(args: &[String]) -> Result<(), Error> {
     use spirivia_infer::models::qwen_tts;
-    let (Some(dir), Some(out)) = (args.get(2), args.get(3)) else { return Err(Error::Input("pack-qwen-tts <model dir> <out.blob>".into())) };
+    let (Some(dir), Some(out)) = (args.get(2), args.get(3)) else { return Err(Error::Input("pack-qwen-tts <model dir> <out.blob> [--precision f16|i8pred|i8]".into())) };
     let t0 = std::time::Instant::now();
-    qwen_tts::pack(std::path::Path::new(dir), std::path::Path::new(out))?;
+    let q = qwen_tts::Quant::parse(&arg(args, "--precision").unwrap_or_else(|| "f16".into()))?;
+    qwen_tts::pack(std::path::Path::new(dir), std::path::Path::new(out), q)?;
     let b = blob::Blob::open(std::path::Path::new(out))?;
     b.verify()?;
     println!("{}", serde_json::json!({"entries": b.entries.len(), "wall_s": t0.elapsed().as_secs_f64(), "cpu_s": cpu_s()}));
@@ -768,7 +769,7 @@ fn qwen_codec(args: &[String]) -> Result<(), Error> {
     let buckets: Vec<u32> = arg(args, "--buckets").unwrap_or_else(|| "64,128".into()).split(',').filter_map(|s| s.parse().ok()).collect();
     let mut dev = Device::open(DeviceOptions { validation: args.iter().any(|a| a == "--validate"), cache_dir: arg(args, "--cache").map(PathBuf::from) })?;
     let t0 = std::time::Instant::now();
-    let mut c = Codec::load(&mut dev, std::path::Path::new(&need("--blob")?), &buckets, spirivia_infer::plan::DEFAULT_SLICE_MS)?;
+    let mut c = Codec::load(&mut dev, std::path::Path::new(&need("--blob")?), &buckets, spirivia_infer::plan::DEFAULT_SLICE_MS, args.iter().any(|a| a == "--split"))?;
     let load_s = t0.elapsed().as_secs_f64();
     let t1 = std::time::Instant::now();
     let left: usize = arg(args, "--left").and_then(|s| s.parse().ok()).unwrap_or(qwen_codec::LEFT);

@@ -95,6 +95,39 @@ pub fn language_id(lang: &str) -> Result<Option<u32>, Error> {
     }))
 }
 
+/// Weight precision of the layer matrices and heads (norms, embeddings and the text projection never
+/// change). F16 is the oracle path (greedy codes token-exact); the int8 forms (per-row f32 scale,
+/// symmetric, round half even) halve the bytes the GEMVs read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quant { F16, I8Pred, I8All }
+
+impl Quant {
+    pub fn parse(s: &str) -> Result<Quant, Error> {
+        Ok(match s { "f16" => Quant::F16, "i8pred" => Quant::I8Pred, "i8" | "i8all" => Quant::I8All, _ => return Err(Error::Input(format!("qwen-tts: precision {s} (f16, i8pred, i8)"))) })
+    }
+    pub fn precision(self) -> &'static str {
+        match self { Quant::F16 => "qwen3-tts-f16w-f32act-f32kv-v1", Quant::I8Pred => "qwen3-tts-i8pred-f16w-f32act-f32kv-v1", Quant::I8All => "qwen3-tts-i8w-f32act-f32kv-v1" }
+    }
+    pub fn pack_options(self) -> &'static str {
+        match self {
+            Quant::F16 => "qwen3-tts-12hz-0.6b-base f16rows+f32norm+f32textproj v1",
+            Quant::I8Pred => "qwen3-tts-12hz-0.6b-base i8rows(predictor)+f16rows+f32norm+f32textproj v1",
+            Quant::I8All => "qwen3-tts-12hz-0.6b-base i8rows(talker,predictor)+f16rows+f32norm+f32textproj v1",
+        }
+    }
+    fn format(self, name: &str) -> Format {
+        let layer = |p: char| name.starts_with(p) && name[1..].chars().next().is_some_and(|c| c.is_ascii_digit() || c == '.');
+        let pred = layer('p');
+        let talk = layer('t') && name != "t.norm";
+        match self { Quant::I8All if pred || talk => Format::I8Rows, Quant::I8Pred if pred => Format::I8Rows, _ => Format::F16Rows }
+    }
+}
+
+/// The precision the daemon packs and serves: int8 talker and predictor, the f16 oracle path one
+/// `pack-qwen-tts --precision f16` away (measured: 38 against 56 ms per one-sentence frame).
+pub const SERVE_QUANT: Quant = Quant::I8All;
+
+/// The f16 forms (the oracle path).
 pub const PRECISION: &str = "qwen3-tts-f16w-f32act-f32kv-v1";
 pub const PACK_OPTIONS: &str = "qwen3-tts-12hz-0.6b-base f16rows+f32norm+f32textproj v1";
 
@@ -120,7 +153,7 @@ fn layer_specs(v: &mut Vec<(String, Vec<u64>, Vec<String>, Format)>, pre: &str, 
 }
 
 /// (blob name, shape, sources concatenated along dim 0, format).
-fn pack_specs() -> Vec<(String, Vec<u64>, Vec<String>, Format)> {
+fn pack_specs(q: Quant) -> Vec<(String, Vec<u64>, Vec<String>, Format)> {
     let d = D as u64;
     let mut v = Vec::new();
     layer_specs(&mut v, "t", "talker.model", TLAYERS);
@@ -137,15 +170,16 @@ fn pack_specs() -> Vec<(String, Vec<u64>, Vec<String>, Format)> {
     v.push(("text.fc1b".into(), vec![TEXT_D as u64], vec!["talker.text_projection.linear_fc1.bias".into()], Format::F32));
     v.push(("text.fc2".into(), vec![d, TEXT_D as u64], vec!["talker.text_projection.linear_fc2.weight".into()], Format::F32));
     v.push(("text.fc2b".into(), vec![d], vec!["talker.text_projection.linear_fc2.bias".into()], Format::F32));
+    for e in v.iter_mut() { if e.3 == Format::F16Rows && e.0 != "codec_emb" && e.0 != "text.emb" { e.3 = q.format(&e.0); } }
     v
 }
 
 /// Pack the checkpoint (model.safetensors) into the blob at `out`, one tensor at a time.
-pub fn pack(model_dir: &Path, out: &Path) -> Result<(), Error> {
+pub fn pack(model_dir: &Path, out: &Path, q: Quant) -> Result<(), Error> {
     let f = std::fs::File::open(model_dir.join("model.safetensors"))?;
     let map = unsafe { memmap2::Mmap::map(&f)? };
     let st = safetensors::SafeTensors::deserialize(&map).map_err(|e| Error::Blob(format!("safetensors: {e}")))?;
-    let specs = pack_specs();
+    let specs = pack_specs(q);
     let names: Vec<(String, Vec<u64>)> = specs.iter().map(|(n, s, _, _)| (n.clone(), s.clone())).collect();
     let fmt: HashMap<String, Format> = specs.iter().map(|(n, _, _, f)| (n.clone(), *f)).collect();
     blob::write_with(out, &names, |i| {
@@ -165,6 +199,8 @@ pub struct Weights {
     pub address: [u8; 32],
     blob: Blob,
     bufs: HashMap<String, Buffer>,
+    /// int8 entries: byte offset of the per-row scales
+    scales: HashMap<String, u64>,
     fc1: Vec<f32>, fc1b: Vec<f32>, fc2: Vec<f32>, fc2b: Vec<f32>,
 }
 
@@ -182,7 +218,12 @@ impl Weights {
             bufs.insert(name.clone(), b.upload(dev, name, Residence::Gtt)?);
         }
         let (fc1, fc1b, fc2, fc2b) = (f32_of(b.bytes("text.fc1")?), f32_of(b.bytes("text.fc1b")?), f32_of(b.bytes("text.fc2")?), f32_of(b.bytes("text.fc2b")?));
-        Ok(Weights { address: b.index_hash, blob: b, bufs, fc1, fc1b, fc2, fc2b })
+        let scales = b.entries.values().filter(|e| e.format == Format::I8Rows).map(|e| (e.name.clone(), e.scale_offset)).collect();
+        Ok(Weights { address: b.index_hash, blob: b, bufs, scales, fc1, fc1b, fc2, fc2b })
+    }
+    /// The precision this blob was packed in (by its entries' formats).
+    pub fn quant(&self) -> Quant {
+        match (self.scales.contains_key("p0.qkv"), self.scales.contains_key("t0.qkv")) { (true, true) => Quant::I8All, (true, false) => Quant::I8Pred, _ => Quant::F16 }
     }
     fn get(&self, name: &str) -> Result<BufRef, Error> {
         self.bufs.get(name).map(Device::handle).ok_or_else(|| Error::Blob(format!("no weight {name}")))
@@ -278,6 +319,25 @@ impl<'a> Ctx<'a> {
         t
     }
     fn inter(&mut self, name: &str, bytes: usize) -> T { self.b.tensor(name, Kind::Intermediate, bytes as u64) }
+    /// Rows [row0, row0 + n) of the matrix `name` (k columns): the weight view and, for int8, the scales.
+    fn mat(&mut self, name: &str, row0: usize, n: usize, k: usize) -> Result<(T, Option<T>), Error> {
+        let t = self.ext(name)?;
+        match self.w.scales.get(name).copied() {
+            None => {
+                if row0 == 0 && self.w.blob.entries.get(name).is_some_and(|e| e.shape.first() == Some(&(n as u64))) { return Ok((t, None)); }
+                Ok((self.b.view(&format!("{name}@{row0}"), t, (row0 * k * 2) as u64, (n * k * 2) as u64)?, None))
+            }
+            Some(so) => {
+                let key = format!("{name}@{row0}");
+                if let (Some(q), Some(s)) = (self.ext.get(&format!("{key}#q")).copied(), self.ext.get(&format!("{key}#s")).copied()) { return Ok((q, Some(s))); }
+                let q = self.b.view(&format!("{key}#q"), t, (row0 * k) as u64, (n * k) as u64)?;
+                let s = self.b.view(&format!("{key}#s"), t, so + (row0 * 4) as u64, (n * 4) as u64)?;
+                self.ext.insert(format!("{key}#q"), q);
+                self.ext.insert(format!("{key}#s"), s);
+                Ok((q, Some(s)))
+            }
+        }
+    }
     fn norm(&mut self, label: &str, x: T, g: &str) -> Result<T, Error> {
         let gt = self.ext(g)?;
         let y = self.inter(&format!("{label}.y"), self.rows * D * 4);
@@ -286,12 +346,25 @@ impl<'a> Ctx<'a> {
     }
     /// y = x . W^T (+ res), f32 x, f16 W rows, f32 y: one weight read for every row.
     #[allow(clippy::too_many_arguments)]
-    fn lin(&mut self, label: &str, x: T, k: usize, w: T, n: usize, res: Option<T>, out: Option<T>) -> Result<T, Error> {
+    fn lin(&mut self, label: &str, x: T, k: usize, w: (T, Option<T>), n: usize, res: Option<T>, out: Option<T>) -> Result<T, Error> {
         let y = match out { Some(y) => y, None => self.inter(&format!("{label}.y"), self.rows * n * 4) };
         let r = self.rows as u32;
-        ops::gemv(&mut self.b, label, GemvRowsContract { RMAX: r, ACT: 0, HAS_BIAS: false, HAS_RES: res.is_some(), RES_FIRST: false, OUT_F32: true, RES_F32: true, X_F32: true, W_I8: false, W_F32: false },
-            GemvRowsPush { R: r, N: n as u32, K: k as u32, ldx: k as u32, ldy: n as u32, ldr: n as u32, alpha: 1.0 }, x, w, y, None, res, None)?;
+        ops::gemv(&mut self.b, label, GemvRowsContract { RMAX: r, ACT: 0, HAS_BIAS: false, HAS_RES: res.is_some(), RES_FIRST: false, OUT_F32: true, RES_F32: true, X_F32: true, W_I8: w.1.is_some(), W_F32: false },
+            GemvRowsPush { R: r, N: n as u32, K: k as u32, ldx: k as u32, ldy: n as u32, ldr: n as u32, alpha: 1.0 }, x, w.0, y, None, res, w.1)?;
         Ok(y)
+    }
+    /// The cache half of a layer (norm, q|k|v, q/k norm and RoPE, the K/V rows): a step whose output
+    /// nothing reads still leaves its keys and values for the steps after it.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_kv(&mut self, label: &str, pre: &str, x: T, kc: T, vc: T, cache_rows: usize, table: T, pos: T) -> Result<(), Error> {
+        let h = self.norm(&format!("{label}.n1"), x, &format!("{pre}.n1"))?;
+        let wqkv = self.mat(&format!("{pre}.qkv"), 0, QKV, D)?;
+        let qkv = self.lin(&format!("{label}.qkv"), h, D, wqkv, QKV, None, None)?;
+        let q = self.inter(&format!("{label}.q"), self.rows * QW * 4);
+        let g = self.ext(&format!("{pre}.qkn"))?;
+        ops::tts_qkn(&mut self.b, &format!("{label}.qkn"), TtsPush { rows: self.rows as u32, HQ: HQ as u32, HKV: HKV as u32, ldi: QKV as u32, ldo: QW as u32, eps: EPS, ..Default::default() },
+            HD as u32, true, cache_rows as u64, CTX as u64, qkv, q, g, pos, kc, vc, table)?;
+        Ok(())
     }
     /// One Qwen3 layer on rows x (f32 [rows, D]): `pre` names the weights, (kc, vc, cache rows, ctx per
     /// sequence) the cache, pos the [pos | cache row] u32 pairs, len the key counts, kbase the first
@@ -300,7 +373,7 @@ impl<'a> Ctx<'a> {
     fn layer(&mut self, label: &str, pre: &str, x: T, kc: T, vc: T, cache_rows: usize, ctx: usize, table: T, pos: T, len: T, kbase: T) -> Result<T, Error> {
         let rows = self.rows as u32;
         let h = self.norm(&format!("{label}.n1"), x, &format!("{pre}.n1"))?;
-        let wqkv = self.ext(&format!("{pre}.qkv"))?;
+        let wqkv = self.mat(&format!("{pre}.qkv"), 0, QKV, D)?;
         let qkv = self.lin(&format!("{label}.qkv"), h, D, wqkv, QKV, None, None)?;
         let q = self.inter(&format!("{label}.q"), self.rows * QW * 4);
         let g = self.ext(&format!("{pre}.qkn"))?;
@@ -309,14 +382,14 @@ impl<'a> Ctx<'a> {
         let att = self.inter(&format!("{label}.att"), self.rows * QW * 4);
         ops::attn_gqa_slotted(&mut self.b, &format!("{label}.attn"), AttnGqaContract { D: HD as u32, MAXCH: (ctx as u32).div_ceil(32), OUT_F32: true, G: (HQ / HKV) as u32, SLOTTED: true, IN_F32: true },
             AttnGqaPush { HKV: HKV as u32, CTX: ctx as u32, q_st: QW as u32, o_st: QW as u32, scale: ATTN_SCALE }, rows, HQ as u32, q, kc, vc, att, len, Some(kbase))?;
-        let wo = self.ext(&format!("{pre}.o"))?;
+        let wo = self.mat(&format!("{pre}.o"), 0, D, QW)?;
         let x2 = self.lin(&format!("{label}.o"), att, QW, wo, D, Some(x), None)?;
         let h2 = self.norm(&format!("{label}.n2"), x2, &format!("{pre}.n2"))?;
-        let wgu = self.ext(&format!("{pre}.gu"))?;
+        let wgu = self.mat(&format!("{pre}.gu"), 0, 2 * FF, D)?;
         let gu = self.lin(&format!("{label}.gu"), h2, D, wgu, 2 * FF, None, None)?;
         let a = self.inter(&format!("{label}.act"), self.rows * FF * 4);
         ops::swiglu_to(&mut self.b, &format!("{label}.swiglu"), true, LmGluePush { rows, W: FF as u32, ldi: (2 * FF) as u32, ldo: FF as u32, QW: 0, KW: 0, eps: 0.0 }, gu, a)?;
-        let wd = self.ext(&format!("{pre}.down"))?;
+        let wd = self.mat(&format!("{pre}.down"), 0, D, FF)?;
         self.lin(&format!("{label}.down"), a, FF, wd, D, Some(x2), None)
     }
 }
@@ -358,13 +431,12 @@ pub fn build(dev: &mut Device, w: &Weights, st: &State, rows: u32, frame: bool) 
         let hist = c.b.view("hist.rows", hist_all, 0, (r * 128 * 4) as u64)?;
         let emb = c.ext("codec_emb")?;
         let hf = c.norm("t.norm", x, "t.norm")?;
-        let wh = c.ext("t.head")?;
+        let wh = c.mat("t.head", 0, VT, D)?;
         let lg = c.lin("t.head", hf, D, wh, VT, None, None)?;
         let xo = c.inter("xo", r * D * 4);
         // the frame sum is built in x0 itself: the talker read it in its first layer
         let sp = |gcol: u32, v: usize, lo: u32, hi: u32, tab: usize, acc_init: u32, rep: f32| TtsPush { rows, V: v as u32, ldi: v as u32, lo, hi, keep: CODEC_EOS, topk: TOP_K, gcol, ldc: GROUPS as u32, tab: tab as u32, acc_init, W: D as u32, rep, ..Default::default() };
         ops::tts_sample(&mut c.b, "t.sample", sp(0, VT, VP as u32, VT as u32, 0, 1, REP_PENALTY), EMB_ROWS as u64, lg, rp, hist, cd, emb, xo, x0, tr)?;
-        let wph = c.ext("p.head")?;
         for s in 0..GROUPS {
             let ps = c.b.view(&format!("ppos{s}"), ppos, (s * 2 * r * 4) as u64, (2 * r * 4) as u64)?;
             let pl = c.b.view(&format!("plen{s}"), plen, (s * r * 4) as u64, (r * 4) as u64)?;
@@ -372,11 +444,13 @@ pub fn build(dev: &mut Device, w: &Weights, st: &State, rows: u32, frame: bool) 
             for l in 0..PLAYERS {
                 let kc = c.state(&format!("pk{l}"), Kind::Cache, &st.pk[l]);
                 let vc = c.state(&format!("pv{l}"), Kind::Cache, &st.pv[l]);
+                // step 0 has no head: its last layer only writes its keys and values
+                if s == 0 && l == PLAYERS - 1 { c.layer_kv(&format!("p0.{l}"), &format!("p{l}"), y, kc, vc, SLOTS * PCTX, table, ps)?; continue; }
                 y = c.layer(&format!("p{s}.{l}"), &format!("p{l}"), y, kc, vc, SLOTS * PCTX, PCTX, table, ps, pl, pkb)?;
             }
             if s == 0 { continue; }
             let yn = c.norm(&format!("p{s}.norm"), y, "p.norm")?;
-            let hv = c.b.view(&format!("p.head{s}"), wph, ((s - 1) * VP * D * 2) as u64, (VP * D * 2) as u64)?;
+            let hv = c.mat("p.head", (s - 1) * VP, VP, D)?;
             let lg = c.lin(&format!("p{s}.head"), yn, D, hv, VP, None, None)?;
             ops::tts_sample(&mut c.b, &format!("p{s}.sample"), sp(s as u32, VP, 0, 0, VT + (s - 1) * VP, if s == GROUPS - 1 { 2 } else { 0 }, 1.0), EMB_ROWS as u64, lg, rp, hist, cd, emb, xo, x0, tr)?;
         }
@@ -736,5 +810,21 @@ impl QwenTts {
         for f in self.frames { f.free(dev); }
         self.state.free(dev);
         self.weights.free(dev);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn quant_formats() {
+        let f = |q: Quant| pack_specs(q).into_iter().map(|(n, _, _, f)| (n, f)).collect::<HashMap<_, _>>();
+        let (h, p, a) = (f(Quant::F16), f(Quant::I8Pred), f(Quant::I8All));
+        assert!(h.values().all(|f| *f != Format::I8Rows));
+        for n in ["p0.qkv", "p4.down", "p.head"] { assert_eq!((p[n], a[n]), (Format::I8Rows, Format::I8Rows), "{n}"); }
+        for n in ["t0.qkv", "t27.gu", "t.head"] { assert_eq!((p[n], a[n]), (Format::F16Rows, Format::I8Rows), "{n}"); }
+        // never quantised: norms, the embeddings, the text projection
+        for n in ["t.norm", "p.norm", "p0.n1", "t3.qkn", "codec_emb", "text.emb", "text.fc1"] { assert_ne!(a[n], Format::I8Rows, "{n}"); }
+        for q in [Quant::F16, Quant::I8Pred, Quant::I8All] { assert_eq!(Quant::parse(match q { Quant::F16 => "f16", Quant::I8Pred => "i8pred", Quant::I8All => "i8" }).unwrap(), q); }
     }
 }
