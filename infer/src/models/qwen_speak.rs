@@ -138,10 +138,11 @@ impl Speaker {
 
     /// Speak up to SLOTS sentences together, sentence i on seeds[i]; `on_audio(i, samples, gpu_s)`
     /// gets sentence i's faded samples in sentence order, each as soon as it and every earlier one are
-    /// decoded (gpu_s: the talker's and codec's GPU seconds so far).
+    /// decoded (gpu_s: the talker's and codec's GPU seconds so far). `halt()` is asked after every
+    /// frame: true stops the batch there (the sentences not yet handed over are dropped).
     #[allow(clippy::too_many_arguments)]
     pub fn say(&mut self, dev: &mut Device, voice: &Voice, lang: Option<u32>, texts: &[String], seeds: &[u32], temperature: f32,
-        mut on_audio: impl FnMut(usize, Vec<f32>, f64) -> Result<(), Error>) -> Result<(), Error> {
+        mut halt: impl FnMut() -> bool, mut on_audio: impl FnMut(usize, Vec<f32>, f64) -> Result<(), Error>) -> Result<(), Error> {
         if seeds.len() != texts.len() { return Err(Error::Input("speak: one seed per sentence".into())); }
         let t0 = std::time::Instant::now();
         let prompts: Vec<Prompt> = texts.iter().map(|t| qwen_tts::prompt(&self.tts.weights, &self.tts.tokenizer, voice, t, lang)).collect::<Result<_, _>>()?;
@@ -158,7 +159,7 @@ impl Speaker {
         tts.generate_with(dev, &prompts, &samp, |_, e| {
             if let Event::Frame { .. } = e { nf += 1; }
             if trace { if let Event::Reroll { s, attempt, frames } = e { eprintln!("qwen-tts: sentence {s} passed {frames} frames without EOS: attempt {attempt}"); } }
-            true
+            !halt()
         }, |dev, s, codes, end, tg| {
             if trace { eprintln!("qwen-tts: sentence {s}: {} frames ({end:?}), cap {}", codes.len(), samp[s].max_frames); }
             done[s] = Some(codes);

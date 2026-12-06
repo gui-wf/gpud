@@ -721,6 +721,8 @@ pub enum Event<'a> {
     Frame { s: usize, attempt: u32, codes: &'a [u32; GROUPS] },
     /// Sequence s passed its cap without EOS and starts over on attempt a.
     Reroll { s: usize, attempt: u32, frames: usize },
+    /// A prefill run finished (a batch's prefill is several runs: a caller may stop between them).
+    Prefill { rows: usize },
 }
 
 impl QwenTts {
@@ -774,14 +776,16 @@ impl QwenTts {
 
     /// Prefill the rows (slot, prompt row) in shared PREFILL_ROWS runs (a row's bits do not depend on
     /// its neighbours: rows attend their own slot).
-    fn prefill_rows(&mut self, dev: &mut Device, rows: &[(RowAt, &[f32])]) -> Result<(), Error> {
+    /// False: `on_event` stopped it between runs.
+    fn prefill_rows(&mut self, dev: &mut Device, rows: &[(RowAt, &[f32])], on_event: &mut impl FnMut(&mut Device, Event) -> bool) -> Result<bool, Error> {
         for c in rows.chunks(PREFILL_ROWS as usize) {
             let at: Vec<RowAt> = c.iter().map(|r| r.0).collect();
             let x: Vec<f32> = c.iter().flat_map(|r| r.1.iter().copied()).collect();
             let st = self.prefill.run_prefill(dev, &x, &at)?;
             self.note(&st);
+            if !on_event(dev, Event::Prefill { rows: c.len() }) { return Ok(false); }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn run(&mut self, dev: &mut Device, prompts: &[Prompt], samp: &[Sampling], mut on_event: impl FnMut(&mut Device, Event) -> bool,
@@ -801,7 +805,7 @@ impl QwenTts {
             self.state.clear_hist(dev, s)?;
         }
         let tp = std::time::Instant::now();
-        self.prefill_rows(dev, &rows)?;
+        if !self.prefill_rows(dev, &rows, &mut on_event)? { return Ok(()); }
         if std::env::var_os("QWEN_TTS_PROFILE").is_some() { eprintln!("qwen-tts: prefill {} rows {:.3} s", rows.len(), tp.elapsed().as_secs_f64()); }
         let mut out: Vec<Vec<[u32; GROUPS]>> = vec![Vec::new(); n];
         let mut done = vec![false; n];
@@ -857,7 +861,7 @@ impl QwenTts {
                     pos[s] = m - 1;
                     self.state.clear_hist(dev, s)?;
                 }
-                self.prefill_rows(dev, &rows)?;
+                if !self.prefill_rows(dev, &rows, &mut on_event)? { return Ok(()); }
                 let prog = &self.frames[n - 1];
                 for &s in &restart { let p = &prompts[s]; prog.write_x_row(dev, s, &p.rows[(p.rows.len() / D - 1) * D..])?; }
             }

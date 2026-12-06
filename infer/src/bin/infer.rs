@@ -742,7 +742,7 @@ fn qwen_tts(args: &[String]) -> Result<(), Error> {
     let mut ends = vec![String::new(); texts.len()];
     let mut rerolls: Vec<Vec<usize>> = vec![Vec::new(); texts.len()];
     m.generate_with(&mut dev, &prompts, &samp, |_, e| {
-        match e { qwen_tts::Event::Frame { .. } => { if first.is_none() { first = Some(tg.elapsed().as_secs_f64()); } } qwen_tts::Event::Reroll { s, frames, .. } => rerolls[s].push(frames) }
+        match e { qwen_tts::Event::Frame { .. } => { if first.is_none() { first = Some(tg.elapsed().as_secs_f64()); } } qwen_tts::Event::Reroll { s, frames, .. } => rerolls[s].push(frames), qwen_tts::Event::Prefill { .. } => {} }
         true
     }, |_, s, c, end, _| { codes[s] = c; ends[s] = format!("{end:?}"); true })?;
     let gen_s = tg.elapsed().as_secs_f64();
@@ -828,7 +828,7 @@ fn qwen_say(args: &[String]) -> Result<(), Error> {
                     // the daemon's seed ladder (sentence_seed(seed, index0, k)); this tool used to key a
                     // batch by the chunk after it
                     let seeds: Vec<u32> = (0..batch.len()).map(|k| qwen_speak::sentence_seed(seed, if legacy_seeds { i } else { i0 }, k)).collect();
-                    sp.say(&mut dev, &voice, lang, &batch, &seeds, temp, |_, w, _| { if first.is_none() { first = Some(tl.elapsed().as_secs_f64()); } pcm.extend(w); Ok(()) })?;
+                    sp.say(&mut dev, &voice, lang, &batch, &seeds, temp, || false, |_, w, _| { if first.is_none() { first = Some(tl.elapsed().as_secs_f64()); } pcm.extend(w); Ok(()) })?;
                 }
             }
         }

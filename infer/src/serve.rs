@@ -18,7 +18,8 @@
 //! (Whisper: continuous batching over every live window of every job), one diarizer chunk step
 //! (Nemotron: files join and leave the slots at chunk boundaries), one batch of segments, spans or
 //! windows. Cancel and pause act between units, so at most one unit (whose submissions are each
-//! bounded by the slice budget) runs after them.
+//! bounded by the slice budget) runs after them; a speak unit (a sentence batch) also asks between
+//! its frames and stops at the next one.
 //!
 //! Cost: the device thread's CLOCK_THREAD_CPUTIME_ID over each unit, split over the unit's items by
 //! their share of its rows, plus the connection thread's own CPU for the request; GPU seconds from the
@@ -359,6 +360,9 @@ struct Shared {
     resident_mb: u64,
     queued: usize,
     paused: HashSet<String>,
+    /// Jobs a connection has asked to cancel that the device thread has not dropped yet: a unit that
+    /// runs many submissions (speak) asks between them and stops early.
+    halt: HashSet<String>,
     attributed: Cost,
     served: u64,
     probe: Option<String>,
@@ -446,7 +450,8 @@ enum Item {
     /// One generation (granite-4.2-3b); it runs as units of one prefill chunk or one decode step.
     Gen { req: u64, input: GenInput, max_new: usize, sampling: granite_lm::Sampling },
     /// Chunks index0.. of a `speak`: up to SLOTS sentences generated together, or one phrase gap.
-    /// `seeds`: one per sentence (none for a gap), fixed at accept.
+    /// `seeds`: one per sentence (none for a gap), fixed at accept so a batch cut short by a pause
+    /// resumes to the same audio.
     Speak { req: u64, index0: usize, chunks: Vec<qwen_speak::Chunk>, seeds: Vec<u32>, lang: Option<u32>, format: crate::client::AudioFormat },
 }
 
@@ -806,7 +811,9 @@ impl DeviceState {
                 let reqs: Vec<u64> = self.reqs.iter().filter(|(_, r)| r.job == job).map(|(k, _)| *k).collect();
                 for r in reqs { self.fail_req(r, Fail::Cancelled); }
                 self.paused.remove(&job);
-                self.shared.lock().unwrap().paused.remove(&job);
+                let mut sh = self.shared.lock().unwrap();
+                sh.paused.remove(&job);
+                sh.halt.remove(&job);
             }
             Msg::Pause { job } => {
                 self.paused.insert(job.clone());
@@ -1101,9 +1108,12 @@ impl DeviceState {
     }
 
     /// One `speak` unit: a phrase gap (exact silence), or up to SLOTS sentences generated together,
-    /// each sent as its part as soon as it and the ones before it are decoded.
+    /// each sent as its part as soon as it and the ones before it are decoded. A cancel or pause of the
+    /// job stops it at the next frame.
     fn unit_speak(&mut self) -> Result<(), Error> {
         let Some(Item::Speak { req, index0, chunks, seeds, lang, format }) = self.take_next(QWEN_TTS) else { return Ok(()) };
+        let job = self.reqs.get(&req).map(|r| r.job.clone()).unwrap_or_default();
+        let shared = self.shared.clone();
         let DeviceState { loaded, reqs, dev, .. } = self;
         let Some(Loaded::Speak(m)) = loaded.get_mut(QWEN_TTS) else { return Ok(()) };
         let sr = qwen_speak::SAMPLE_RATE;
@@ -1115,20 +1125,34 @@ impl DeviceState {
             r.extra = json!({"parts": index + 1, "samples": n, "sample_rate": sr, "voice": "p231"});
             let _ = r.tx.send(Reply::Part(p, format.encode(w)));
         };
+        // a cancel or pause of the job stops the batch at the next frame, not after its last sentence
+        let halted = || { let g = shared.lock().unwrap(); g.halt.contains(&job) || g.paused.contains(&job) };
+        let mut sent = 0;
         match &chunks[0] {
-            qwen_speak::Chunk::Gap(t) => send(reqs, index0, "", &vec![0f32; (*t * sr as f32).round() as usize], Cost::default()),
+            qwen_speak::Chunk::Gap(t) => { send(reqs, index0, "", &vec![0f32; (*t * sr as f32).round() as usize], Cost::default()); sent = 1; }
             qwen_speak::Chunk::Say(_) => {
                 let texts: Vec<String> = chunks.iter().filter_map(|c| match c { qwen_speak::Chunk::Say(s) => Some(s.clone()), _ => None }).collect();
                 let voice = qwen_speak::voice("p231")?;
                 // each part is charged the CPU and GPU time since the previous one
                 let (mut c0, mut g0) = (thread_cpu(), m.gpu_s());
-                m.say(dev, &voice, lang, &texts, &seeds, qwen_tts::TEMPERATURE, |i, w, g1| {
+                m.say(dev, &voice, lang, &texts, &seeds, qwen_tts::TEMPERATURE, halted, |i, w, g1| {
                     let c1 = thread_cpu();
                     send(reqs, index0 + i, &texts[i], &w, Cost { cpu_s: c1 - c0, gpu_s: g1 - g0 });
                     (c0, g0) = (c1, g1);
+                    sent = i + 1;
                     Ok(())
                 })?;
             }
+        }
+        if sent < chunks.len() {
+            // halted: a cancel drops the request when the control loop reads it; a pause puts the
+            // sentences not yet sent back at the front, on their own seeds
+            let cancelled = self.shared.lock().unwrap().halt.contains(&job);
+            if !cancelled && self.reqs.contains_key(&req) {
+                let it = Item::Speak { req, index0: index0 + sent, chunks: chunks[sent..].to_vec(), seeds: seeds[sent..].to_vec(), lang, format };
+                self.queues.entry(QWEN_TTS.to_string()).or_default().push_front(it);
+            }
+            return Ok(());
         }
         if let Some(r) = self.reqs.get_mut(&req) {
             r.left = r.left.saturating_sub(1);
@@ -1291,6 +1315,9 @@ fn handle(mut s: UnixStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> std
             }
             "cancel" | "pause" | "resume" => {
                 if job.is_empty() { write_frame(&mut s, &Fail::Input(format!("{op}: job")).json(), &[])?; continue; }
+                // a cancel is visible to a running unit at once (the device thread reads it between units)
+                if op == "cancel" { shared.lock().unwrap().halt.insert(job.clone()); }
+                if op == "pause" { shared.lock().unwrap().paused.insert(job.clone()); }
                 let m = match op.as_str() { "cancel" => Msg::Cancel { job }, "pause" => Msg::Pause { job }, _ => Msg::Resume { job } };
                 let _ = tx.send(m);
                 write_frame(&mut s, &json!({"type": "ok"}), &[])?;
