@@ -58,7 +58,7 @@ pub const TEXT_VOCAB: usize = 151936;
 /// Rows of the shared codec embedding table: the talker's, then the predictor's 15.
 pub const EMB_ROWS: usize = VT + (GROUPS - 1) * VP;
 /// Talker cache rows per sequence (the last is the padding rows' scratch row, never live).
-pub const CTX: usize = 1024;
+pub const CTX: usize = 640;
 /// Predictor cache rows per sequence.
 pub const PCTX: usize = 16;
 /// Sequences in flight at once (frame programs exist for 1..=SLOTS rows).
@@ -95,7 +95,7 @@ pub fn language_id(lang: &str) -> Result<Option<u32>, Error> {
     }))
 }
 
-pub const PRECISION: &str = "qwen3-tts-f16w-f32act-f16kv-v1";
+pub const PRECISION: &str = "qwen3-tts-f16w-f32act-f32kv-v1";
 pub const PACK_OPTIONS: &str = "qwen3-tts-12hz-0.6b-base f16rows+f32norm+f32textproj v1";
 
 fn f32b(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
@@ -222,8 +222,9 @@ impl Weights {
     pub fn free(self, dev: &mut Device) { for (_, b) in self.bufs { dev.free(b); } }
 }
 
-/// The caches and state every program shares: talker K/V [SLOTS x CTX, KW] f16 per layer, predictor
-/// K/V [SLOTS x PCTX, KW] per layer, the RoPE table [CTX, 128] f32, the history bitmaps [SLOTS, 128].
+/// The caches and state every program shares: talker K/V [SLOTS x CTX, KW] f32 per layer (f32 q, k
+/// and v: an f16 cache moved logits by more than the reference's closest calls), predictor K/V
+/// [SLOTS x PCTX, KW] f32 per layer, the RoPE table [CTX, 128] f32, the history bitmaps [SLOTS, 128].
 pub struct State { tk: Vec<Buffer>, tv: Vec<Buffer>, pk: Vec<Buffer>, pv: Vec<Buffer>, table: Buffer, hist: Buffer }
 
 /// HF's default RoPE in f32 (as granite_lm::rope_table, heads of 128): cos in [0, 64), sin in [64, 128).
@@ -243,7 +244,7 @@ pub fn rope_table() -> Vec<f32> {
 impl State {
     pub fn new(dev: &mut Device) -> Result<State, Error> {
         let z = |dev: &mut Device, bytes: u64| -> Result<Buffer, Error> { let b = dev.alloc(Residence::Gtt, bytes)?; dev.upload(&b, 0, &vec![0u8; bytes as usize])?; Ok(b) };
-        let (tb, pb) = ((SLOTS * CTX * KW * 2) as u64, (SLOTS * PCTX * KW * 2) as u64);
+        let (tb, pb) = ((SLOTS * CTX * KW * 4) as u64, (SLOTS * PCTX * KW * 4) as u64);
         let mut st = State { tk: Vec::new(), tv: Vec::new(), pk: Vec::new(), pv: Vec::new(), table: z(dev, (CTX * HD * 4) as u64)?, hist: z(dev, (SLOTS * 128 * 4) as u64)? };
         for _ in 0..TLAYERS { st.tk.push(z(dev, tb)?); st.tv.push(z(dev, tb)?); }
         for _ in 0..PLAYERS { st.pk.push(z(dev, pb)?); st.pv.push(z(dev, pb)?); }
@@ -301,12 +302,12 @@ impl<'a> Ctx<'a> {
         let h = self.norm(&format!("{label}.n1"), x, &format!("{pre}.n1"))?;
         let wqkv = self.ext(&format!("{pre}.qkv"))?;
         let qkv = self.lin(&format!("{label}.qkv"), h, D, wqkv, QKV, None, None)?;
-        let q = self.inter(&format!("{label}.q"), self.rows * QW * 2);
+        let q = self.inter(&format!("{label}.q"), self.rows * QW * 4);
         let g = self.ext(&format!("{pre}.qkn"))?;
         ops::tts_qkn(&mut self.b, &format!("{label}.qkn"), TtsPush { rows, HQ: HQ as u32, HKV: HKV as u32, ldi: QKV as u32, ldo: QW as u32, eps: EPS, ..Default::default() },
-            HD as u32, false, cache_rows as u64, CTX as u64, qkv, q, g, pos, kc, vc, table)?;
+            HD as u32, true, cache_rows as u64, CTX as u64, qkv, q, g, pos, kc, vc, table)?;
         let att = self.inter(&format!("{label}.att"), self.rows * QW * 4);
-        ops::attn_gqa_slotted(&mut self.b, &format!("{label}.attn"), AttnGqaContract { D: HD as u32, MAXCH: (ctx as u32).div_ceil(32), OUT_F32: true, G: (HQ / HKV) as u32, SLOTTED: true, IN_F32: false },
+        ops::attn_gqa_slotted(&mut self.b, &format!("{label}.attn"), AttnGqaContract { D: HD as u32, MAXCH: (ctx as u32).div_ceil(32), OUT_F32: true, G: (HQ / HKV) as u32, SLOTTED: true, IN_F32: true },
             AttnGqaPush { HKV: HKV as u32, CTX: ctx as u32, q_st: QW as u32, o_st: QW as u32, scale: ATTN_SCALE }, rows, HQ as u32, q, kc, vc, att, len, Some(kbase))?;
         let wo = self.ext(&format!("{pre}.o"))?;
         let x2 = self.lin(&format!("{label}.o"), att, QW, wo, D, Some(x), None)?;
