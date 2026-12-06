@@ -55,6 +55,17 @@ Schema) every token is chosen among those that keep the text a prefix of a value
 finish is a complete, valid value; a keyword the worker cannot enforce is refused as `input`. Without a schema
 the output is the same, bit for bit, as before the option existed.
 
+With `"stream": true` the reply streams: one `part` frame per decode step,
+`{"type": "part", "text": "...", "tokens": [id], "channel": "text"}`, then the same `done` frame. A part's
+`text` holds back what a later token can still change (an incomplete UTF-8 sequence, a tail that may grow
+into a stop string), so the parts' texts concatenated equal `done.text` and their tokens equal
+`done.tokens`. Streaming changes no token. Without `stream` the frames are the ones sent before the field
+existed.
+
+A client that closes its connection drops its request: the worker watches every connection waiting on
+work for a hangup (every 20 ms), so a dropped generation frees the model within a decode step or two,
+streaming or not. `cancel` with the job id does the same from another connection.
+
 `client/` (crate `spirivia-infer-client`) holds the frame format, the request and reply types and a
 blocking client. It has no Vulkan dependency.
 

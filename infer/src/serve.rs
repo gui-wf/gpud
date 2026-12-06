@@ -324,7 +324,7 @@ enum Work {
     EmbedSpeakers { audio: Arc<Vec<f32>>, spans: Vec<(usize, usize)> },
     EmbedText { texts: Vec<String> },
     Vad { audio: Arc<Vec<f32>> },
-    Generate { input: GenInput, max_new: usize, sampling: granite_lm::Sampling },
+    Generate { input: GenInput, max_new: usize, sampling: granite_lm::Sampling, stream: bool },
 }
 
 impl Work {
@@ -414,7 +414,7 @@ fn parse_work(j: &Value, bin: &[u8]) -> Result<Work, String> {
             // compiled here, on the connection thread: a refused keyword is an `input` error before queueing
             let schema = g.schema.as_ref().map(|s| crate::json_schema::Grammar::compile(s).map(Arc::new)).transpose().map_err(|e| format!("schema: {e}"))?;
             let sampling = granite_lm::Sampling { temperature: g.temperature, top_k: g.top_k as usize, top_p: g.top_p, seed: g.seed, stop: g.stop, schema };
-            Ok(Work::Generate { input, max_new: g.max_tokens as usize, sampling })
+            Ok(Work::Generate { input, max_new: g.max_tokens as usize, sampling, stream: g.stream })
         }
         other => Err(format!("unknown op {other}")),
     }
@@ -511,7 +511,7 @@ enum Item {
     /// One batch of VAD chunks [c0, c0 + batch) of a record; the last one also cuts the windows.
     VadBatch { req: u64, audio: Arc<Vec<f32>>, c0: u64 },
     /// One generation (granite-4.2-3b); it runs as units of one prefill chunk or one decode step.
-    Gen { req: u64, input: GenInput, max_new: usize, sampling: granite_lm::Sampling },
+    Gen { req: u64, input: GenInput, max_new: usize, sampling: granite_lm::Sampling, stream: bool },
 }
 
 impl Item {
@@ -550,6 +550,8 @@ struct DeviceState {
     vad_acc: HashMap<u64, Vec<f32>>,
     /// The generation on the device (one sequence at a time: the model has one KV cache).
     lm_run: Option<(u64, granite_lm::Run)>,
+    /// The running generation streams: the text and token count its parts have carried so far.
+    lm_sent: Option<(String, usize)>,
 }
 
 const MODELS: [&str; 9] = [WHISPER, W2V, W2V_EN, NEMOTRON, RESNET, PARAKEET, GRANITE, VAD, GRANITE_LM];
@@ -650,6 +652,7 @@ impl DeviceState {
         }
         for d in self.diar.iter_mut() { if d.as_ref().is_some_and(|x| x.req == req) { *d = None; } }
         if self.lm_run.as_ref().is_some_and(|(r, _)| *r == req) {
+            self.lm_sent = None;
             let (_, run) = self.lm_run.take().unwrap();
             if let Some(Loaded::GraniteLm(m)) = self.loaded.get_mut(GRANITE_LM) { m.abandon(run); }
         }
@@ -785,7 +788,7 @@ impl DeviceState {
                 (0, n)
             }
             Work::EmbedText { texts } => { items.push(Item::Texts { req, texts }); (0, 0) }
-            Work::Generate { input, max_new, sampling } => { items.push(Item::Gen { req, input, max_new, sampling }); (0, 0) }
+            Work::Generate { input, max_new, sampling, stream } => { items.push(Item::Gen { req, input, max_new, sampling, stream }); (0, 0) }
             Work::Vad { audio } => {
                 let total = pyannote::Vad::total_chunks(audio.len());
                 let per = match self.loaded.get(VAD) { Some(Loaded::Vad(m)) => m.batch() as u64, _ => pyannote::BATCH as u64 };
@@ -1117,7 +1120,8 @@ impl DeviceState {
     /// from the queue when none runs. A paused job's run waits in place (it holds the cache).
     fn unit_lm(&mut self) -> Result<(), Error> {
         if self.lm_run.is_none() {
-            let Some(Item::Gen { req, input, max_new, sampling }) = self.take_next(GRANITE_LM) else { return Ok(()) };
+            let Some(Item::Gen { req, input, max_new, sampling, stream }) = self.take_next(GRANITE_LM) else { return Ok(()) };
+            self.lm_sent = stream.then(|| (String::new(), 0));
             let Some(Loaded::GraniteLm(m)) = self.loaded.get_mut(GRANITE_LM) else { return Ok(()) };
             let c0 = thread_cpu();
             let ids = match &input { GenInput::Messages(ms) => granite_lm::render(ms), GenInput::Prompt(p) => Ok(p.clone()) }.and_then(|p| m.encode(&p));
@@ -1142,7 +1146,19 @@ impl DeviceState {
             Err(Error::Input(e)) => { let req = *req; self.fail_req(req, Fail::Input(e)); return Ok(()); }
             Err(e) => return Err(e),
         }
+        // streaming: one part per decode step (a prefill chunk adds no token and sends none)
+        if let Some((sent, n)) = self.lm_sent.as_mut() && run.tokens.len() > *n {
+            let text = m.stable_text(run);
+            // decode is concatenative for this tokenizer; should a later token ever rewrite settled
+            // text, the part waits (text "") until the text extends what was sent again
+            let delta = text.strip_prefix(sent.as_str()).map(str::to_string).unwrap_or_default();
+            sent.push_str(&delta);
+            let p = json!({"type": "part", "text": delta, "tokens": &run.tokens[*n..], "channel": "text"});
+            *n = run.tokens.len();
+            if let Some(r) = self.reqs.get(req) { let _ = r.tx.send(Reply::Part(p, Vec::new())); }
+        }
         if !run.done { return Ok(()); }
+        self.lm_sent = None;
         let (req, run) = self.lm_run.take().unwrap();
         let text = m.text(&run);
         let cost = Cost { cpu_s: run.cost.cpu_s, gpu_s: run.cost.gpu_s };
@@ -1202,7 +1218,7 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
         }
         Err(e) => { eprintln!("spirivia-gpud: probe: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx); }
     }
-    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new(), lm_run: None };
+    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new(), lm_run: None, lm_sent: None };
     st.publish();
     let mut last_house = Instant::now();
     loop {
@@ -1274,6 +1290,10 @@ fn serve_refusal(rx: &Receiver<Msg>) -> i32 {
 
 static REQ: AtomicU64 = AtomicU64::new(1);
 
+/// How often a connection waiting on its reply checks that the client is still there. Below one
+/// decode step (about 30 ms for granite here), so a dropped generation stops within a unit or two.
+const HANGUP_POLL: Duration = Duration::from_millis(20);
+
 fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> std::io::Result<()> {
     let (hello, _) = read_frame(&mut s)?;
     if hello["op"] != "hello" || hello["version"].as_u64() != Some(PROTOCOL) {
@@ -1318,7 +1338,17 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
                 let conn_cpu = thread_cpu() - c0;
                 if tx.send(Msg::Work { req, job, work, tx: rtx, conn_cpu }).is_err() { write_frame(&mut s, &Fail::DeviceLost.json(), &[])?; return Ok(()); }
                 loop {
-                    let r = match rrx.recv() { Ok(r) => r, Err(_) => { let _ = write_frame(&mut s, &Fail::DeviceLost.json(), &[]); return Ok(()); } };
+                    // the client may go away while nothing is written to it (a generation without
+                    // parts, work queued behind another): look for the hangup between replies, so
+                    // the run is dropped within a poll period instead of when its `done` fails to write
+                    let r = match rrx.recv_timeout(HANGUP_POLL) {
+                        Ok(r) => r,
+                        Err(RecvTimeoutError::Timeout) => {
+                            if s.peer_closed() { let _ = tx.send(Msg::Gone { req }); return Ok(()); }
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => { let _ = write_frame(&mut s, &Fail::DeviceLost.json(), &[]); return Ok(()); }
+                    };
                     let ok = match r {
                         Reply::Part(p, b) => write_frame(&mut s, &p, &b).map(|_| false),
                         Reply::Done(d, b) => write_frame(&mut s, &d, &b).map(|_| true),

@@ -161,12 +161,16 @@ pub struct GenerateRequest {
     pub stop: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<serde_json::Value>,
+    /// Answer with one `part` frame per decode step before `done` (see `GenPart`). Off by default:
+    /// a request without it gets exactly the frames it got before the field existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stream: bool,
 }
 
 impl GenerateRequest {
     /// Greedy chat generation of at most 256 tokens.
     pub fn chat(model: &str, messages: Vec<Message>) -> GenerateRequest {
-        GenerateRequest { model: model.into(), messages: Some(messages), prompt: None, max_tokens: d_max_tokens(), temperature: 0.0, top_k: 0, top_p: 1.0, seed: 0, stop: Vec::new(), schema: None }
+        GenerateRequest { model: model.into(), messages: Some(messages), prompt: None, max_tokens: d_max_tokens(), temperature: 0.0, top_k: 0, top_p: 1.0, seed: 0, stop: Vec::new(), schema: None, stream: false }
     }
     /// Greedy generation after a raw prompt.
     pub fn raw(model: &str, prompt: &str) -> GenerateRequest {
@@ -208,6 +212,17 @@ pub struct Generated {
     /// The output was constrained by the request's schema (absent on replies to requests without one).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub constrained: bool,
+}
+
+/// One `part` frame of a streamed `generate`: the decode step's tokens and the text they settled.
+/// `text` holds back what a later token can still change (an incomplete UTF-8 sequence, a tail that
+/// may begin a stop string), so the parts' texts concatenated equal `done.text`; a part may carry
+/// tokens and no text. `channel` is `text` (reasoning and tool calls get channels of their own later).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GenPart {
+    pub text: String,
+    pub tokens: Vec<u32>,
+    pub channel: String,
 }
 
 /// `generate`'s `done` frame as the client reads it.
@@ -294,6 +309,35 @@ impl Client {
         j["op"] = json!("generate");
         j["job"] = json!(job);
         let (d, _) = self.call(j, &[])?;
+        Self::generated(req, d)
+    }
+
+    /// `generate` with `stream` set: `on_part` sees every part as it arrives. Returning false from
+    /// it closes the connection, which drops the rest of the run in the worker (within one unit).
+    pub fn generate_stream(&mut self, req: &GenerateRequest, job: &str, mut on_part: impl FnMut(&GenPart) -> bool) -> Result<GenerateReply, Error> {
+        req.validate().map_err(|e| Error::Worker(Fail::Input(e)))?;
+        let mut j = serde_json::to_value(req).map_err(|e| Error::Protocol(e.to_string()))?;
+        j["op"] = json!("generate");
+        j["job"] = json!(job);
+        j["stream"] = json!(true);
+        write_frame(&mut self.s, &j, &[])?;
+        loop {
+            let (r, _) = read_frame(&mut self.s)?;
+            match r["type"].as_str() {
+                Some("part") => {
+                    let p: GenPart = serde_json::from_value(r).map_err(|e| Error::Protocol(format!("generate part: {e}")))?;
+                    if !on_part(&p) {
+                        let _ = self.s.shutdown();
+                        return Err(Error::Worker(Fail::Cancelled));
+                    }
+                }
+                Some("error") => return Err(Error::Worker(Fail::from_json(&r))),
+                _ => return Self::generated(req, r),
+            }
+        }
+    }
+
+    fn generated(req: &GenerateRequest, d: Value) -> Result<GenerateReply, Error> {
         let r: GenerateReply = serde_json::from_value(d).map_err(|e| Error::Protocol(format!("generate reply: {e}")))?;
         // a worker that predates `schema` ignores the field: its text was never constrained
         if req.schema.is_some() && !r.out.constrained { return Err(Error::Protocol("generate: the worker ignored the schema (it predates constrained decoding)".into())); }

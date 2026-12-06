@@ -57,6 +57,46 @@ impl LocalStream {
     pub fn try_clone(&self) -> io::Result<LocalStream> {
         interprocess::TryClone::try_clone(&self.0).map(LocalStream)
     }
+
+    #[cfg(unix)]
+    fn fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::{AsFd, AsRawFd};
+        match &self.0 {
+            interprocess::local_socket::Stream::UdSocket(s) => s.as_fd().as_raw_fd(),
+        }
+    }
+
+    /// The other end closed (or shut down its writing half): nothing it sends
+    /// can arrive any more and nobody reads what is written. Does not block or
+    /// consume input, so a request the peer queued behind the current one stays
+    /// readable. A server waiting on long work polls this to drop work nobody
+    /// will read. Unknown (false) where the platform cannot say without reading.
+    pub fn peer_closed(&self) -> bool {
+        #[cfg(unix)]
+        {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let ev = libc::POLLRDHUP | libc::POLLHUP;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let ev = libc::POLLHUP;
+            let mut p = libc::pollfd { fd: self.fd(), events: ev, revents: 0 };
+            // SAFETY: one valid pollfd, timeout 0 (never blocks)
+            let n = unsafe { libc::poll(&mut p, 1, 0) };
+            n > 0 && p.revents & (ev | libc::POLLERR | libc::POLLNVAL) != 0
+        }
+        #[cfg(not(unix))]
+        false
+    }
+
+    /// Close both directions now (the value itself stays, so a caller that
+    /// keeps it can still be dropped later). The peer sees end of stream.
+    pub fn shutdown(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        // SAFETY: the fd is this stream's, open for its whole life
+        if unsafe { libc::shutdown(self.fd(), libc::SHUT_RDWR) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 impl Read for LocalStream {
@@ -275,6 +315,31 @@ mod tests {
         // The file deleted under it: nobody reaches it any more, and it says so.
         std::fs::remove_file(&p).unwrap();
         assert!(!l.reachable());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A closed peer is seen without reading, and an open one that queued
+    /// bytes is not mistaken for closed (the bytes stay readable).
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_peer_is_seen_without_reading() {
+        let d = dir("peer");
+        let p = d.join("s.sock");
+        let l = LocalListener::bind(&p).unwrap();
+        let mut c = LocalStream::connect(&p).unwrap();
+        let mut s = l.accept().unwrap();
+        assert!(!s.peer_closed());
+        c.write_all(b"next").unwrap();
+        assert!(!s.peer_closed());
+        c.shutdown().unwrap();
+        assert!(s.peer_closed());
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"next");
+        let c2 = LocalStream::connect(&p).unwrap();
+        let s2 = l.accept().unwrap();
+        drop(c2);
+        assert!(s2.peer_closed());
         let _ = std::fs::remove_dir_all(d);
     }
 
