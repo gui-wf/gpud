@@ -86,6 +86,7 @@ fn main() {
         Some("qwen-tts") => qwen_tts(&args),
         Some("pack-qwen-codec") => pack_qwen_codec(&args),
         Some("qwen-codec") => qwen_codec(&args),
+        Some("qwen-say") => qwen_say(&args),
         _ => { eprintln!("usage: spirivia-infer facts | verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate] | bench [--rounds N] [--json FILE] | pack-w2v SAFETENSORS BLOB | align --blob BLOB --req REQ.json [--precision f16|split] [--batch N] [--out OUT.json] [--validate]"); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e}"); std::process::exit(1); }
@@ -778,5 +779,59 @@ fn qwen_codec(args: &[String]) -> Result<(), Error> {
     println!("{}", serde_json::json!({"frames": codes.len(), "samples": wav.len(), "audio_s": wav.len() as f64 / qwen_codec::SR as f64, "load_s": load_s, "decode_wall_s": dec_s, "decode_gpu_s": c.gpu_s, "max_slice_ms": c.max_slice_ms, "validation_messages": msgs.len()}));
     if !msgs.is_empty() { eprintln!("validation:\n{}", msgs.iter().take(20).cloned().collect::<Vec<_>>().join("\n")); }
     c.free(&mut dev);
+    Ok(())
+}
+
+/// qwen-say --model-dir DIR --tts-blob B --codec-blob B --lang L [--seed N] [--temp X] --in LINKS.txt
+/// --out-dir DIR: each non-empty line of LINKS.txt is one link, spoken in voice p231 (sentences
+/// generated together, gaps as silence) into OUT/NN.wav (24 kHz s16); one JSON line per link with its
+/// time to first audio and real-time factor (wall / audio), and a summary.
+fn qwen_say(args: &[String]) -> Result<(), Error> {
+    use spirivia_infer::models::{qwen_speak::{self, Chunk, Speaker}, qwen_tts};
+    let need = |k: &str| arg(args, k).ok_or_else(|| Error::Input(format!("qwen-say needs {k}")));
+    let links: Vec<String> = std::fs::read_to_string(need("--in")?)?.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    let out = PathBuf::from(need("--out-dir")?);
+    let mut dev = Device::open(DeviceOptions { validation: args.iter().any(|a| a == "--validate"), cache_dir: arg(args, "--cache").map(PathBuf::from) })?;
+    let t0 = std::time::Instant::now();
+    let mut sp = Speaker::load(&mut dev, std::path::Path::new(&need("--model-dir")?), std::path::Path::new(&need("--tts-blob")?), std::path::Path::new(&need("--codec-blob")?), spirivia_infer::plan::DEFAULT_SLICE_MS)?;
+    let load_s = t0.elapsed().as_secs_f64();
+    let voice = qwen_speak::voice("p231")?;
+    let lang = qwen_tts::language_id(&arg(args, "--lang").unwrap_or_else(|| "english".into()))?;
+    let seed: u64 = arg(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let temp: f32 = arg(args, "--temp").and_then(|s| s.parse().ok()).unwrap_or(qwen_tts::TEMPERATURE);
+    let (mut tw, mut ta) = (0.0, 0.0);
+    for (li, link) in links.iter().enumerate() {
+        let tl = std::time::Instant::now();
+        let g0 = sp.gpu_s();
+        let chunks = qwen_speak::chunks(link)?;
+        let mut pcm: Vec<f32> = Vec::new();
+        let mut first: Option<f64> = None;
+        let mut i = 0;
+        while i < chunks.len() {
+            match &chunks[i] {
+                Chunk::Gap(t) => { pcm.extend(std::iter::repeat_n(0f32, (*t * qwen_speak::SAMPLE_RATE as f32).round() as usize)); i += 1; }
+                Chunk::Say(_) => {
+                    let mut batch = Vec::new();
+                    while i < chunks.len() && batch.len() < qwen_tts::SLOTS { if let Chunk::Say(s) = &chunks[i] { batch.push(s.clone()); i += 1; } else { break; } }
+                    sp.say(&mut dev, &voice, lang, &batch, seed.wrapping_add(i as u64), temp, |_, w, _| { if first.is_none() { first = Some(tl.elapsed().as_secs_f64()); } pcm.extend(w); Ok(()) })?;
+                }
+            }
+        }
+        let wall = tl.elapsed().as_secs_f64();
+        let audio = pcm.len() as f64 / qwen_speak::SAMPLE_RATE as f64;
+        let path = out.join(format!("{:02}.wav", li + 1));
+        let mut w = Vec::with_capacity(44 + pcm.len() * 2);
+        let n = (pcm.len() * 2) as u32;
+        w.extend_from_slice(b"RIFF"); w.extend((36 + n).to_le_bytes()); w.extend_from_slice(b"WAVEfmt ");
+        w.extend(16u32.to_le_bytes()); w.extend(1u16.to_le_bytes()); w.extend(1u16.to_le_bytes()); w.extend(qwen_speak::SAMPLE_RATE.to_le_bytes()); w.extend((qwen_speak::SAMPLE_RATE * 2).to_le_bytes()); w.extend(2u16.to_le_bytes()); w.extend(16u16.to_le_bytes());
+        w.extend_from_slice(b"data"); w.extend(n.to_le_bytes());
+        for s in &pcm { w.extend(((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()); }
+        std::fs::write(&path, w)?;
+        tw += wall; ta += audio;
+        println!("{}", serde_json::json!({"link": li + 1, "text": link, "chunks": chunks.len(), "audio_s": audio, "wall_s": wall, "gpu_s": sp.gpu_s() - g0, "first_audio_s": first, "rtf": wall / audio.max(1e-9), "wav": path}));
+    }
+    let msgs = dev.take_messages();
+    println!("{}", serde_json::json!({"links": links.len(), "load_s": load_s, "wall_s": tw, "audio_s": ta, "rtf": tw / ta.max(1e-9), "max_slice_ms": sp.max_slice_ms(), "validation_messages": msgs.len()}));
+    sp.free(&mut dev);
     Ok(())
 }

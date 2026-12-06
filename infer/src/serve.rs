@@ -31,7 +31,7 @@
 //! not depend on the batch). Models idle for `idle_s` are evicted; with nothing loaded and no
 //! connection for `exit_s` the process exits (socket activation starts it again).
 
-use crate::models::{align, granite, granite_lm, nemotron, parakeet, pyannote, resnet293, wav2vec2 as w2v, whisper};
+use crate::models::{align, granite, granite_lm, nemotron, parakeet, pyannote, qwen_codec, qwen_speak, qwen_tts, resnet293, wav2vec2 as w2v, whisper};
 use crate::vk::{Device, DeviceOptions};
 use crate::{blob, probe, Error};
 use serde_json::{json, Value};
@@ -53,6 +53,8 @@ pub const NEMOTRON: &str = "nemotron-3-diarization";
 pub const GRANITE: &str = "granite-embedding-107m";
 /// The text model of `generate` (session descriptions, and any caller that needs local text generation).
 pub const GRANITE_LM: &str = "granite-4.2-3b";
+/// Qwen3-TTS-12Hz-0.6B-Base, the `speak` model (voice p231).
+pub const QWEN_TTS: &str = "qwen3-tts-0.6b";
 #[cfg(test)]
 const MAX_GEN: usize = spirivia_infer_client::GENERATE_MAX_TOKENS as usize;
 /// whisperx's VAD: the pyannote segmentation model (whisperx/assets/pytorch_model.bin) plus its cut.
@@ -86,10 +88,13 @@ pub struct ModelPaths {
     pub granite_lm_dir: Option<PathBuf>,
     /// whisperx's VAD checkpoint (whisperx/assets/pytorch_model.bin, a torch.save zip).
     pub vad_checkpoint: Option<PathBuf>,
+    /// Qwen3-TTS-12Hz-0.6B-Base: the HF snapshot dir (model.safetensors, vocab.json, merges.txt,
+    /// tokenizer_config.json, speech_tokenizer/model.safetensors).
+    pub qwen_tts_dir: Option<PathBuf>,
 }
 
 /// The config keys of `ModelPaths`, in its order.
-pub const MODEL_KEYS: [&str; 10] = ["whisper_dir", "w2v_checkpoint", "w2v_vocab", "resnet_onnx", "nemotron_checkpoint", "parakeet_checkpoint", "parakeet_tokenizer", "granite_dir", "vad_checkpoint", "granite_lm_dir"];
+pub const MODEL_KEYS: [&str; 11] = ["whisper_dir", "w2v_checkpoint", "w2v_vocab", "resnet_onnx", "nemotron_checkpoint", "parakeet_checkpoint", "parakeet_tokenizer", "granite_dir", "vad_checkpoint", "granite_lm_dir", "qwen_tts_dir"];
 
 #[derive(Clone, Debug)]
 pub struct ServeConfig {
@@ -191,7 +196,7 @@ impl ServeConfig {
             whisper_dir: mp("whisper_dir"), w2v_checkpoint: mp("w2v_checkpoint"), w2v_vocab: mp("w2v_vocab"),
             resnet_onnx: mp("resnet_onnx"), nemotron_checkpoint: mp("nemotron_checkpoint"), parakeet_checkpoint: mp("parakeet_checkpoint"),
             parakeet_tokenizer: mp("parakeet_tokenizer"), granite_dir: mp("granite_dir"), vad_checkpoint: mp("vad_checkpoint"),
-            granite_lm_dir: mp("granite_lm_dir"),
+            granite_lm_dir: mp("granite_lm_dir"), qwen_tts_dir: mp("qwen_tts_dir"),
         };
         Ok(c)
     }
@@ -242,11 +247,12 @@ enum Work {
     EmbedText { texts: Vec<String> },
     Vad { audio: Arc<Vec<f32>> },
     Generate { input: GenInput, max_new: usize, sampling: granite_lm::Sampling },
+    Speak { chunks: Vec<qwen_speak::Chunk>, lang: Option<u32>, format: crate::client::AudioFormat, seed: u64 },
 }
 
 impl Work {
     fn model(&self) -> &str {
-        match self { Work::Transcribe { model, .. } => model, Work::Align { .. } => W2V, Work::Diarize { .. } => NEMOTRON, Work::EmbedSpeakers { .. } => RESNET, Work::EmbedText { .. } => GRANITE, Work::Vad { .. } => VAD, Work::Generate { .. } => GRANITE_LM }
+        match self { Work::Transcribe { model, .. } => model, Work::Align { .. } => W2V, Work::Diarize { .. } => NEMOTRON, Work::EmbedSpeakers { .. } => RESNET, Work::EmbedText { .. } => GRANITE, Work::Vad { .. } => VAD, Work::Generate { .. } => GRANITE_LM, Work::Speak { .. } => QWEN_TTS }
     }
 }
 
@@ -328,6 +334,18 @@ fn parse_work(j: &Value, bin: &[u8]) -> Result<Work, String> {
             let sampling = granite_lm::Sampling { temperature: g.temperature, top_k: g.top_k as usize, top_p: g.top_p, seed: g.seed, stop: g.stop };
             Ok(Work::Generate { input, max_new: g.max_tokens as usize, sampling })
         }
+        "speak" => {
+            let r: crate::client::SpeakRequest = serde_json::from_value(j.clone()).map_err(|e| format!("speak: {e}"))?;
+            r.validate()?;
+            if r.model != QWEN_TTS { return Err(format!("speak: unknown model {} ({QWEN_TTS})", r.model)); }
+            if r.phonemes.is_some() { return Err(format!("speak: {QWEN_TTS} reads text, not phonemes")); }
+            if r.speed != 1.0 { return Err(format!("speak: {QWEN_TTS} speaks at its own rate (speed 1)")); }
+            qwen_speak::voice(&r.voice).map_err(|e| e.to_string())?;
+            let lang = qwen_tts::language_id(&r.lang).map_err(|e| e.to_string())?;
+            let chunks = qwen_speak::chunks(r.text.as_deref().unwrap_or("")).map_err(|e| e.to_string())?;
+            if !chunks.iter().any(|c| matches!(c, qwen_speak::Chunk::Say(_))) { return Err("speak: nothing to say".into()); }
+            Ok(Work::Speak { chunks, lang, format: r.format, seed: r.seed })
+        }
         other => Err(format!("unknown op {other}")),
     }
 }
@@ -371,6 +389,7 @@ enum Loaded {
     Granite(Box<granite::Granite>),
     Vad(Box<pyannote::Vad>),
     GraniteLm(Box<granite_lm::GraniteLm>),
+    Speak(Box<qwen_speak::Speaker>),
 }
 
 impl Loaded {
@@ -384,6 +403,7 @@ impl Loaded {
             Loaded::Granite(m) => m.free(dev),
             Loaded::Vad(m) => m.free(dev),
             Loaded::GraniteLm(m) => m.free(dev),
+            Loaded::Speak(m) => m.free(dev),
         }
     }
     fn gpu_s(&self) -> f64 {
@@ -396,6 +416,7 @@ impl Loaded {
             Loaded::Granite(m) => m.gpu_s,
             Loaded::Vad(m) => m.gpu_s,
             Loaded::GraniteLm(m) => m.gpu_s,
+            Loaded::Speak(m) => m.gpu_s(),
         }
     }
 }
@@ -424,11 +445,13 @@ enum Item {
     VadBatch { req: u64, audio: Arc<Vec<f32>>, c0: u64 },
     /// One generation (granite-4.2-3b); it runs as units of one prefill chunk or one decode step.
     Gen { req: u64, input: GenInput, max_new: usize, sampling: granite_lm::Sampling },
+    /// Chunks index0.. of a `speak`: up to SLOTS sentences generated together, or one phrase gap.
+    Speak { req: u64, index0: usize, chunks: Vec<qwen_speak::Chunk>, lang: Option<u32>, format: crate::client::AudioFormat, seed: u64 },
 }
 
 impl Item {
     fn req(&self) -> u64 {
-        match self { Item::Window { req, .. } | Item::AlignAll { req, .. } | Item::Spans { req, .. } | Item::File { req, .. } | Item::Texts { req, .. } | Item::VadBatch { req, .. } | Item::Gen { req, .. } => *req }
+        match self { Item::Window { req, .. } | Item::AlignAll { req, .. } | Item::Spans { req, .. } | Item::File { req, .. } | Item::Texts { req, .. } | Item::VadBatch { req, .. } | Item::Gen { req, .. } | Item::Speak { req, .. } => *req }
     }
 }
 
@@ -464,7 +487,7 @@ struct DeviceState {
     lm_run: Option<(u64, granite_lm::Run)>,
 }
 
-const MODELS: [&str; 8] = [WHISPER, W2V, NEMOTRON, RESNET, PARAKEET, GRANITE, VAD, GRANITE_LM];
+const MODELS: [&str; 9] = [WHISPER, W2V, NEMOTRON, RESNET, PARAKEET, GRANITE, VAD, GRANITE_LM, QWEN_TTS];
 
 /// ESTIMATED resident MiB of a model (weights blob + its programs' arenas at the default buckets),
 /// used to decide whether a load fits before it is attempted; the real figure comes from the memory
@@ -492,6 +515,10 @@ fn load_estimate_mb(cfg: &ServeConfig, model: &str) -> u64 {
         // blob 3.74 GiB (int8 matrices; the f16 embedding table stays on the host), KV cache 320 MiB,
         // prefill arenas (512 rows: about 60 MiB) and the decode program (MEASURED by Program::arena_bytes)
         GRANITE_LM => 3740 + 320 + 200,
+        // blobs 1.31 GiB on the device (the 0.6 GiB text table and its projection stay on the host) and
+        // 0.45 GiB (codec, f32); f32 caches 0.59 GiB; codec arenas (160-frame bucket) about 0.6 GiB
+        // (ESTIMATED from the tensor sizes)
+        QWEN_TTS => 1310 + 450 + 590 + 600,
         _ => 0,
     }
 }
@@ -519,6 +546,7 @@ fn source(model: &str, m: &ModelPaths) -> Result<(&'static str, Vec<PathBuf>, &'
         GRANITE => ("granite", vec![need(&m.granite_dir, "granite_dir")?.join("model.onnx")], granite::PACK_OPTIONS),
         VAD => ("pyannote-vad", vec![need(&m.vad_checkpoint, "vad_checkpoint")?], pyannote::PACK_OPTIONS),
         GRANITE_LM => ("granite-lm", granite_lm::shards(&need(&m.granite_lm_dir, "granite_lm_dir")?)?, granite_lm::PACK_OPTIONS),
+        QWEN_TTS => ("qwen-tts", qwen_tts::sources(&need(&m.qwen_tts_dir, "qwen_tts_dir")?), qwen_tts::PACK_OPTIONS),
         other => return Err(Error::Input(format!("unknown model {other}"))),
     })
 }
@@ -537,6 +565,7 @@ pub fn model_blob(cfg: &ServeConfig, model: &str) -> Result<PathBuf, Error> {
         GRANITE => granite::pack_onnx(&s, out).map(drop),
         VAD => pyannote::pack(&s, out).map(drop),
         GRANITE_LM => granite_lm::pack(&src, out),
+        QWEN_TTS => qwen_tts::pack(s.parent().unwrap_or(Path::new(".")), out),
         _ => unreachable!(),
     })
 }
@@ -605,6 +634,14 @@ impl DeviceState {
             || (model == GRANITE_LM && self.lm_run.is_some())
     }
 
+    /// The codec's blob (the speech tokenizer's decoder), packed on first use.
+    fn codec_blob(&self) -> Result<PathBuf, Error> {
+        let src = vec![need(&self.cfg.models.qwen_tts_dir, "qwen_tts_dir")?.join("speech_tokenizer").join("model.safetensors")];
+        let dir = need_blob_dir(&self.cfg)?;
+        let d = src[0].parent().unwrap_or(Path::new(".")).to_path_buf();
+        blob::cached(&dir, "qwen-codec", &src, qwen_codec::PACK_OPTIONS, |out| qwen_codec::pack(&d, out))
+    }
+
     fn unload(&mut self, model: &str) {
         if let Some(l) = self.loaded.remove(model) {
             if model == WHISPER { self.wrun = None; }
@@ -648,6 +685,10 @@ impl DeviceState {
             }
             VAD => { let b = blob::Blob::open(&bp)?; Loaded::Vad(Box::new(pyannote::Vad::load(dev, &b)?)) }
             GRANITE_LM => Loaded::GraniteLm(Box::new(granite_lm::GraniteLm::load(dev, &need(&m.granite_lm_dir, "granite_lm_dir")?, &bp, granite_lm::DEFAULT_DEC, granite_lm::SLICE_MS)?)),
+            QWEN_TTS => {
+                let cb = self.codec_blob()?;
+                Loaded::Speak(Box::new(qwen_speak::Speaker::load(&mut self.dev, &need(&m.qwen_tts_dir, "qwen_tts_dir")?, &bp, &cb, crate::plan::DEFAULT_SLICE_MS)?))
+            }
             other => return Err(Error::Input(format!("unknown model {other}"))),
         };
         eprintln!("spirivia-gpud: loaded {model} in {:.1} s", t0.elapsed().as_secs_f64());
@@ -685,6 +726,17 @@ impl DeviceState {
             }
             Work::EmbedText { texts } => { items.push(Item::Texts { req, texts }); (0, 0) }
             Work::Generate { input, max_new, sampling } => { items.push(Item::Gen { req, input, max_new, sampling }); (0, 0) }
+            Work::Speak { chunks, lang, format, seed } => {
+                let n = chunks.len();
+                let mut i = 0;
+                while i < n {
+                    let mut j = i + 1;
+                    if matches!(chunks[i], qwen_speak::Chunk::Say(_)) { while j < n && j - i < qwen_tts::SLOTS && matches!(chunks[j], qwen_speak::Chunk::Say(_)) { j += 1; } }
+                    items.push(Item::Speak { req, index0: i, chunks: chunks[i..j].to_vec(), lang, format, seed });
+                    i = j;
+                }
+                (n, 0)
+            }
             Work::Vad { audio } => {
                 let total = pyannote::Vad::total_chunks(audio.len());
                 let per = match self.loaded.get(VAD) { Some(Loaded::Vad(m)) => m.batch() as u64, _ => pyannote::BATCH as u64 };
@@ -731,6 +783,7 @@ impl DeviceState {
             Some(Loaded::Granite(m)) => m.backend(&self.dev).stamp(),
             Some(Loaded::Vad(m)) => m.backend().stamp(),
             Some(Loaded::GraniteLm(m)) => m.backend(&self.dev).stamp(),
+            Some(Loaded::Speak(m)) => m.backend(&self.dev).stamp(),
             None => String::new(),
         }
     }
@@ -799,6 +852,7 @@ impl DeviceState {
                 WHISPER => self.unit_whisper()?,
                 NEMOTRON => self.unit_nemotron()?,
                 GRANITE_LM => self.unit_lm()?,
+                QWEN_TTS => self.unit_speak()?,
                 _ => self.unit_simple(model)?,
             }
             return Ok(true);
@@ -1045,6 +1099,43 @@ impl DeviceState {
     }
 
     /// Idle eviction (time and pressure).
+    /// One `speak` unit: a phrase gap (exact silence), or up to SLOTS sentences generated together,
+    /// each sent as its part as soon as it and the ones before it are decoded.
+    fn unit_speak(&mut self) -> Result<(), Error> {
+        let Some(Item::Speak { req, index0, chunks, lang, format, seed }) = self.take_next(QWEN_TTS) else { return Ok(()) };
+        let DeviceState { loaded, reqs, dev, .. } = self;
+        let Some(Loaded::Speak(m)) = loaded.get_mut(QWEN_TTS) else { return Ok(()) };
+        let sr = qwen_speak::SAMPLE_RATE;
+        let send = |reqs: &mut HashMap<u64, Req>, index: usize, text: &str, w: &[f32], cost: Cost| {
+            let Some(r) = reqs.get_mut(&req) else { return };
+            r.cost.add(cost);
+            let p = json!({"type": "part", "index": index, "text": text, "phonemes": "", "sample_rate": sr, "samples": w.len(), "format": format, "cost": cost.json()});
+            let n = r.extra.get("samples").and_then(Value::as_u64).unwrap_or(0) + w.len() as u64;
+            r.extra = json!({"parts": index + 1, "samples": n, "sample_rate": sr, "voice": "p231"});
+            let _ = r.tx.send(Reply::Part(p, format.encode(w)));
+        };
+        match &chunks[0] {
+            qwen_speak::Chunk::Gap(t) => send(reqs, index0, "", &vec![0f32; (*t * sr as f32).round() as usize], Cost::default()),
+            qwen_speak::Chunk::Say(_) => {
+                let texts: Vec<String> = chunks.iter().filter_map(|c| match c { qwen_speak::Chunk::Say(s) => Some(s.clone()), _ => None }).collect();
+                let voice = qwen_speak::voice("p231")?;
+                // each part is charged the CPU and GPU time since the previous one
+                let (mut c0, mut g0) = (thread_cpu(), m.gpu_s());
+                m.say(dev, &voice, lang, &texts, seed.wrapping_add(index0 as u64), qwen_tts::TEMPERATURE, |i, w, g1| {
+                    let c1 = thread_cpu();
+                    send(reqs, index0 + i, &texts[i], &w, Cost { cpu_s: c1 - c0, gpu_s: g1 - g0 });
+                    (c0, g0) = (c1, g1);
+                    Ok(())
+                })?;
+            }
+        }
+        if let Some(r) = self.reqs.get_mut(&req) {
+            r.left = r.left.saturating_sub(1);
+            if r.left == 0 { self.complete(req); }
+        }
+        Ok(())
+    }
+
     fn housekeeping(&mut self) {
         let now = Instant::now();
         let psi = psi_some_avg10(&self.cfg.psi).unwrap_or(0.0);
@@ -1232,7 +1323,7 @@ fn handle(mut s: UnixStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> std
 /// kernels need. Clients choose their engine from it (the lab's describe stage runs granite-4.2-3b
 /// here whenever it is listed).
 pub fn runnable(m: &ModelPaths, caps: &crate::caps::Caps) -> Vec<String> {
-    [WHISPER, PARAKEET, W2V, RESNET, NEMOTRON, GRANITE, VAD, GRANITE_LM]
+    [WHISPER, PARAKEET, W2V, RESNET, NEMOTRON, GRANITE, VAD, GRANITE_LM, QWEN_TTS]
         .into_iter()
         .filter(|model| source(model, m).is_ok())
         .filter(|model| *model != GRANITE_LM || granite_lm::runs_on(caps))
@@ -1249,7 +1340,7 @@ fn device_json(dev: &Device) -> Value {
 /// Each model's one plan (precision, decoder kernel): part of the identity.
 pub fn plans() -> Value {
     json!({WHISPER: format!("f16 dec={}", whisper::DEFAULT_DEC.name()), PARAKEET: parakeet::Precision::F32FmaTree.name(), W2V: w2v::Precision::F32Split.name(),
-        RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name(), VAD: pyannote::PRECISION, GRANITE_LM: granite_lm::PRECISION})
+        RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name(), VAD: pyannote::PRECISION, GRANITE_LM: granite_lm::PRECISION, QWEN_TTS: qwen_tts::PRECISION})
 }
 
 /// The socket systemd passed (LISTEN_PID/LISTEN_FDS, fd 3), if any.

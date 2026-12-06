@@ -496,10 +496,10 @@ impl TtsProg {
 pub struct Voice { pub ref_code: Vec<[u32; GROUPS]>, pub spk: Vec<f32>, pub ref_text: String }
 
 impl Voice {
-    pub fn load(path: &Path) -> Result<Voice, Error> {
-        let b = std::fs::read(path)?;
-        let st = safetensors::SafeTensors::deserialize(&b).map_err(|e| Error::Input(format!("voice: {e}")))?;
-        let (_, meta) = safetensors::SafeTensors::read_metadata(&b).map_err(|e| Error::Input(format!("voice: {e}")))?;
+    pub fn load(path: &Path) -> Result<Voice, Error> { Voice::from_bytes(&std::fs::read(path)?) }
+    pub fn from_bytes(b: &[u8]) -> Result<Voice, Error> {
+        let st = safetensors::SafeTensors::deserialize(b).map_err(|e| Error::Input(format!("voice: {e}")))?;
+        let (_, meta) = safetensors::SafeTensors::read_metadata(b).map_err(|e| Error::Input(format!("voice: {e}")))?;
         let ref_text = meta.metadata().as_ref().and_then(|m| m.get("ref_text").cloned()).ok_or_else(|| Error::Input("voice: no ref_text".into()))?;
         let rc = st.tensor("ref_code").map_err(|e| Error::Input(format!("voice: {e}")))?;
         if rc.dtype() != safetensors::Dtype::I64 || rc.shape().len() != 2 || rc.shape()[1] != GROUPS { return Err(Error::Input("voice: ref_code must be i64 [frames, 16]".into())); }
@@ -645,6 +645,19 @@ impl QwenTts {
     /// Generate the codes of several texts together (one sequence each, slots 0..n), until each has
     /// produced EOS or max_frames. Returns each sequence's frames (EOS excluded).
     pub fn generate(&mut self, dev: &mut Device, prompts: &[Prompt], samp: &[Sampling], mut on_frame: impl FnMut(usize, &[u32; GROUPS])) -> Result<Vec<Vec<[u32; GROUPS]>>, Error> {
+        let mut out: Vec<Vec<[u32; GROUPS]>> = vec![Vec::new(); prompts.len()];
+        self.run(dev, prompts, samp, |_, s, f| { on_frame(s, f); true }, |_, s, c, _| { out[s] = c; true })?;
+        Ok(out)
+    }
+
+    /// `generate` handing each sequence's frames to `on_done(dev, s, frames, gpu_s)` as soon as it ends
+    /// (the others keep going; gpu_s is the model's GPU seconds so far); false stops the run.
+    pub fn generate_with(&mut self, dev: &mut Device, prompts: &[Prompt], samp: &[Sampling], on_done: impl FnMut(&mut Device, usize, Vec<[u32; GROUPS]>, f64) -> bool) -> Result<(), Error> {
+        self.run(dev, prompts, samp, |_, _, _| true, on_done)
+    }
+
+    fn run(&mut self, dev: &mut Device, prompts: &[Prompt], samp: &[Sampling], mut on_frame: impl FnMut(&mut Device, usize, &[u32; GROUPS]) -> bool,
+        mut on_done: impl FnMut(&mut Device, usize, Vec<[u32; GROUPS]>, f64) -> bool) -> Result<(), Error> {
         let n = prompts.len();
         if n == 0 || n > self.frames.len() || samp.len() != n { return Err(Error::Input(format!("qwen-tts: {n} sequences ({} at most)", self.frames.len()))); }
         let mut first = Vec::with_capacity(n * D);
@@ -674,15 +687,20 @@ impl QwenTts {
             x = None;
             for s in 0..n {
                 if done[s] { continue; }
-                if codes[s][0] == CODEC_EOS { done[s] = true; continue; }
-                out[s].push(codes[s]);
-                on_frame(s, &codes[s]);
-                pos[s] += 1;
-                if out[s].len() >= samp[s].max_frames || pos[s] >= CTX - 2 { done[s] = true; }
+                let end = codes[s][0] == CODEC_EOS;
+                if !end {
+                    out[s].push(codes[s]);
+                    if !on_frame(dev, s, &codes[s]) { return Ok(()); }
+                    pos[s] += 1;
+                }
+                if end || out[s].len() >= samp[s].max_frames || pos[s] >= CTX - 2 {
+                    done[s] = true;
+                    if !on_done(dev, s, std::mem::take(&mut out[s]), self.gpu_s) { return Ok(()); }
+                }
             }
             f += 1;
         }
-        Ok(out)
+        Ok(())
     }
 
     pub fn free(self, dev: &mut Device) {
