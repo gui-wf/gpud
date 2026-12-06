@@ -64,7 +64,7 @@ pub const PCTX: usize = 16;
 /// Sequences in flight at once (frame programs exist for 1..=SLOTS rows).
 pub const SLOTS: usize = 4;
 /// Prefill rows per run.
-pub const PREFILL_ROWS: u32 = 8;
+pub const PREFILL_ROWS: u32 = 16;
 pub const EPS: f32 = 1e-6;
 pub const ROPE_THETA: f64 = 1e6;
 pub const ATTN_SCALE: f32 = 0.088388346; // 128^-0.5 in f32
@@ -594,6 +594,22 @@ pub fn prompt(w: &Weights, tok: &tokenizers::Tokenizer, voice: &Voice, text: &st
 
 // ------------------------------------------------------------------------------------------- engine
 
+/// QWEN_TTS_PROFILE=1: calibrated GPU ms by op kind (the label without its layer, step and split).
+fn profile(what: &str, p: &Program) {
+    if std::env::var_os("QWEN_TTS_PROFILE").is_none() { return; }
+    let Some(m) = &p.measured else { return };
+    let mut by: std::collections::BTreeMap<String, (f64, usize)> = Default::default();
+    for (t, l) in m.iter().zip(p.op_labels()) {
+        let l = l.split('#').next().unwrap_or("");
+        let k = format!("{}.{}", if l.starts_with('t') { "talker" } else { "pred" }, l.rsplit('.').next().unwrap_or(""));
+        let e = by.entry(k).or_default();
+        e.0 += t * 1e3;
+        e.1 += 1;
+    }
+    let total: f64 = m.iter().sum::<f64>() * 1e3;
+    eprintln!("profile {what}: {} ops, {total:.1} ms; {:?}", m.len(), by.iter().map(|(k, (t, n))| format!("{k} {t:.1}ms/{n}")).collect::<Vec<_>>());
+}
+
 /// Loaded model: weights, caches, the prefill program and frame programs for 1..=SLOTS rows.
 pub struct QwenTts {
     pub weights: Weights,
@@ -620,6 +636,7 @@ impl QwenTts {
         for r in 1..=max_rows.clamp(1, SLOTS) {
             let mut f = build(dev, &weights, &state, r as u32, true)?;
             f.prog.calibrate(dev, slice_ms)?;
+            profile(&format!("frame {r}"), &f.prog);
             frames.push(f);
         }
         Ok(QwenTts { weights, state, prefill, frames, tokenizer: tokenizer(model_dir)?, gpu_s: 0.0, max_slice_ms: 0.0 })
@@ -662,11 +679,22 @@ impl QwenTts {
         if n == 0 || n > self.frames.len() || samp.len() != n { return Err(Error::Input(format!("qwen-tts: {n} sequences ({} at most)", self.frames.len()))); }
         let mut first = Vec::with_capacity(n * D);
         let mut pos = Vec::new();
+        // every sequence's prompt rows but its last, packed into shared prefill runs (a row's bits do
+        // not depend on its neighbours: rows attend their own slot)
+        let mut rows: Vec<(RowAt, &[f32])> = Vec::new();
         for (s, p) in prompts.iter().enumerate() {
-            self.prefill(dev, s, &p.rows)?;
             let m = p.rows.len() / D;
+            if m < 2 || m >= CTX / 2 { return Err(Error::Input(format!("qwen-tts: prompt of {m} rows"))); }
+            rows.extend((0..m - 1).map(|i| (RowAt { slot: s, pos: i }, &p.rows[i * D..(i + 1) * D])));
             first.extend_from_slice(&p.rows[(m - 1) * D..]);
             pos.push(m - 1);
+            self.state.clear_hist(dev, s)?;
+        }
+        for c in rows.chunks(PREFILL_ROWS as usize) {
+            let at: Vec<RowAt> = c.iter().map(|r| r.0).collect();
+            let x: Vec<f32> = c.iter().flat_map(|r| r.1.iter().copied()).collect();
+            let st = self.prefill.run_prefill(dev, &x, &at)?;
+            self.note(&st);
         }
         let mut out: Vec<Vec<[u32; GROUPS]>> = vec![Vec::new(); n];
         let mut done = vec![false; n];
