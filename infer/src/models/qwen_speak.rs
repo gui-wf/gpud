@@ -2,9 +2,10 @@
 //! talker + codec pair that turns a batch of sentences into audio, generated together so every weight
 //! read serves all of them.
 //!
-//! Front end: "..." (two or more dots) becomes U+2026, which the model reads as a hesitation instead of
-//! a run of full stops, and stays inside its sentence (a hesitation, not a stop); the text splits into
-//! sentences after . ! ? followed by white space;
+//! Front end: "..." (two or more dots, or U+2026) is a hesitation: the words before it end on a comma
+//! and an exact HESITATION_S of silence follows. The model's own U+2026 hesitation fills that pause
+//! with 0.1 to 0.3 s of broadband hiss (4 to 12 kHz, MEASURED in int8 and f16), so the pause is never
+//! left to it. The text splits into sentences after . ! ? followed by white space;
 //! a chunk with no letter or digit is never synthesized. An explicit phrase gap, `<break time="600ms"/>`
 //! (or "1.2s"), becomes exact silence of that length; every synthesized chunk gets 12 ms linear edge
 //! fades, so a join with a gap never clicks.
@@ -20,6 +21,8 @@ pub const SAMPLE_RATE: u32 = qwen_codec::SR;
 pub const FADE: usize = 288;
 /// Longest phrase gap a request may ask for.
 pub const MAX_GAP_S: f32 = 10.0;
+/// The silence a "..." hesitation becomes.
+pub const HESITATION_S: f32 = 0.35;
 
 /// The built-in voices: (name, prompt bytes). p231: VCTK p231 (CC BY 4.0, CSTR VCTK Corpus, Yamagishi,
 /// Veaux, MacDonald, University of Edinburgh), utterances 003 and 004. porto-u: Mozilla Common Voice
@@ -68,23 +71,38 @@ pub fn chunks(text: &str) -> Result<Vec<Chunk>, Error> {
             }
             None => (rest, None, ""),
         };
-        for s in sentences(before) { out.push(Chunk::Say(s)); }
+        hesitations(before, &mut out);
         if let Some(t) = gap { out.push(Chunk::Gap(t)); }
         rest = after;
     }
     Ok(out)
 }
 
-/// Normalised sentences of a stretch of text (no gaps inside).
-pub fn sentences(text: &str) -> Vec<String> {
-    let mut t = String::with_capacity(text.len());
-    let mut dots = 0;
+/// The chunks of a stretch of text without breaks: its sentences, each "..." a comma and a HESITATION_S
+/// gap (only between words: none leads or trails).
+fn hesitations(text: &str, out: &mut Vec<Chunk>) {
+    let mut parts = Vec::new();
+    let (mut cur, mut dots) = (String::new(), 0);
     for c in text.chars().chain(std::iter::once('\0')) {
         if c == '.' { dots += 1; continue; }
-        if dots >= 2 { t.push('\u{2026}'); } else if dots == 1 { t.push('.'); }
+        if dots >= 2 || c == '\u{2026}' { parts.push(std::mem::take(&mut cur)); } else if dots == 1 { cur.push('.'); }
         dots = 0;
-        if c != '\0' { t.push(c); }
+        if c != '\0' && c != '\u{2026}' { cur.push(c); }
     }
+    parts.push(cur);
+    let words = |p: &String| p.chars().any(|c| c.is_alphanumeric());
+    for (k, part) in parts.iter().enumerate() {
+        let mut ss = sentences(part);
+        let more = parts[k + 1..].iter().any(words);
+        // words before a hesitation end on a comma, before a trailing one on a full stop
+        if k + 1 < parts.len() { if let Some(l) = ss.last_mut() { if l.ends_with(char::is_alphanumeric) { l.push(if more { ',' } else { '.' }); } } }
+        for s in ss { out.push(Chunk::Say(s)); }
+        if more && matches!(out.last(), Some(Chunk::Say(_))) { out.push(Chunk::Gap(HESITATION_S)); }
+    }
+}
+
+/// Normalised sentences of a stretch of text (no gaps or hesitations inside).
+pub fn sentences(t: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut it = t.chars().peekable();
@@ -259,8 +277,11 @@ mod tests {
     use super::*;
     #[test]
     fn front_end() {
-        assert_eq!(sentences("Well... that was it. Next up!  Stay."), vec!["Well\u{2026} that was it.", "Next up!", "Stay."]);
-        assert_eq!(sentences("A. ... . B"), vec!["A.", "B"]);
+        let say = |s: &str| Chunk::Say(s.into());
+        let h = Chunk::Gap(HESITATION_S);
+        assert_eq!(chunks("Well... that was it. Next up!  Stay.").unwrap(), vec![say("Well,"), h.clone(), say("that was it."), say("Next up!"), say("Stay.")]);
+        assert_eq!(chunks("A. ... . B").unwrap(), vec![say("A."), h.clone(), say("B")]);
+        assert_eq!(chunks("...So\u{2026} no.... ").unwrap(), vec![say("So,"), h.clone(), say("no.")]);
         assert_eq!(chunks("One. <break time=\"600ms\"/> Two.").unwrap(), vec![Chunk::Say("One.".into()), Chunk::Gap(0.6), Chunk::Say("Two.".into())]);
         assert_eq!(chunks("x <break time='1.5s'/>").unwrap(), vec![Chunk::Say("x".into()), Chunk::Gap(1.5)]);
         assert!(chunks("x <break time=\"99s\"/>").is_err());
