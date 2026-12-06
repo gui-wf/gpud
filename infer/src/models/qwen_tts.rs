@@ -557,6 +557,11 @@ impl TtsProg {
         let v: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         Ok(v.chunks_exact(GROUPS).map(|c| { let mut a = [0u32; GROUPS]; a.copy_from_slice(c); a }).collect())
     }
+    /// Row `row` of the talker input x (the frame sum the sampler builds in place for the next run).
+    pub fn write_x_row(&self, dev: &mut Device, row: usize, x: &[f32]) -> Result<(), Error> {
+        if row >= self.rows as usize || x.len() != D { return Err(Error::Input(format!("x row {row}"))); }
+        self.prog.write(dev, self.x, (row * D * 4) as u64, &f32b(x))
+    }
     /// The talker input x (test access).
     pub fn read_x(&self, dev: &mut Device) -> Result<Vec<f32>, Error> { Ok(f32_of(&self.prog.read(dev, self.x, 0, (self.rows as usize * D * 4) as u64)?)) }
     pub fn free(self, dev: &mut Device) { self.prog.free(dev); }
@@ -695,10 +700,28 @@ pub struct QwenTts {
     pub max_slice_ms: f64,
 }
 
-/// Per sequence options: temperature 0 is greedy; the seed keys its draws.
+/// Per sequence options: temperature 0 is greedy; the seed keys its draws. A sequence that reaches
+/// max_frames without EOS starts over on a fresh seed (`reroll_seed`) up to `rerolls` times, then
+/// ends there.
 #[derive(Clone, Copy, Debug)]
-pub struct Sampling { pub temperature: f32, pub seed: u32, pub max_frames: usize }
-impl Default for Sampling { fn default() -> Sampling { Sampling { temperature: TEMPERATURE, seed: 0, max_frames: 600 } } }
+pub struct Sampling { pub temperature: f32, pub seed: u32, pub max_frames: usize, pub rerolls: u32 }
+impl Default for Sampling { fn default() -> Sampling { Sampling { temperature: TEMPERATURE, seed: 0, max_frames: 600, rerolls: 0 } } }
+
+/// The seed of attempt `a` of a sequence seeded `seed` (attempt 0 is the seed itself). The odd
+/// multiplier keeps re-rolls off the golden-ratio ladder that seeds a batch's sentences.
+pub fn reroll_seed(seed: u32, a: u32) -> u32 { seed ^ a.wrapping_mul(0x85EB_CA6B) }
+
+/// Why a sequence ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End { Eos, Cap }
+
+/// What `run` tells its caller after each frame.
+pub enum Event<'a> {
+    /// Sequence s produced a frame (attempt a).
+    Frame { s: usize, attempt: u32, codes: &'a [u32; GROUPS] },
+    /// Sequence s passed its cap without EOS and starts over on attempt a.
+    Reroll { s: usize, attempt: u32, frames: usize },
+}
 
 impl QwenTts {
     pub fn load(dev: &mut Device, model_dir: &Path, blob_path: &Path, slice_ms: f64, max_rows: usize) -> Result<QwenTts, Error> {
@@ -734,27 +757,40 @@ impl QwenTts {
     }
 
     /// Generate the codes of several texts together (one sequence each, slots 0..n), until each has
-    /// produced EOS or max_frames. Returns each sequence's frames (EOS excluded).
+    /// produced EOS or max_frames (after its re-rolls). Returns each sequence's frames (EOS excluded).
     pub fn generate(&mut self, dev: &mut Device, prompts: &[Prompt], samp: &[Sampling], mut on_frame: impl FnMut(usize, &[u32; GROUPS])) -> Result<Vec<Vec<[u32; GROUPS]>>, Error> {
         let mut out: Vec<Vec<[u32; GROUPS]>> = vec![Vec::new(); prompts.len()];
-        self.run(dev, prompts, samp, |_, s, f| { on_frame(s, f); true }, |_, s, c, _| { out[s] = c; true })?;
+        self.run(dev, prompts, samp, |_, e| { if let Event::Frame { s, codes, .. } = e { on_frame(s, codes); } true }, |_, s, c, _, _| { out[s] = c; true })?;
         Ok(out)
     }
 
-    /// `generate` handing each sequence's frames to `on_done(dev, s, frames, gpu_s)` as soon as it ends
-    /// (the others keep going; gpu_s is the model's GPU seconds so far); false stops the run.
-    pub fn generate_with(&mut self, dev: &mut Device, prompts: &[Prompt], samp: &[Sampling], on_done: impl FnMut(&mut Device, usize, Vec<[u32; GROUPS]>, f64) -> bool) -> Result<(), Error> {
-        self.run(dev, prompts, samp, |_, _, _| true, on_done)
+    /// `generate` handing each sequence's frames to `on_done(dev, s, frames, end, gpu_s)` as soon as
+    /// it ends (the others keep going; gpu_s is the model's GPU seconds so far); `on_event` sees every
+    /// frame and re-roll. Either returning false stops the run there.
+    pub fn generate_with(&mut self, dev: &mut Device, prompts: &[Prompt], samp: &[Sampling], on_event: impl FnMut(&mut Device, Event) -> bool,
+        on_done: impl FnMut(&mut Device, usize, Vec<[u32; GROUPS]>, End, f64) -> bool) -> Result<(), Error> {
+        self.run(dev, prompts, samp, on_event, on_done)
     }
 
-    fn run(&mut self, dev: &mut Device, prompts: &[Prompt], samp: &[Sampling], mut on_frame: impl FnMut(&mut Device, usize, &[u32; GROUPS]) -> bool,
-        mut on_done: impl FnMut(&mut Device, usize, Vec<[u32; GROUPS]>, f64) -> bool) -> Result<(), Error> {
+    /// Prefill the rows (slot, prompt row) in shared PREFILL_ROWS runs (a row's bits do not depend on
+    /// its neighbours: rows attend their own slot).
+    fn prefill_rows(&mut self, dev: &mut Device, rows: &[(RowAt, &[f32])]) -> Result<(), Error> {
+        for c in rows.chunks(PREFILL_ROWS as usize) {
+            let at: Vec<RowAt> = c.iter().map(|r| r.0).collect();
+            let x: Vec<f32> = c.iter().flat_map(|r| r.1.iter().copied()).collect();
+            let st = self.prefill.run_prefill(dev, &x, &at)?;
+            self.note(&st);
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, dev: &mut Device, prompts: &[Prompt], samp: &[Sampling], mut on_event: impl FnMut(&mut Device, Event) -> bool,
+        mut on_done: impl FnMut(&mut Device, usize, Vec<[u32; GROUPS]>, End, f64) -> bool) -> Result<(), Error> {
         let n = prompts.len();
         if n == 0 || n > self.frames.len() || samp.len() != n { return Err(Error::Input(format!("qwen-tts: {n} sequences ({} at most)", self.frames.len()))); }
         let mut first = Vec::with_capacity(n * D);
         let mut pos = Vec::new();
-        // every sequence's prompt rows but its last, packed into shared prefill runs (a row's bits do
-        // not depend on its neighbours: rows attend their own slot)
+        // every sequence's prompt rows but its last, packed into shared prefill runs
         let mut rows: Vec<(RowAt, &[f32])> = Vec::new();
         for (s, p) in prompts.iter().enumerate() {
             let m = p.rows.len() / D;
@@ -764,43 +800,67 @@ impl QwenTts {
             pos.push(m - 1);
             self.state.clear_hist(dev, s)?;
         }
-        for c in rows.chunks(PREFILL_ROWS as usize) {
-            let at: Vec<RowAt> = c.iter().map(|r| r.0).collect();
-            let x: Vec<f32> = c.iter().flat_map(|r| r.1.iter().copied()).collect();
-            let st = self.prefill.run_prefill(dev, &x, &at)?;
-            self.note(&st);
-        }
+        let tp = std::time::Instant::now();
+        self.prefill_rows(dev, &rows)?;
+        if std::env::var_os("QWEN_TTS_PROFILE").is_some() { eprintln!("qwen-tts: prefill {} rows {:.3} s", rows.len(), tp.elapsed().as_secs_f64()); }
         let mut out: Vec<Vec<[u32; GROUPS]>> = vec![Vec::new(); n];
         let mut done = vec![false; n];
-        let mut f = 0usize;
+        // per sequence: its frame (the sampler's key and the trailing text row) and attempt
+        let mut fs = vec![0usize; n];
+        let mut attempt = vec![0u32; n];
         let mut x = Some(first);
         while done.iter().any(|d| !d) {
             let at: Vec<RowAt> = (0..n).map(|s| RowAt { slot: s, pos: pos[s].min(CTX - 2) }).collect();
             let mut trail = Vec::with_capacity(n * D);
-            for p in prompts {
+            for (s, p) in prompts.iter().enumerate() {
                 let t = p.trailing.len() / D;
-                trail.extend_from_slice(if f < t { &p.trailing[f * D..(f + 1) * D] } else { &p.tts_pad });
+                trail.extend_from_slice(if fs[s] < t { &p.trailing[fs[s] * D..(fs[s] + 1) * D] } else { &p.tts_pad });
             }
-            let rowp: Vec<[u32; 4]> = samp.iter().map(|s| [s.seed, f as u32, (f < 2) as u32, s.temperature.to_bits()]).collect();
+            let rowp: Vec<[u32; 4]> = (0..n).map(|s| [reroll_seed(samp[s].seed, attempt[s]), fs[s] as u32, (fs[s] < 2) as u32, samp[s].temperature.to_bits()]).collect();
             let prog = &self.frames[n - 1];
             let st = prog.run_frame(dev, x.as_deref(), &at, &trail, &rowp)?;
             let codes = prog.codes(dev)?;
             self.note(&st);
             x = None;
+            let mut restart: Vec<usize> = Vec::new();
             for s in 0..n {
                 if done[s] { continue; }
-                let end = codes[s][0] == CODEC_EOS;
-                if !end {
+                fs[s] += 1;
+                let eos = codes[s][0] == CODEC_EOS;
+                if !eos {
                     out[s].push(codes[s]);
-                    if !on_frame(dev, s, &codes[s]) { return Ok(()); }
+                    if !on_event(dev, Event::Frame { s, attempt: attempt[s], codes: &codes[s] }) { return Ok(()); }
                     pos[s] += 1;
                 }
-                if end || out[s].len() >= samp[s].max_frames || pos[s] >= CTX - 2 {
+                let cap = out[s].len() >= samp[s].max_frames || pos[s] >= CTX - 2;
+                if cap && !eos && attempt[s] < samp[s].rerolls {
+                    attempt[s] += 1;
+                    if !on_event(dev, Event::Reroll { s, attempt: attempt[s], frames: out[s].len() }) { return Ok(()); }
+                    restart.push(s);
+                    continue;
+                }
+                if eos || cap {
                     done[s] = true;
-                    if !on_done(dev, s, std::mem::take(&mut out[s]), self.gpu_s) { return Ok(()); }
+                    if !on_done(dev, s, std::mem::take(&mut out[s]), if eos { End::Eos } else { End::Cap }, self.gpu_s) { return Ok(()); }
                 }
             }
-            f += 1;
+            if !restart.is_empty() {
+                // a re-rolled sequence starts over in its own slot: its prompt again (the other slots'
+                // rows and caches are untouched), its first input row, an empty history
+                let mut rows: Vec<(RowAt, &[f32])> = Vec::new();
+                for &s in &restart {
+                    let p = &prompts[s];
+                    let m = p.rows.len() / D;
+                    rows.extend((0..m - 1).map(|i| (RowAt { slot: s, pos: i }, &p.rows[i * D..(i + 1) * D])));
+                    out[s].clear();
+                    fs[s] = 0;
+                    pos[s] = m - 1;
+                    self.state.clear_hist(dev, s)?;
+                }
+                self.prefill_rows(dev, &rows)?;
+                let prog = &self.frames[n - 1];
+                for &s in &restart { let p = &prompts[s]; prog.write_x_row(dev, s, &p.rows[(p.rows.len() / D - 1) * D..])?; }
+            }
         }
         Ok(())
     }

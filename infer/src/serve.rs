@@ -446,7 +446,8 @@ enum Item {
     /// One generation (granite-4.2-3b); it runs as units of one prefill chunk or one decode step.
     Gen { req: u64, input: GenInput, max_new: usize, sampling: granite_lm::Sampling },
     /// Chunks index0.. of a `speak`: up to SLOTS sentences generated together, or one phrase gap.
-    Speak { req: u64, index0: usize, chunks: Vec<qwen_speak::Chunk>, lang: Option<u32>, format: crate::client::AudioFormat, seed: u64 },
+    /// `seeds`: one per sentence (none for a gap), fixed at accept.
+    Speak { req: u64, index0: usize, chunks: Vec<qwen_speak::Chunk>, seeds: Vec<u32>, lang: Option<u32>, format: crate::client::AudioFormat },
 }
 
 impl Item {
@@ -732,7 +733,8 @@ impl DeviceState {
                 while i < n {
                     let mut j = i + 1;
                     if matches!(chunks[i], qwen_speak::Chunk::Say(_)) { while j < n && j - i < qwen_tts::SLOTS && matches!(chunks[j], qwen_speak::Chunk::Say(_)) { j += 1; } }
-                    items.push(Item::Speak { req, index0: i, chunks: chunks[i..j].to_vec(), lang, format, seed });
+                    let seeds = (0..j - i).filter(|_| matches!(chunks[i], qwen_speak::Chunk::Say(_))).map(|k| qwen_speak::sentence_seed(seed, i, k)).collect();
+                    items.push(Item::Speak { req, index0: i, chunks: chunks[i..j].to_vec(), seeds, lang, format });
                     i = j;
                 }
                 (n, 0)
@@ -1098,11 +1100,10 @@ impl DeviceState {
         Ok(())
     }
 
-    /// Idle eviction (time and pressure).
     /// One `speak` unit: a phrase gap (exact silence), or up to SLOTS sentences generated together,
     /// each sent as its part as soon as it and the ones before it are decoded.
     fn unit_speak(&mut self) -> Result<(), Error> {
-        let Some(Item::Speak { req, index0, chunks, lang, format, seed }) = self.take_next(QWEN_TTS) else { return Ok(()) };
+        let Some(Item::Speak { req, index0, chunks, seeds, lang, format }) = self.take_next(QWEN_TTS) else { return Ok(()) };
         let DeviceState { loaded, reqs, dev, .. } = self;
         let Some(Loaded::Speak(m)) = loaded.get_mut(QWEN_TTS) else { return Ok(()) };
         let sr = qwen_speak::SAMPLE_RATE;
@@ -1121,7 +1122,7 @@ impl DeviceState {
                 let voice = qwen_speak::voice("p231")?;
                 // each part is charged the CPU and GPU time since the previous one
                 let (mut c0, mut g0) = (thread_cpu(), m.gpu_s());
-                m.say(dev, &voice, lang, &texts, seed.wrapping_add(index0 as u64), qwen_tts::TEMPERATURE, |i, w, g1| {
+                m.say(dev, &voice, lang, &texts, &seeds, qwen_tts::TEMPERATURE, |i, w, g1| {
                     let c1 = thread_cpu();
                     send(reqs, index0 + i, &texts[i], &w, Cost { cpu_s: c1 - c0, gpu_s: g1 - g0 });
                     (c0, g0) = (c1, g1);
@@ -1136,6 +1137,7 @@ impl DeviceState {
         Ok(())
     }
 
+    /// Idle eviction (time and pressure).
     fn housekeeping(&mut self) {
         let now = Instant::now();
         let psi = psi_some_avg10(&self.cfg.psi).unwrap_or(0.0);

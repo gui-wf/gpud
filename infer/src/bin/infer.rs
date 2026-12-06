@@ -731,16 +731,25 @@ fn qwen_tts(args: &[String]) -> Result<(), Error> {
     let tp = std::time::Instant::now();
     let prompts = texts.iter().map(|t| qwen_tts::prompt(&m.weights, &m.tokenizer, &voice, t, lang)).collect::<Result<Vec<_>, _>>()?;
     let prompt_s = tp.elapsed().as_secs_f64();
-    let samp: Vec<Sampling> = (0..texts.len()).map(|i| Sampling { temperature: temp, seed: seed.wrapping_add(i as u32), max_frames }).collect();
+    // --bound: the speak path's frame bound and re-rolls (qwen_speak::max_frames, REROLLS)
+    let bound = args.iter().any(|a| a == "--bound");
+    let samp: Vec<Sampling> = texts.iter().enumerate().map(|(i, t)| Sampling { temperature: temp, seed: seed.wrapping_add(i as u32),
+        max_frames: if bound { spirivia_infer::models::qwen_speak::max_frames(&voice, t) } else { max_frames }, rerolls: if bound { spirivia_infer::models::qwen_speak::REROLLS } else { 0 } }).collect();
     let tg = std::time::Instant::now();
     let g0 = m.gpu_s;
     let mut first: Option<f64> = None;
-    let codes = m.generate(&mut dev, &prompts, &samp, |_, _| { if first.is_none() { first = Some(tg.elapsed().as_secs_f64()); } })?;
+    let mut codes = vec![Vec::new(); texts.len()];
+    let mut ends = vec![String::new(); texts.len()];
+    let mut rerolls: Vec<Vec<usize>> = vec![Vec::new(); texts.len()];
+    m.generate_with(&mut dev, &prompts, &samp, |_, e| {
+        match e { qwen_tts::Event::Frame { .. } => { if first.is_none() { first = Some(tg.elapsed().as_secs_f64()); } } qwen_tts::Event::Reroll { s, frames, .. } => rerolls[s].push(frames) }
+        true
+    }, |_, s, c, end, _| { codes[s] = c; ends[s] = format!("{end:?}"); true })?;
     let gen_s = tg.elapsed().as_secs_f64();
     let frames: usize = codes.iter().map(|c| c.len()).sum();
     if let Some(o) = arg(args, "--out") { std::fs::write(o, serde_json::json!({"codes": codes}).to_string())?; }
     let msgs = dev.take_messages();
-    println!("{}", serde_json::json!({"texts": texts.len(), "frames": codes.iter().map(|c| c.len()).collect::<Vec<_>>(), "wall_load_s": wall_load, "prompt_s": prompt_s,
+    println!("{}", serde_json::json!({"texts": texts.len(), "frames": codes.iter().map(|c| c.len()).collect::<Vec<_>>(), "ends": ends, "rerolled_at": rerolls, "caps": samp.iter().map(|s| s.max_frames).collect::<Vec<_>>(), "wall_load_s": wall_load, "prompt_s": prompt_s,
         "gen_wall_s": gen_s, "gen_gpu_s": m.gpu_s - g0, "first_frame_s": first, "ms_per_frame_step": gen_s * 1e3 / (frames as f64 / texts.len() as f64).max(1.0),
         "audio_s": frames as f64 * 0.08, "max_slice_ms": m.max_slice_ms, "cpu_total_s": cpu_s() - c0, "validation_messages": msgs.len()}));
     if !msgs.is_empty() { eprintln!("validation:\n{}", msgs.iter().take(20).cloned().collect::<Vec<_>>().join("\n")); }
@@ -800,6 +809,7 @@ fn qwen_say(args: &[String]) -> Result<(), Error> {
     let lang = qwen_tts::language_id(&arg(args, "--lang").unwrap_or_else(|| "english".into()))?;
     let seed: u64 = arg(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(0);
     let temp: f32 = arg(args, "--temp").and_then(|s| s.parse().ok()).unwrap_or(qwen_tts::TEMPERATURE);
+    let legacy_seeds = args.iter().any(|a| a == "--legacy-seeds");
     let (mut tw, mut ta) = (0.0, 0.0);
     for (li, link) in links.iter().enumerate() {
         let tl = std::time::Instant::now();
@@ -813,8 +823,12 @@ fn qwen_say(args: &[String]) -> Result<(), Error> {
                 Chunk::Gap(t) => { pcm.extend(std::iter::repeat_n(0f32, (*t * qwen_speak::SAMPLE_RATE as f32).round() as usize)); i += 1; }
                 Chunk::Say(_) => {
                     let mut batch = Vec::new();
+                    let i0 = i;
                     while i < chunks.len() && batch.len() < qwen_tts::SLOTS { if let Chunk::Say(s) = &chunks[i] { batch.push(s.clone()); i += 1; } else { break; } }
-                    sp.say(&mut dev, &voice, lang, &batch, seed.wrapping_add(i as u64), temp, |_, w, _| { if first.is_none() { first = Some(tl.elapsed().as_secs_f64()); } pcm.extend(w); Ok(()) })?;
+                    // the daemon's seed ladder (sentence_seed(seed, index0, k)); this tool used to key a
+                    // batch by the chunk after it
+                    let seeds: Vec<u32> = (0..batch.len()).map(|k| qwen_speak::sentence_seed(seed, if legacy_seeds { i } else { i0 }, k)).collect();
+                    sp.say(&mut dev, &voice, lang, &batch, &seeds, temp, |_, w, _| { if first.is_none() { first = Some(tl.elapsed().as_secs_f64()); } pcm.extend(w); Ok(()) })?;
                 }
             }
         }

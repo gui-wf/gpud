@@ -10,7 +10,7 @@
 //! fades, so a join with a gap never clicks.
 
 use crate::models::qwen_codec::{self, Codec};
-use crate::models::qwen_tts::{self, Prompt, QwenTts, Sampling, Voice, GROUPS};
+use crate::models::qwen_tts::{self, Event, Prompt, QwenTts, Sampling, Voice, GROUPS};
 use crate::vk::Device;
 use crate::Error;
 use std::path::Path;
@@ -101,6 +101,24 @@ pub fn fade_edges(v: &mut [f32]) {
     }
 }
 
+/// Re-rolls of a sentence that passes its frame bound without EOS (then it ends at the bound).
+pub const REROLLS: u32 = 2;
+
+/// The seed of sentence `i` of a request seeded `seed` whose sentence batch starts at chunk `index0`
+/// (the ladder every speak path uses, so a request repeats however it is cut into batches).
+pub fn sentence_seed(seed: u64, index0: usize, i: usize) -> u32 { (seed.wrapping_add(index0 as u64) as u32).wrapping_add((i as u32).wrapping_mul(0x9E37_79B9)) }
+
+/// The frame bound of a sentence: BOUND_X times the frames the voice's own prompt spends per character
+/// of its transcript, times the sentence's characters, plus BOUND_PAD frames (a short sentence's onset
+/// and tail), within the cache. Speech at the voice's pace lands near 1x; a sequence past the bound is
+/// not reading the text any more (the model's run-on: it never emits EOS).
+pub fn max_frames(voice: &Voice, text: &str) -> usize {
+    let per_char = voice.ref_code.len() as f64 / voice.ref_text.chars().count().max(1) as f64;
+    ((BOUND_X * per_char * text.chars().count() as f64).ceil() as usize + BOUND_PAD).min(qwen_tts::CTX - 200)
+}
+pub const BOUND_X: f64 = 2.0;
+pub const BOUND_PAD: usize = 25;
+
 /// The talker and the codec.
 pub struct Speaker { pub tts: QwenTts, pub codec: Codec }
 
@@ -118,30 +136,44 @@ impl Speaker {
     pub fn gpu_s(&self) -> f64 { self.tts.gpu_s + self.codec.gpu_s }
     pub fn max_slice_ms(&self) -> f64 { self.tts.max_slice_ms.max(self.codec.max_slice_ms) }
 
-    /// Speak up to SLOTS sentences together; `on_audio(i, samples, gpu_s)` gets sentence i's faded
-    /// samples in sentence order, each as soon as it and every earlier one are decoded (gpu_s: the
-    /// talker's and codec's GPU seconds so far).
-    pub fn say(&mut self, dev: &mut Device, voice: &Voice, lang: Option<u32>, texts: &[String], seed: u64, temperature: f32, mut on_audio: impl FnMut(usize, Vec<f32>, f64) -> Result<(), Error>) -> Result<(), Error> {
+    /// Speak up to SLOTS sentences together, sentence i on seeds[i]; `on_audio(i, samples, gpu_s)`
+    /// gets sentence i's faded samples in sentence order, each as soon as it and every earlier one are
+    /// decoded (gpu_s: the talker's and codec's GPU seconds so far).
+    #[allow(clippy::too_many_arguments)]
+    pub fn say(&mut self, dev: &mut Device, voice: &Voice, lang: Option<u32>, texts: &[String], seeds: &[u32], temperature: f32,
+        mut on_audio: impl FnMut(usize, Vec<f32>, f64) -> Result<(), Error>) -> Result<(), Error> {
+        if seeds.len() != texts.len() { return Err(Error::Input("speak: one seed per sentence".into())); }
+        let t0 = std::time::Instant::now();
         let prompts: Vec<Prompt> = texts.iter().map(|t| qwen_tts::prompt(&self.tts.weights, &self.tts.tokenizer, voice, t, lang)).collect::<Result<_, _>>()?;
-        // a cap against runaway generation: 4 frames per character (speech runs near one) plus 40,
-        // within the cache
-        let samp: Vec<Sampling> = texts.iter().enumerate().map(|(i, t)| Sampling { temperature, seed: (seed as u32).wrapping_add(i as u32 * 0x9E37_79B9), max_frames: (t.chars().count() * 4 + 40).min(qwen_tts::CTX - 200) }).collect();
+        let prompt_s = t0.elapsed().as_secs_f64();
+        let mut codec_s = 0.0;
+        let mut nf = 0usize;
+        let samp: Vec<Sampling> = texts.iter().zip(seeds).map(|(t, &seed)| Sampling { temperature, seed, max_frames: max_frames(voice, t), rerolls: REROLLS }).collect();
         let mut done: Vec<Option<Vec<[u32; GROUPS]>>> = vec![None; texts.len()];
         let mut next = 0;
         let mut err = None;
         let (tts, codec) = (&mut self.tts, &mut self.codec);
         let ctx = voice.ref_code.clone();
-        tts.generate_with(dev, &prompts, &samp, |dev, s, codes, tg| {
+        let trace = std::env::var_os("QWEN_TTS_PROFILE").is_some();
+        tts.generate_with(dev, &prompts, &samp, |_, e| {
+            if let Event::Frame { .. } = e { nf += 1; }
+            if trace { if let Event::Reroll { s, attempt, frames } = e { eprintln!("qwen-tts: sentence {s} passed {frames} frames without EOS: attempt {attempt}"); } }
+            true
+        }, |dev, s, codes, end, tg| {
+            if trace { eprintln!("qwen-tts: sentence {s}: {} frames ({end:?}), cap {}", codes.len(), samp[s].max_frames); }
             done[s] = Some(codes);
             while next < done.len() {
                 let Some(c) = done[next].take() else { break };
+                let tc = std::time::Instant::now();
                 let mut w = match codec.decode(dev, &ctx, &c) { Ok(w) => w, Err(e) => { err = Some(e); return false; } };
+                codec_s += tc.elapsed().as_secs_f64();
                 fade_edges(&mut w);
                 if let Err(e) = on_audio(next, w, tg + codec.gpu_s) { err = Some(e); return false; }
                 next += 1;
             }
             true
         })?;
+        if trace { eprintln!("qwen-tts: batch of {}: prompt {prompt_s:.3} s, codec {codec_s:.3} s, {nf} frames, total {:.3} s", texts.len(), t0.elapsed().as_secs_f64()); }
         match err { Some(e) => Err(e), None => Ok(()) }
     }
 
@@ -170,5 +202,19 @@ mod tests {
         let mut v = vec![1f32; 1000];
         fade_edges(&mut v);
         assert_eq!((v[0], v[999], v[500]), (0.0, 0.0, 1.0));
+    }
+    #[test]
+    fn bounds_and_seeds() {
+        let v = voice("p231").unwrap();
+        // the bound grows with the text and stays inside the cache
+        let (a, b) = (max_frames(&v, "Next up."), max_frames(&v, "Coming up next\u{2026} something warm from Lisbon: Carlos Paredes, on the guitarra."));
+        assert!(a > BOUND_PAD && b > 2 * a && max_frames(&v, &"x".repeat(5000)) == qwen_tts::CTX - 200, "{a} {b}");
+        // a batch's ladder: the daemon's seeds for sentence k of the batch at chunk index0
+        assert_eq!(sentence_seed(21, 0, 0), 21);
+        assert_eq!(sentence_seed(21, 2, 1), 23u32.wrapping_add(0x9E37_79B9));
+        // a re-roll leaves the ladder
+        let ladder: Vec<u32> = (0..64).map(|k| sentence_seed(21, 0, k)).collect();
+        for a in 1..=REROLLS { for &s in &ladder { assert!(!ladder.contains(&qwen_tts::reroll_seed(s, a))); } }
+        assert_eq!(qwen_tts::reroll_seed(77, 0), 77);
     }
 }
