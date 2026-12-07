@@ -303,7 +303,7 @@ fn t4_stream_equals_transcribe() {
         }
         if s.free_slots() > 0 {
             if let Some(i) = queue.pop_front() {
-                w.stream_admit(&mut dev, &mut s, vec![StreamWin { tag: i as u64, window: wins[i], pcm: sl(i), lang: 50267 }]).unwrap();
+                w.stream_admit(&mut dev, &mut s, vec![StreamWin { tag: i as u64, window: wins[i], pcm: sl(i), lang: 50267, clip: false }]).unwrap();
             }
         }
         // cancel window 1 once it has decoded a few steps; it comes back at the end of the queue

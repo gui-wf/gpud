@@ -318,7 +318,7 @@ enum Reply {
 enum GenInput { Messages(Vec<(String, String)>), Prompt(String) }
 
 enum Work {
-    Transcribe { model: String, audio: Arc<Vec<f32>>, windows: Vec<(usize, usize)>, lang: Option<String>, decode: whisper::Decode },
+    Transcribe { model: String, audio: Arc<Vec<f32>>, windows: Vec<(usize, usize)>, lang: Option<String>, decode: whisper::Decode, clip: bool },
     Align { model: &'static str, audio: Arc<Vec<f32>>, segs: Vec<align::SegIn>, spans: Vec<Vec<(usize, usize)>> },
     Diarize { audio: Arc<Vec<f32>> },
     EmbedSpeakers { audio: Arc<Vec<f32>>, spans: Vec<(usize, usize)> },
@@ -383,7 +383,19 @@ fn parse_work(j: &Value, bin: &[u8]) -> Result<Work, String> {
             let windows = pairs(&j["windows"], "windows", usize::MAX)?;
             if let Some(w) = windows.iter().find(|w| w.0 > a.len()) { return Err(format!("windows: [{}, {}] starts past the audio ({} samples)", w.0, w.1, a.len())); }
             let lang = j["lang"].as_str().filter(|l| *l != "auto").map(str::to_string);
-            Ok(Work::Transcribe { model, windows, lang, decode: decode_opts(&j["decode"])?, audio: a })
+            // "encode": "clip" (one window of at most 25 s): the encoder runs on the clip's own length
+            // (5 s steps) instead of a 30 s window; dictation's latency. Default "window": unchanged bits.
+            let clip = match j["encode"].as_str() {
+                None | Some("window") => false,
+                Some("clip") => {
+                    if windows.len() != 1 { return Err("encode clip: exactly one window".into()); }
+                    let n = windows[0].1.min(a.len()).saturating_sub(windows[0].0);
+                    if whisper::clip_et(n) == whisper::ENC_T { return Err(format!("encode clip: the window is {:.1} s; at most {} s", n as f64 / 16000.0, whisper::CLIP_STEP * whisper::CLIP_BUCKETS / 50)); }
+                    true
+                }
+                Some(e) => return Err(format!("encode {e}: window or clip")),
+            };
+            Ok(Work::Transcribe { model, windows, lang, decode: decode_opts(&j["decode"])?, audio: a, clip })
         }
         "align" => {
             let a = audio();
@@ -491,6 +503,8 @@ impl Loaded {
 /// One request's progress on the device thread.
 struct Req {
     job: String,
+    /// transcribe with `"encode": "clip"`: its one window is encoded on its own length, not 30 s.
+    clip: bool,
     tx: Sender<Reply>,
     cost: Cost,
     /// Parts still to come before `done`.
@@ -771,6 +785,7 @@ impl DeviceState {
         if queued >= self.cfg.max_queue { let _ = tx.send(Reply::Fail(Fail::Busy { retry_after_s: 5, why: format!("{queued} items queued for {model}") })); return; }
         if let Err(f) = self.ensure(&model) { let _ = tx.send(Reply::Fail(f)); return; }
         let mut items = Vec::new();
+        let clip = matches!(work, Work::Transcribe { clip: true, .. });
         let (of, acc_n) = match work {
             Work::Transcribe { audio, windows, lang, decode, .. } => {
                 let n = windows.len();
@@ -796,7 +811,7 @@ impl DeviceState {
             }
         };
         let left = items.len();
-        let r = Req { job, tx, cost: Cost { cpu_s: conn_cpu, gpu_s: 0.0 }, left, of, model: model.clone(), bin: vec![Vec::new(); acc_n], extra: Value::Null };
+        let r = Req { job, clip, tx, cost: Cost { cpu_s: conn_cpu, gpu_s: 0.0 }, left, of, model: model.clone(), bin: vec![Vec::new(); acc_n], extra: Value::Null };
         self.reqs.insert(req, r);
         if left == 0 { self.complete(req); return; }
         self.queues.entry(model).or_default().extend(items);
@@ -953,7 +968,9 @@ impl DeviceState {
                         Some(code) => match m.tokens.lang.get(code) { Some(t) => *t, None => { q.push_front(Item::Window { req, index, window, audio, lang, decode: w.stream.opts.clone() }); let r = req; self.fail_req(r, Fail::Input(format!("language {}", lang_name(&self.reqs, r)))); return Ok(()); } },
                         None => {
                             if w.stream.free_slots() == admit.len() { q.insert(i, Item::Window { req, index, window, audio, lang, decode: w.stream.opts.clone() }); break; }
-                            let (t, c) = m.stream_detect(&mut self.dev, &w.stream, &audio)?;
+                            let clip = self.reqs.get(&req).is_some_and(|r| r.clip);
+                            let head = if clip { &audio[window.0.min(audio.len())..window.1.min(audio.len())] } else { &audio[..] };
+                            let (t, c) = m.stream_detect_clip(&mut self.dev, &w.stream, head, clip)?;
                             detect_cost.push((req, c));
                             t
                         }
@@ -966,7 +983,8 @@ impl DeviceState {
             w.next_tag += 1;
             let pcm = audio[window.0.min(audio.len())..window.1.min(audio.len())].to_vec();
             w.tags.insert(tag, (req, index, window, audio.clone(), lang.clone()));
-            admit.push(whisper::StreamWin { tag, window, pcm, lang: tok });
+            let clip = self.reqs.get(&req).is_some_and(|r| r.clip);
+            admit.push(whisper::StreamWin { tag, window, pcm, lang: tok, clip });
         }
         if !admit.is_empty() { m.stream_admit(&mut self.dev, &mut w.stream, admit)?; }
         let outs = m.stream_step(&mut self.dev, &mut w.stream)?;

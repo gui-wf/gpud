@@ -2,6 +2,8 @@
 // K5d attn_cross: decoder rows against the precomputed encoder K/V of their own window. Row r reads
 // window win[r]; K/V layout [windows, Tk, H, D]. Chunks of CH keys combined in order (attn_split.glsl),
 // so the result of a row is the same whichever rows and windows share the dispatch.
+// win[r] packs the window in its low 16 bits and the window's key count in its high 16 bits
+// (0: all Tk keys, as before). A window encoded from a short clip attends only to its own frames.
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
@@ -29,6 +31,9 @@ uint g_h;
 void main() {
     const uint row = gl_WorkGroupID.x;
     g_h = gl_WorkGroupID.y;
-    g_w = win[row];
-    split_attend(row * p.q_st + g_h * D, p.Tk, p.scale, row * p.o_st + g_h * D, OUT_F32);
+    const uint wv = win[row];
+    g_w = wv & 0xFFFFu;
+    uint nk = wv >> 16;
+    if (nk == 0u || nk > p.Tk) nk = p.Tk;
+    split_attend(row * p.q_st + g_h * D, nk, p.scale, row * p.o_st + g_h * D, OUT_F32);
 }
