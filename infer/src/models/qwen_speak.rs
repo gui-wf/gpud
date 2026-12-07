@@ -154,15 +154,21 @@ pub const BOUND_PAD: usize = 25;
 /// The talker and the codec.
 pub struct Speaker { pub tts: QwenTts, pub codec: Codec }
 
-/// Streaming: a sentence's first chunk is decoded once STREAM_FIRST frames are past it, every later
-/// one STREAM_NEXT frames (a fixed plan, so a request's audio does not depend on timing: a paused
-/// request resumes on the same samples). The codec halves read LM_LEFT and VOC_LEFT frames before a
-/// chunk (qwen_codec::decode_chunk).
-pub const STREAM_FIRST: usize = 4;
-pub const STREAM_NEXT: usize = 16;
+/// Streaming: a sentence's chunk k is decoded once STREAM_PLAN[k] frames are past the one before (the
+/// last entry repeats; a fixed plan, so a request's audio does not depend on timing: a paused request
+/// resumes on the same samples). The codec halves read LM_LEFT and VOC_LEFT frames before a chunk
+/// (qwen_codec::decode_chunk). Why this ladder, from MEASURED warm costs on the 860M: a frame takes
+/// about 60 ms of wall for 80 ms of audio and a chunk about 0.14 s of codec, so a chunk adds lead only
+/// above about 7 frames, and a 16-frame chunk needs about 1.1 s in hand. 4 then 16 (TTFA 0.65 s) left
+/// a 0.5 to 0.6 s underrun after the first chunk on every link; three chunks of 12 build the lead.
+pub const STREAM_PLAN: [usize; 4] = [12, 12, 12, 16];
+pub fn stream_chunk(k: usize) -> usize { STREAM_PLAN[k.min(STREAM_PLAN.len() - 1)] }
+pub const STREAM_MAX: usize = 16;
 /// Lead (seconds of audio handed over ahead of the wall clock since the first) above which the next
 /// sentence prefills between frames, so its first frame follows the last frame of the one before.
-pub const LOOKAHEAD_S: f64 = 0.5;
+/// Above what a 12-frame chunk needs in hand (about 0.86 s): at 0.5 the prefill ran inside the first
+/// chunk's lead and the second chunk came 36 to 68 ms late (MEASURED, two-sentence links).
+pub const LOOKAHEAD_S: f64 = 1.0;
 
 pub fn fade_in(v: &mut [f32]) { let n = FADE.min(v.len()); for (i, x) in v[..n].iter_mut().enumerate() { *x *= i as f32 / FADE as f32; } }
 pub fn fade_out(v: &mut [f32]) { let n = FADE.min(v.len()); let l = v.len(); for i in 0..n { v[l - 1 - i] *= i as f32 / FADE as f32; } }
@@ -177,15 +183,18 @@ impl Speaker {
         let split = dev.caps().has_k1() && std::env::var_os("QWEN_CODEC_SPLIT").is_some();
         let mut codec = Codec::load(dev, codec_blob, &[], slice_ms, split)?;
         let vl = qwen_codec::VOC_LEFT as u32;
-        codec.load_stream(dev, qwen_codec::LM_LEFT as u32, STREAM_NEXT as u32, &[vl + STREAM_FIRST as u32, vl + STREAM_NEXT as u32], slice_ms)?;
+        let mut voc: Vec<u32> = STREAM_PLAN.iter().map(|&n| vl + n as u32).collect();
+        voc.sort_unstable();
+        voc.dedup();
+        codec.load_stream(dev, qwen_codec::LM_LEFT as u32, STREAM_MAX as u32, &voc, slice_ms)?;
         Ok(Speaker { tts, codec })
     }
     pub fn gpu_s(&self) -> f64 { self.tts.gpu_s + self.codec.gpu_s }
     pub fn max_slice_ms(&self) -> f64 { self.tts.max_slice_ms.max(self.codec.max_slice_ms) }
 
     /// Speak sentences one after another, sentence i on seeds[i], streamed: `on_audio(i, samples,
-    /// last, gpu_s)` gets each chunk of sentence i as soon as it is decoded (STREAM_FIRST frames in,
-    /// then every STREAM_NEXT), `last` on the sentence's final chunk (gpu_s: the talker's and codec's
+    /// last, gpu_s)` gets each chunk of sentence i as soon as it is decoded (on the STREAM_PLAN
+    /// ladder), `last` on the sentence's final chunk (gpu_s: the talker's and codec's
     /// GPU seconds so far). The first `skip` samples of sentence 0 are not handed over (a resumed
     /// request). `halt()` is asked after every frame and prefill run: true stops there.
     /// A sentence's 12 ms edge fades are on its first and last chunk.
@@ -215,15 +224,16 @@ impl Speaker {
             let prefill_s = tp.elapsed().as_secs_f64();
             let mut codes: Vec<[u32; GROUPS]> = Vec::new();
             let mut done = 0;
+            let mut chunk_k = 0;
             let mut skip_left = if i == 0 { skip } else { 0 };
             let (mut codec_s, tg) = (0.0, std::time::Instant::now());
             loop {
                 let o = tts.seq_frame(dev, &mut s, p)?;
                 if let Some(c) = o.codes { codes.push(c); }
                 let ended = o.end.is_some();
-                // decode every chunk the plan has ready (at the end, the rest in chunks of at most STREAM_NEXT)
+                // decode every chunk the plan has ready (at the end, the rest in chunks of at most STREAM_MAX)
                 loop {
-                    let want = if done == 0 { STREAM_FIRST } else { STREAM_NEXT };
+                    let want = stream_chunk(chunk_k);
                     let have = codes.len() - done;
                     if !(have > want || (ended && have > 0)) { break; }
                     let to = done + have.min(want);
@@ -236,6 +246,7 @@ impl Speaker {
                     if done == 0 { fade_in(&mut w); }
                     if last { fade_out(&mut w); }
                     done = to;
+                    chunk_k += 1;
                     let k = skip_left.min(w.len());
                     skip_left -= k;
                     let w = w.split_off(k);

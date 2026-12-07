@@ -520,8 +520,11 @@ pub struct Codec { pub weights: Weights, pub progs: Vec<CodecProg>, pub lm: Vec<
 
 /// Streaming chunks (`Codec::decode_chunk`): the transformer reads LM_LEFT frames before a chunk, the
 /// vocoder VOC_LEFT (its receptive field is about 11 frames: the convolutions' taps at each rate).
-pub const LM_LEFT: usize = 72;
-pub const VOC_LEFT: usize = 12;
+/// MEASURED against one 288-frame decode with the full voice context (qwen-codec --stream 4,16,L,V):
+/// worst seam SNR 24.2 dB at LM_LEFT 72, 70.1 dB at 200 (2.67 vs 2.43 GPU s); VOC_LEFT 4 drops a
+/// seam to 14.1 dB, 8 holds. At 260 the LM's first slice overran the 50 ms ceiling.
+pub const LM_LEFT: usize = 200;
+pub const VOC_LEFT: usize = 8;
 
 impl Codec {
     /// `split`: the split GEMM form (needs the matrix units, caps.has_k1()), else f32 FMA.
@@ -547,7 +550,10 @@ impl Codec {
     /// The streaming programs: chunks of up to `max_chunk` frames after up to `lm_left` frames, the
     /// vocoder in buckets `voc`.
     pub fn load_stream(&mut self, dev: &mut Device, lm_left: u32, max_chunk: u32, voc: &[u32], slice_ms: f64) -> Result<(), Error> {
-        self.lm = Self::bucket_progs(dev, &self.weights, &[lm_left + max_chunk], slice_ms, Part::Lm)?;
+        // the transformer over LM_LEFT + a chunk packs to half the budget: at the full budget its first
+        // slice MEASURED 52 and 62 ms (3.3 to 3.9 times its calibration) on 2 of 10 warm requests with
+        // nothing else on the GPU, over the 50 ms ceiling, and the request failed busy mid-stream
+        self.lm = Self::bucket_progs(dev, &self.weights, &[lm_left + max_chunk], slice_ms * 0.5, Part::Lm)?;
         self.voc = Self::bucket_progs(dev, &self.weights, voc, slice_ms, Part::Voc)?;
         Ok(())
     }
