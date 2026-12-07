@@ -20,7 +20,11 @@
       flake-utils,
       ...
     }:
-    flake-utils.lib.eachDefaultSystem (
+    {
+      homeManagerModules.default = import ./nix/hm-module.nix self;
+      homeManagerModules.gpud = self.homeManagerModules.default;
+    }
+    // flake-utils.lib.eachDefaultSystem (
       system:
       let
         pkgs = import nixpkgs { inherit system; };

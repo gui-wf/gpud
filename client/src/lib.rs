@@ -84,11 +84,18 @@ pub enum Fail {
     Cancelled,
     /// The request is malformed or names something the worker does not have; retrying will not help.
     Input(String),
+    /// The worker cannot serve here: no usable device, a refused behaviour battery, a model this
+    /// machine cannot hold or whose source is missing. The message says why; retrying the same
+    /// request on the same machine does not help until that changes.
+    Unavailable(String),
+    /// The worker failed on its side while running valid work (a failed unit). Not the caller's
+    /// input; a retry may succeed.
+    Internal(String),
 }
 
 impl Fail {
     pub fn kind(&self) -> &'static str {
-        match self { Fail::Busy { .. } => "busy", Fail::Paused => "paused", Fail::DeviceLost => "device_lost", Fail::Cancelled => "cancelled", Fail::Input(_) => "input" }
+        match self { Fail::Busy { .. } => "busy", Fail::Paused => "paused", Fail::DeviceLost => "device_lost", Fail::Cancelled => "cancelled", Fail::Input(_) => "input", Fail::Unavailable(_) => "unavailable", Fail::Internal(_) => "internal" }
     }
     pub fn json(&self) -> Value {
         match self {
@@ -97,6 +104,8 @@ impl Fail {
             Fail::DeviceLost => json!({"type": "error", "kind": "device_lost", "message": "the GPU device was lost; the worker restarts, retry by window"}),
             Fail::Cancelled => json!({"type": "error", "kind": "cancelled", "message": "the job was cancelled"}),
             Fail::Input(m) => json!({"type": "error", "kind": "input", "message": m}),
+            Fail::Unavailable(m) => json!({"type": "error", "kind": "unavailable", "message": m}),
+            Fail::Internal(m) => json!({"type": "error", "kind": "internal", "message": m}),
         }
     }
     pub fn from_json(v: &Value) -> Fail {
@@ -106,7 +115,12 @@ impl Fail {
             Some("paused") => Fail::Paused,
             Some("device_lost") => Fail::DeviceLost,
             Some("cancelled") => Fail::Cancelled,
-            _ => Fail::Input(msg),
+            Some("input") => Fail::Input(msg),
+            Some("unavailable") => Fail::Unavailable(msg),
+            Some("internal") => Fail::Internal(msg),
+            // a kind this client does not know is the worker's, not proof of bad input
+            Some(k) => Fail::Internal(format!("{k}: {msg}")),
+            None => Fail::Internal(msg),
         }
     }
 }
@@ -364,9 +378,16 @@ mod tests {
 
     #[test]
     fn fail_frames_round_trip() {
-        for f in [Fail::Busy { retry_after_s: 30, why: "memory".into() }, Fail::Paused, Fail::DeviceLost, Fail::Cancelled, Fail::Input("bad".into())] {
+        for f in [Fail::Busy { retry_after_s: 30, why: "memory".into() }, Fail::Paused, Fail::DeviceLost, Fail::Cancelled, Fail::Input("bad".into()), Fail::Unavailable("no device".into()), Fail::Internal("unit".into())] {
             let back = Fail::from_json(&f.json());
             match (&f, &back) { (Fail::Paused | Fail::DeviceLost | Fail::Cancelled, _) => assert_eq!(f.kind(), back.kind()), _ => assert_eq!(f, back) }
         }
+    }
+
+    #[test]
+    fn unknown_fail_kind_is_not_input() {
+        // a newer worker's kind is its own failure, never the caller's bad input
+        let f = Fail::from_json(&json!({"type": "error", "kind": "overheated", "message": "x"}));
+        assert_eq!(f, Fail::Internal("overheated: x".into()));
     }
 }

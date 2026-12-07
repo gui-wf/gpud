@@ -676,7 +676,7 @@ impl DeviceState {
             let (psi, src) = psi_max(&self.cfg.psi);
             match headroom(need_mb, avail, total, self.cfg.reserve_mb, psi, self.cfg.psi_limit) {
                 Headroom::Fits => break,
-                Headroom::Never => return Err(Fail::Input(format!("{model} needs about {need_mb} MiB; this computer has {total} MiB (reserve {} MiB)", self.cfg.reserve_mb))),
+                Headroom::Never => return Err(Fail::Unavailable(format!("{model} needs about {need_mb} MiB; this computer has {total} MiB (reserve {} MiB)", self.cfg.reserve_mb))),
                 Headroom::Wait => {}
             }
             // evict the least recently used model with no queued or live work
@@ -691,7 +691,7 @@ impl DeviceState {
             Ok(l) => { self.loaded.insert(model.to_string(), l); self.publish(); Ok(()) }
             Err(Error::DeviceLost) => { self.lost = true; Err(Fail::DeviceLost) }
             Err(Error::Memory { needed_mb, free_mb }) => Err(Fail::Busy { retry_after_s: 30, why: format!("{model}: needed {needed_mb} MiB, free {free_mb} MiB") }),
-            Err(e) => Err(Fail::Input(format!("{model}: {e}"))),
+            Err(e) => Err(Fail::Unavailable(format!("{model}: {e}"))),
         }
     }
 
@@ -817,7 +817,7 @@ impl DeviceState {
         }
         if self.cfg.validation {
             let m = self.dev.take_messages();
-            if !m.is_empty() { let _ = r.tx.send(Reply::Fail(Fail::Input(format!("{} validation messages: {}", m.len(), m.join(" | "))))); return; }
+            if !m.is_empty() { let _ = r.tx.send(Reply::Fail(Fail::Internal(format!("{} validation messages: {}", m.len(), m.join(" | "))))); return; }
         }
         let _ = r.tx.send(Reply::Done(done, bin));
     }
@@ -927,7 +927,7 @@ impl DeviceState {
                 Ok(s) => self.wrun = Some(WhisperRun { stream: s, tags: HashMap::new(), next_tag: 0, lang: HashMap::new() }),
                 Err(e) => {
                     let reqs: Vec<u64> = self.queues[WHISPER].iter().filter(|i| matches!(i, Item::Window { decode, .. } if *decode == o)).map(Item::req).collect();
-                    for r in reqs { self.fail_req(r, Fail::Input(e.to_string())); }
+                    for r in reqs { self.fail_req(r, Fail::Internal(e.to_string())); }
                     return Ok(());
                 }
             }
@@ -1183,7 +1183,7 @@ fn lang_name(reqs: &HashMap<u64, Req>, r: u64) -> String { reqs.get(&r).map(|x| 
 fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>, conns: Arc<AtomicUsize>, last_conn: Arc<AtomicU64>, t0: Instant) -> i32 {
     let mut dev = match Device::open(DeviceOptions { validation: cfg.validation, cache_dir: cfg.cache_dir.clone() }) {
         Ok(d) => d,
-        Err(e) => { eprintln!("spirivia-gpud: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx); }
+        Err(e) => { eprintln!("spirivia-gpud: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &conns, &last_conn, t0, cfg.exit_s); }
     };
     // graft 3: the behaviour battery; a changed probe under an unchanged Backend refuses to serve
     {
@@ -1195,12 +1195,12 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
         Ok(rep) => {
             let gate = cfg.probe_dir.as_ref().map(|d| probe::gate(d, &rep));
             match gate {
-                Some(Err(e)) => { eprintln!("spirivia-gpud: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx); }
+                Some(Err(e)) => { eprintln!("spirivia-gpud: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &conns, &last_conn, t0, cfg.exit_s); }
                 Some(Ok(g)) => { eprintln!("spirivia-gpud: probe {:?} ({})", g, rep.backend.stamp()); shared.lock().unwrap().probe = Some(rep.backend.stamp()); }
                 None => { shared.lock().unwrap().probe = Some(rep.backend.stamp()); }
             }
         }
-        Err(e) => { eprintln!("spirivia-gpud: probe: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx); }
+        Err(e) => { eprintln!("spirivia-gpud: probe: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &conns, &last_conn, t0, cfg.exit_s); }
     }
     let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new(), lm_run: None };
     st.publish();
@@ -1234,7 +1234,7 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
                 // a unit failed: every request with work in that unit's model is told; the device stays
                 eprintln!("spirivia-gpud: {e}");
                 let reqs: Vec<u64> = st.reqs.keys().copied().collect();
-                for r in reqs { st.fail_req(r, Fail::Input(e.to_string())); }
+                for r in reqs { st.fail_req(r, Fail::Internal(e.to_string())); }
                 true
             }
         };
@@ -1262,12 +1262,23 @@ fn lost(st: &mut DeviceState) -> i32 {
     75
 }
 
-/// No device (or a refused probe): answer every request with the reason until the clients go away.
-fn serve_refusal(rx: &Receiver<Msg>) -> i32 {
-    while let Ok(m) = rx.recv_timeout(Duration::from_secs(5)) {
-        if let Msg::Work { tx, .. } = m { let _ = tx.send(Reply::Fail(Fail::Input("the worker refuses to serve (see its log)".into()))); }
+/// No usable device (or a refused behaviour battery): stay up and answer every work request
+/// `unavailable` with the reason, at once, and exit 0 like the serving path once nobody has
+/// connected for `exit_s`. Exiting non-zero here made systemd restart the worker every few seconds
+/// on a machine without a GPU; exit 0 leaves the restart to the next connection.
+fn serve_refusal(rx: &Receiver<Msg>, shared: &Arc<Mutex<Shared>>, conns: &AtomicUsize, last_conn: &AtomicU64, t0: Instant, exit_s: u64) -> i32 {
+    let why = shared.lock().unwrap_or_else(|p| p.into_inner()).refused.clone().unwrap_or_default();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(Msg::Work { tx, .. }) => { let _ = tx.send(Reply::Fail(Fail::Unavailable(format!("the worker cannot serve on this machine: {why}")))); }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                let since = t0.elapsed().as_secs().saturating_sub(last_conn.load(Ordering::Relaxed));
+                if conns.load(Ordering::Relaxed) == 0 && since >= exit_s { return 0; }
+            }
+            Err(RecvTimeoutError::Disconnected) => return 0,
+        }
     }
-    3
 }
 
 // -------------------------------------------------------------------------------------- connections
