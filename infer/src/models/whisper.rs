@@ -93,7 +93,7 @@ impl DecKernel {
 }
 
 /// Decode options (whisperx `TranscriptionOptions`, the subset its batched pipeline passes on).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Decode {
     pub beam_size: usize,
     pub patience: f32,
@@ -108,6 +108,23 @@ pub struct Decode {
     pub best_of: usize,
     pub compression_ratio_threshold: Option<f32>,
     pub log_prob_threshold: Option<f32>,
+    /// faster-whisper's `initial_prompt` as tokens: `<|startofprev|>` then the text's last
+    /// PROMPT_MAX_TOKENS tokens (`Tokens::prompt`), put before every window's SOT. Empty: none.
+    pub prompt: Vec<u32>,
+}
+
+/// The derived Debug of the options as they were before `prompt` existed, with `prompt` only when
+/// there is one: the fingerprint (so `Backend`) of a request without a prompt is unchanged.
+impl std::fmt::Debug for Decode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Decode");
+        d.field("beam_size", &self.beam_size).field("patience", &self.patience).field("length_penalty", &self.length_penalty)
+            .field("max_length", &self.max_length).field("suppress_blank", &self.suppress_blank).field("suppress_tokens", &self.suppress_tokens)
+            .field("fallback", &self.fallback).field("temperatures", &self.temperatures).field("best_of", &self.best_of)
+            .field("compression_ratio_threshold", &self.compression_ratio_threshold).field("log_prob_threshold", &self.log_prob_threshold);
+        if !self.prompt.is_empty() { d.field("prompt", &self.prompt); }
+        d.finish()
+    }
 }
 
 impl Decode {
@@ -115,13 +132,22 @@ impl Decode {
         Decode {
             beam_size: 5, patience: 1.0, length_penalty: 1.0, max_length: 448, suppress_blank: true, suppress_tokens: vec![-1],
             fallback: false, temperatures: vec![0.0, 0.2, 0.4, 0.6, 0.8, 1.0], best_of: 5,
-            compression_ratio_threshold: Some(2.4), log_prob_threshold: Some(-1.0),
+            compression_ratio_threshold: Some(2.4), log_prob_threshold: Some(-1.0), prompt: Vec::new(),
         }
     }
     pub fn with_fallback() -> Decode { Decode { fallback: true, ..Decode::whisperx_default() } }
     /// Everything that decides the tokens, for `Backend`.
     pub fn fingerprint(&self) -> String { format!("{self:?}") }
+    /// The prompt rows of a window in language `lang`: the previous text, then SOT, language, task.
+    pub fn window_prompt(&self, lang: u32) -> Vec<u32> {
+        let mut p = self.prompt.clone();
+        p.extend([SOT, lang, TRANSCRIBE, NO_TIMESTAMPS]);
+        p
+    }
 }
+
+/// faster-whisper keeps the last `max_length // 2 - 1` tokens of the previous text.
+pub const PROMPT_MAX_TOKENS: usize = 223;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang { Token(u32), Auto }
@@ -273,7 +299,7 @@ impl Weights {
 // --------------------------------------------------------------------------------------- tokenizer
 
 /// Byte-level BPE detokeniser (GPT-2 byte map), from the snapshot's vocab.json.
-pub struct Tokens { bytes: Vec<Vec<u8>>, pub lang: HashMap<String, u32> }
+pub struct Tokens { bytes: Vec<Vec<u8>>, pub lang: HashMap<String, u32>, enc: Option<tokenizers::Tokenizer>, sot_prev: Option<u32> }
 
 impl Tokens {
     pub fn load(model_dir: &Path) -> Result<Tokens, Error> {
@@ -297,12 +323,26 @@ impl Tokens {
             if (LANG0..LANG0 + N_LANGS).contains(&id) { lang.insert(s.trim_start_matches("<|").trim_end_matches("|>").to_string(), id); }
         }
         if lang.len() != N_LANGS as usize { return Err(Error::Input(format!("{} language tokens, expected {N_LANGS}", lang.len()))); }
-        Ok(Tokens { bytes, lang })
+        let sot_prev = added.get("<|startofprev|>").and_then(serde_json::Value::as_u64).map(|t| t as u32);
+        // the encoder (for prompts only): a snapshot without tokenizer.json transcribes, without prompts
+        let enc = tokenizers::Tokenizer::from_file(model_dir.join("tokenizer.json")).ok();
+        Ok(Tokens { bytes, lang, enc, sot_prev })
     }
     /// The text of the tokens below EOT (whisperx: `[t for t in tk if t < eot]`, HF ByteLevel decode).
     pub fn text(&self, toks: &[u32]) -> String {
         let b: Vec<u8> = toks.iter().filter(|&&t| t < EOT).flat_map(|&t| self.bytes[t as usize].iter().copied()).collect();
         String::from_utf8_lossy(&b).into_owned()
+    }
+    /// faster-whisper's `initial_prompt` tokens: `<|startofprev|>`, then the last PROMPT_MAX_TOKENS
+    /// of `" " + text.strip()` encoded without special tokens. An empty text is no prompt.
+    pub fn prompt(&self, text: &str) -> Result<Vec<u32>, Error> {
+        let t = text.trim();
+        if t.is_empty() { return Ok(Vec::new()); }
+        let (Some(enc), Some(prev)) = (&self.enc, self.sot_prev) else { return Err(Error::Input("prompt: this whisper snapshot has no tokenizer.json or <|startofprev|>".into())) };
+        let ids = enc.encode(format!(" {t}"), false).map_err(|e| Error::Input(format!("prompt: {e}")))?.get_ids().to_vec();
+        let mut p = vec![prev];
+        p.extend_from_slice(&ids[ids.len().saturating_sub(PROMPT_MAX_TOKENS)..]);
+        Ok(p)
     }
     pub fn lang_code(&self, id: u32) -> Option<&str> { self.lang.iter().find(|(_, v)| **v == id).map(|(k, _)| k.as_str()) }
 }
@@ -1130,7 +1170,7 @@ impl Whisper {
                 self.detect_language(dev)?
             }
         };
-        let prompt = [SOT, lang_id, TRANSCRIBE, NO_TIMESTAMPS];
+        let prompt = opts.window_prompt(lang_id);
         for (bi, chunk) in windows.chunks(MAX_WINDOWS).enumerate() {
             let c0 = cpu_now();
             let g0 = self.gpu_s;
@@ -1195,7 +1235,9 @@ impl Whisper {
     pub fn stream(&self, opts: &Decode) -> Result<Stream, Error> {
         if opts.beam_size * MAX_WINDOWS > RMAX as usize { return Err(Error::Input(format!("beam {} x {MAX_WINDOWS} windows > {RMAX} rows", opts.beam_size))); }
         if opts.fallback && opts.best_of > opts.beam_size { return Err(Error::Input(format!("best_of {} > beam {}: a window's fallback samples in its own beam slots", opts.best_of, opts.beam_size))); }
-        BeamLimits::new(opts, 4)?;
+        let plen = opts.prompt.len() + 4;
+        let lim = BeamLimits::new(opts, plen)?;
+        if opts.prompt.len() > PROMPT_MAX_TOKENS + 1 || plen + lim.max_len > CTX + 1 { return Err(Error::Input(format!("prompt of {} tokens: at most {}", opts.prompt.len(), PROMPT_MAX_TOKENS + 1))); }
         Ok(Stream { opts: opts.clone(), sup: self.suppress(opts), live: (0..MAX_WINDOWS).map(|_| None).collect() })
     }
 
@@ -1231,7 +1273,8 @@ impl Whisper {
             let n = (j - i) as f64;
             let cost = Cost { cpu_s: (cpu_now() - c0) / n, gpu_s: (self.gpu_s - g0) / n };
             for (slot, w) in &placed[i..j] {
-                s.live[*slot] = Some(Live { tag: w.tag, window: w.window, prompt: [SOT, w.lang, TRANSCRIBE, NO_TIMESTAMPS], st: WinState::new(*slot, s.opts.beam_size, 4), cands: Vec::new(), step: 0, fresh: true, cost: cost.clone(), steps: 0 });
+                let prompt = s.opts.window_prompt(w.lang);
+                s.live[*slot] = Some(Live { tag: w.tag, window: w.window, st: WinState::new(*slot, s.opts.beam_size, prompt.len()), prompt, pre: 0, cands: Vec::new(), step: 0, fresh: true, cost: cost.clone(), steps: 0 });
             }
             i = j;
         }
@@ -1244,7 +1287,7 @@ impl Whisper {
     pub fn stream_step(&mut self, dev: &mut Device, s: &mut Stream) -> Result<Vec<(u64, WindowOut)>, Error> {
         let opts = s.opts.clone();
         let beam = opts.beam_size;
-        let lim = BeamLimits::new(&opts, 4)?;
+        let lim = BeamLimits::new(&opts, opts.prompt.len() + 4)?;
         let (c0, g0) = (cpu_now(), self.gpu_s);
         let mut finished = Vec::new();
         for w in 0..MAX_WINDOWS {
@@ -1256,10 +1299,18 @@ impl Whisper {
         let mut rows = Vec::new();
         let mut owner: Vec<(usize, Option<usize>)> = Vec::new();
         let mut weight = [0usize; MAX_WINDOWS];
+        // the beams' rows first; prompts take what is left of RMAX (whisperx's 4-row prompts always fit)
+        let beam_rows: usize = s.live.iter().flatten().filter(|l| !l.fresh && !l.st.done).map(|l| l.st.beams.len()).sum();
+        let mut room = (RMAX as usize).saturating_sub(beam_rows);
+        let mut ran_last = [false; MAX_WINDOWS];
         for w in 0..MAX_WINDOWS {
             let Some(l) = s.live[w].as_mut() else { continue };
             if l.fresh {
-                for r in prompt_rows(w, beam, &l.prompt, &opts) { rows.push(r); owner.push((w, None)); weight[w] += 1; }
+                let k = (l.prompt.len() - l.pre).min(room);
+                room -= k;
+                for r in prompt_rows(w, beam, &l.prompt, &opts).into_iter().skip(l.pre).take(k) { rows.push(r); owner.push((w, None)); weight[w] += 1; }
+                l.pre += k;
+                ran_last[w] = k > 0 && l.pre == l.prompt.len();
             } else if !l.st.done {
                 l.step += 1;
                 for (b, r) in l.st.rows(w, beam).into_iter().enumerate() { rows.push(r); owner.push((w, Some(b))); weight[w] += 1; }
@@ -1276,12 +1327,13 @@ impl Whisper {
                 match ob {
                     Some(b) => { let st = &l.st; st.expand(&mut l.cands, &o, i, b); }
                     // the prompt's last row gives the window's first candidates (not expanded)
-                    None if i + 1 == owner.len() || owner[i + 1].0 != w => { l.cands = first_cands(&o, i); }
+                    None if ran_last[w] && (i + 1 == owner.len() || owner[i + 1].0 != w) => { l.cands = first_cands(&o, i); }
                     None => {}
                 }
             }
-            for l in s.live.iter_mut().flatten() {
-                if l.fresh { l.fresh = false; } else if !l.st.done { sort_cands(&mut l.cands, beam); }
+            for (w, l) in s.live.iter_mut().enumerate() {
+                let Some(l) = l else { continue };
+                if l.fresh { if ran_last[w] { l.fresh = false; } } else if !l.st.done { sort_cands(&mut l.cands, beam); }
             }
         }
         let (cpu, gpu) = (cpu_now() - c0, self.gpu_s - g0);
@@ -1346,7 +1398,9 @@ impl Whisper {
 /// `clip`: encode this window on its own length (`clip_et`), not padded to 30 s; it is encoded alone.
 pub struct StreamWin { pub tag: u64, pub window: (usize, usize), pub pcm: Vec<f32>, pub lang: u32, pub clip: bool }
 
-struct Live { tag: u64, window: (usize, usize), prompt: [u32; 4], st: WinState, cands: Vec<Cand>, step: usize, fresh: bool, cost: Cost, steps: usize }
+/// `prompt`: the window's prompt rows; `pre` of them have run (a long prompt runs over several steps,
+/// in the rows the beams leave free; rows are batch-invariant, so how it is split decides no bit).
+struct Live { tag: u64, window: (usize, usize), prompt: Vec<u32>, pre: usize, st: WinState, cands: Vec<Cand>, step: usize, fresh: bool, cost: Cost, steps: usize }
 
 /// Continuous decoder batching: up to MAX_WINDOWS windows decode side by side, each in its own cross
 /// slot (and its beam's self-KV slots); a window joins at a step boundary as soon as a slot is free
@@ -1404,5 +1458,28 @@ mod tests {
     fn philox_known_answer() {
         // Random123 kat_vectors: philox4x32_10, ctr = key = 0
         assert_eq!(philox([0; 4], [0; 2]), [0x6627e8d5, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8]);
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_without_prompt_is_the_one_before_prompt_existed() {
+        // the derived Debug of Decode at 9d8ba36 (before `prompt`): Backend's decode input
+        assert_eq!(Decode::whisperx_default().fingerprint(), "Decode { beam_size: 5, patience: 1.0, length_penalty: 1.0, max_length: 448, suppress_blank: true, suppress_tokens: [-1], fallback: false, temperatures: [0.0, 0.2, 0.4, 0.6, 0.8, 1.0], best_of: 5, compression_ratio_threshold: Some(2.4), log_prob_threshold: Some(-1.0) }");
+        assert_eq!(Decode::with_fallback().fingerprint(), Decode::whisperx_default().fingerprint().replace("fallback: false", "fallback: true"));
+    }
+
+    #[test]
+    fn a_prompt_changes_the_fingerprint_and_the_rows() {
+        let d = Decode::whisperx_default();
+        let p = Decode { prompt: vec![50362, 1000, 2000], ..d.clone() };
+        let q = Decode { prompt: vec![50362, 1000, 2001], ..d.clone() };
+        assert_ne!(p.fingerprint(), d.fingerprint());
+        assert_ne!(p.fingerprint(), q.fingerprint());
+        assert_eq!(d.window_prompt(50259), vec![SOT, 50259, TRANSCRIBE, NO_TIMESTAMPS]);
+        assert_eq!(p.window_prompt(50259), vec![50362, 1000, 2000, SOT, 50259, TRANSCRIBE, NO_TIMESTAMPS]);
     }
 }

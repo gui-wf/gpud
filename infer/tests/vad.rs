@@ -359,7 +359,8 @@ fn t5_t6_worker_vad() {
         let w = Worker::start(&dir);
         let mut c = spirivia_infer::client::Client::connect(&w.sock).unwrap();
         for k in 0..2 {
-            let (wins, backend, cpu, gpu) = c.vad(&audio).unwrap();
+            let v = c.vad(&audio, "", &Default::default()).unwrap();
+            let (wins, backend, cpu, gpu) = (v.windows, v.backend, v.cost.cpu_s, v.cost.gpu_s);
             assert_eq!(wins, want, "round {round} request {k}: windows");
             assert!(!backend.is_empty() && gpu > 0.0 && cpu > 0.0, "round {round}: backend {backend:?} cost {cpu} {gpu}");
             eprintln!("round {round} request {k}: {} windows, backend {backend}, cpu {cpu:.3} s gpu {gpu:.3} s", wins.len());

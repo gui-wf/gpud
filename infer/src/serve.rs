@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use spirivia_infer_client::{Cost, Fail, PROTOCOL, MAX_FRAME, default_socket, f32_bytes, f32s, read_frame, write_frame};
-use spirivia_infer_client::{GenerateRequest, Generated};
+use spirivia_infer_client::{GenerateRequest, Generated, Meta, PROMPT_MAX_BYTES};
 pub const WHISPER: &str = "whisper-large-v3-turbo";
 pub const PARAKEET: &str = "parakeet-tdt-0.6b-v3";
 pub const W2V: &str = "wav2vec2-xlsr-53-pt";
@@ -58,6 +58,10 @@ pub const GRANITE_LM: &str = "granite-4.2-3b";
 const MAX_GEN: usize = spirivia_infer_client::GENERATE_MAX_TOKENS as usize;
 /// whisperx's VAD: the pyannote segmentation model (whisperx/assets/pytorch_model.bin) plus its cut.
 pub const VAD: &str = "pyannote-segmentation-vad";
+/// The ops a client may send (the hello's `capabilities.ops`).
+pub const OPS: [&str; 14] = ["transcribe", "align", "diarize", "embed_speakers", "embed_text", "vad", "generate", "warm", "status", "identity", "cancel", "pause", "resume", "hello"];
+/// The optional request fields this worker reads (the hello's `capabilities.fields`).
+pub const FIELDS: [&str; 6] = ["class", "deadline_s", "guest", "prompt", "encode", "schema"];
 /// Frames larger than this are refused (an hour of audio is 230 MB).
 /// Pause before a request whose run met the slice ceiling is retried.
 const SLICE_RETRY_S: u64 = 2;
@@ -318,18 +322,22 @@ enum Reply {
 enum GenInput { Messages(Vec<(String, String)>), Prompt(String) }
 
 enum Work {
-    Transcribe { model: String, audio: Arc<Vec<f32>>, windows: Vec<(usize, usize)>, lang: Option<String>, decode: whisper::Decode, clip: bool },
+    /// `prompt`: faster-whisper's initial_prompt, tokenized on the device thread (the tokenizer is the
+    /// loaded model's) into `decode.prompt`.
+    Transcribe { model: String, audio: Arc<Vec<f32>>, windows: Vec<(usize, usize)>, lang: Option<String>, decode: whisper::Decode, clip: bool, prompt: Option<String> },
     Align { model: &'static str, audio: Arc<Vec<f32>>, segs: Vec<align::SegIn>, spans: Vec<Vec<(usize, usize)>> },
     Diarize { audio: Arc<Vec<f32>> },
     EmbedSpeakers { audio: Arc<Vec<f32>>, spans: Vec<(usize, usize)> },
     EmbedText { texts: Vec<String> },
     Vad { audio: Arc<Vec<f32>> },
     Generate { input: GenInput, max_new: usize, sampling: granite_lm::Sampling },
+    /// Load the model now; answered once it is resident (no work, no bits).
+    Warm { model: String },
 }
 
 impl Work {
     fn model(&self) -> &str {
-        match self { Work::Transcribe { model, .. } => model, Work::Align { model, .. } => model, Work::Diarize { .. } => NEMOTRON, Work::EmbedSpeakers { .. } => RESNET, Work::EmbedText { .. } => GRANITE, Work::Vad { .. } => VAD, Work::Generate { .. } => GRANITE_LM }
+        match self { Work::Transcribe { model, .. } => model, Work::Align { model, .. } => model, Work::Diarize { .. } => NEMOTRON, Work::EmbedSpeakers { .. } => RESNET, Work::EmbedText { .. } => GRANITE, Work::Vad { .. } => VAD, Work::Generate { .. } => GRANITE_LM, Work::Warm { model } => model }
     }
 }
 
@@ -395,7 +403,14 @@ fn parse_work(j: &Value, bin: &[u8]) -> Result<Work, String> {
                 }
                 Some(e) => return Err(format!("encode {e}: window or clip")),
             };
-            Ok(Work::Transcribe { model, windows, lang, decode: decode_opts(&j["decode"])?, audio: a, clip })
+            let prompt = match &j["prompt"] {
+                Value::Null => None,
+                Value::String(p) if p.len() > PROMPT_MAX_BYTES => return Err(format!("prompt: at most {PROMPT_MAX_BYTES} bytes")),
+                Value::String(_) if model != WHISPER => return Err(format!("prompt: {WHISPER} only, not {model}")),
+                Value::String(p) => Some(p.clone()),
+                v => return Err(format!("prompt {v}: a string")),
+            };
+            Ok(Work::Transcribe { model, windows, lang, decode: decode_opts(&j["decode"])?, audio: a, clip, prompt })
         }
         "align" => {
             let a = audio();
@@ -412,6 +427,12 @@ fn parse_work(j: &Value, bin: &[u8]) -> Result<Work, String> {
         }
         "diarize" => Ok(Work::Diarize { audio: audio() }),
         "vad" => Ok(Work::Vad { audio: audio() }),
+        "warm" => {
+            if !bin.is_empty() { return Err("warm: no binary part".into()); }
+            let model = j["model"].as_str().ok_or("warm: model")?;
+            if !MODELS.contains(&model) { return Err(format!("warm: unknown model {model}")); }
+            Ok(Work::Warm { model: model.to_string() })
+        }
         "embed_speakers" => { let a = audio(); let spans = pairs(&j["spans"], "spans", a.len())?; Ok(Work::EmbedSpeakers { audio: a, spans }) }
         "embed_text" => Ok(Work::EmbedText { texts: j["texts"].as_array().ok_or("texts: a list of strings")?.iter().map(|t| t.as_str().map(str::to_string).ok_or("texts: strings")).collect::<Result<_, _>>()? }),
         "generate" => {
@@ -452,7 +473,7 @@ struct Shared {
 }
 
 enum Msg {
-    Work { req: u64, job: String, work: Work, tx: Sender<Reply>, conn_cpu: f64 },
+    Work { req: u64, job: String, meta: Meta, work: Work, tx: Sender<Reply>, conn_cpu: f64 },
     Cancel { job: String },
     Pause { job: String },
     Resume { job: String },
@@ -503,6 +524,10 @@ impl Loaded {
 /// One request's progress on the device thread.
 struct Req {
     job: String,
+    /// class, deadline and guest as the request gave them. Read by nothing yet: scheduling by class
+    /// and answering busy only past the deadline are U6 (gpud-review.md); U3 only carries them.
+    #[allow(dead_code)]
+    meta: Meta,
     /// transcribe with `"encode": "clip"`: its one window is encoded on its own length, not 30 s.
     clip: bool,
     tx: Sender<Reply>,
@@ -778,12 +803,17 @@ impl DeviceState {
         b.max(1)
     }
 
-    fn accept(&mut self, req: u64, job: String, work: Work, tx: Sender<Reply>, conn_cpu: f64) {
+    fn accept(&mut self, req: u64, job: String, meta: Meta, work: Work, tx: Sender<Reply>, conn_cpu: f64) {
         if self.paused.contains(&job) { let _ = tx.send(Reply::Fail(Fail::Paused)); return; }
         let model = work.model().to_string();
         let queued = self.queues.get(&model).map(VecDeque::len).unwrap_or(0);
         if queued >= self.cfg.max_queue { let _ = tx.send(Reply::Fail(Fail::Busy { retry_after_s: 5, why: format!("{queued} items queued for {model}") })); return; }
         if let Err(f) = self.ensure(&model) { let _ = tx.send(Reply::Fail(f)); return; }
+        let mut work = work;
+        if let Work::Transcribe { prompt: Some(p), decode, .. } = &mut work {
+            let Some(Loaded::Whisper(m)) = self.loaded.get(WHISPER) else { unreachable!("parse: prompt is whisper's only") };
+            match m.tokens.prompt(p) { Ok(t) => decode.prompt = t, Err(e) => { let _ = tx.send(Reply::Fail(Fail::Input(e.to_string()))); return; } }
+        }
         let mut items = Vec::new();
         let clip = matches!(work, Work::Transcribe { clip: true, .. });
         let (of, acc_n) = match work {
@@ -801,6 +831,7 @@ impl DeviceState {
             }
             Work::EmbedText { texts } => { items.push(Item::Texts { req, texts }); (0, 0) }
             Work::Generate { input, max_new, sampling } => { items.push(Item::Gen { req, input, max_new, sampling }); (0, 0) }
+            Work::Warm { .. } => (0, 0),
             Work::Vad { audio } => {
                 let total = pyannote::Vad::total_chunks(audio.len());
                 let per = match self.loaded.get(VAD) { Some(Loaded::Vad(m)) => m.batch() as u64, _ => pyannote::BATCH as u64 };
@@ -811,7 +842,7 @@ impl DeviceState {
             }
         };
         let left = items.len();
-        let r = Req { job, clip, tx, cost: Cost { cpu_s: conn_cpu, gpu_s: 0.0 }, left, of, model: model.clone(), bin: vec![Vec::new(); acc_n], extra: Value::Null };
+        let r = Req { job, meta, clip, tx, cost: Cost { cpu_s: conn_cpu, gpu_s: 0.0 }, left, of, model: model.clone(), bin: vec![Vec::new(); acc_n], extra: Value::Null };
         self.reqs.insert(req, r);
         if left == 0 { self.complete(req); return; }
         self.queues.entry(model).or_default().extend(items);
@@ -862,7 +893,7 @@ impl DeviceState {
 
     fn control(&mut self, m: Msg) {
         match m {
-            Msg::Work { req, job, work, tx, conn_cpu } => self.accept(req, job, work, tx, conn_cpu),
+            Msg::Work { req, job, meta, work, tx, conn_cpu } => self.accept(req, job, meta, work, tx, conn_cpu),
             Msg::Cancel { job } => {
                 let reqs: Vec<u64> = self.reqs.iter().filter(|(_, r)| r.job == job).map(|(k, _)| *k).collect();
                 for r in reqs { self.fail_req(r, Fail::Cancelled); }
@@ -1309,7 +1340,8 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
         write_frame(&mut s, &json!({"type": "error", "kind": "input", "message": format!("protocol version {PROTOCOL} required")}), &[])?;
         return Ok(());
     }
-    write_frame(&mut s, &json!({"type": "hello", "version": PROTOCOL, "pid": std::process::id()}), &[])?;
+    let models = shared.lock().unwrap().models.clone();
+    write_frame(&mut s, &json!({"type": "hello", "version": PROTOCOL, "pid": std::process::id(), "capabilities": capabilities(&models)}), &[])?;
     loop {
         let (j, bin) = match read_frame(&mut s) { Ok(x) => x, Err(_) => return Ok(()) };
         let c0 = thread_cpu();
@@ -1340,12 +1372,13 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
                 write_frame(&mut s, &json!({"type": "ok"}), &[])?;
             }
             _ => {
-                let work = match parse_work(&j, &bin) { Ok(w) => w, Err(e) => { write_frame(&mut s, &Fail::Input(e).json(), &[])?; continue; } };
+                let parsed = Meta::from_request(&j).and_then(|m| parse_work(&j, &bin).map(|w| (m, w)));
+                let (meta, work) = match parsed { Ok(x) => x, Err(e) => { write_frame(&mut s, &Fail::Input(e).json(), &[])?; continue; } };
                 drop(bin);
                 let req = REQ.fetch_add(1, Ordering::Relaxed);
                 let (rtx, rrx) = channel();
                 let conn_cpu = thread_cpu() - c0;
-                if tx.send(Msg::Work { req, job, work, tx: rtx, conn_cpu }).is_err() { write_frame(&mut s, &Fail::DeviceLost.json(), &[])?; return Ok(()); }
+                if tx.send(Msg::Work { req, job, meta, work, tx: rtx, conn_cpu }).is_err() { write_frame(&mut s, &Fail::DeviceLost.json(), &[])?; return Ok(()); }
                 loop {
                     let r = match rrx.recv() { Ok(r) => r, Err(_) => { let _ = write_frame(&mut s, &Fail::DeviceLost.json(), &[]); return Ok(()); } };
                     let ok = match r {
@@ -1375,6 +1408,11 @@ pub fn runnable(m: &ModelPaths, caps: &crate::caps::Caps) -> Vec<String> {
         .filter(|model| *model != GRANITE_LM || granite_lm::runs_on(caps))
         .map(str::to_string)
         .collect()
+}
+
+/// The hello's `capabilities`: what a guest may ask of this worker without a protocol bump.
+fn capabilities(models: &[String]) -> Value {
+    json!({"ops": OPS, "models": models, "classes": ["interactive", "batch"], "fields": FIELDS})
 }
 
 /// The opened device as clients see it: `class` is `cpu` for a CPU Vulkan device, else `gpu`.
@@ -1524,6 +1562,37 @@ mod generate_request {
         let w = parse(json!({"op": "generate", "model": GRANITE_LM, "messages": [{"role": "user", "content": "hi"}], "stop": "END"})).unwrap();
         let Work::Generate { input: GenInput::Messages(m), max_new, sampling } = w else { panic!("not a chat request") };
         assert_eq!((m.len(), max_new, sampling.temperature, sampling.stop), (1, 256, 0.0, vec!["END".to_string()]));
+    }
+
+    #[test]
+    fn transcribe_prompt_and_encode_fields() {
+        let base = json!({"op": "transcribe", "windows": [[0, 16000]]});
+        let with = |k: &str, v: Value| { let mut j = base.clone(); j[k] = v; parse(j) };
+        match parse(base.clone()).unwrap() { Work::Transcribe { prompt, decode, clip, .. } => { assert_eq!((prompt, clip), (None, false)); assert_eq!(decode, whisper::Decode::whisperx_default()); } _ => panic!() }
+        match with("prompt", json!("Spirivia, gpud")).unwrap() { Work::Transcribe { prompt, decode, .. } => { assert_eq!(prompt.as_deref(), Some("Spirivia, gpud")); assert!(decode.prompt.is_empty(), "tokenized on the device thread"); } _ => panic!() }
+        assert!(with("prompt", json!(7)).is_err(), "a prompt is a string");
+        assert!(with("prompt", json!("x".repeat(PROMPT_MAX_BYTES + 1))).is_err(), "bounded");
+        let mut pk = base.clone(); pk["model"] = json!(PARAKEET); pk["prompt"] = json!("x");
+        assert!(parse(pk).is_err(), "parakeet takes no prompt");
+        assert!(matches!(with("encode", json!("clip")).unwrap(), Work::Transcribe { clip: true, .. }));
+    }
+
+    #[test]
+    fn warm_names_a_known_model() {
+        assert!(matches!(parse(json!({"op": "warm", "model": WHISPER})).unwrap(), Work::Warm { model } if model == WHISPER));
+        assert!(parse(json!({"op": "warm"})).is_err(), "model is required");
+        assert!(parse(json!({"op": "warm", "model": "whisper-tiny"})).is_err(), "unknown model");
+        assert!(parse_work(&json!({"op": "warm", "model": VAD}), &[0, 0, 0, 0]).is_err(), "no audio");
+    }
+
+    #[test]
+    fn hello_capabilities_parse_as_the_client_reads_them() {
+        let c: spirivia_infer_client::Capabilities = serde_json::from_value(capabilities(&[WHISPER.to_string()])).unwrap();
+        assert_eq!((c.models, c.classes), (vec![WHISPER.to_string()], vec!["interactive".to_string(), "batch".to_string()]));
+        for f in ["class", "deadline_s", "guest", "prompt"] { assert!(c.fields.iter().any(|x| x == f), "{f}"); }
+        assert!(c.ops.iter().any(|o| o == "warm"));
+        // every op the parser takes is listed
+        for op in ["transcribe", "align", "diarize", "embed_speakers", "embed_text", "vad", "generate", "warm"] { assert!(OPS.contains(&op), "{op}"); }
     }
 
     #[test]

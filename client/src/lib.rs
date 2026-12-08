@@ -36,6 +36,13 @@ pub fn write_frame(w: &mut impl Write, j: &Value, bin: &[u8]) -> std::io::Result
 }
 
 pub fn read_frame(r: &mut impl Read) -> std::io::Result<(Value, Vec<u8>)> {
+    let (js, bin) = read_frame_raw(r)?;
+    let j = serde_json::from_slice(&js).map_err(std::io::Error::other)?;
+    Ok((j, bin))
+}
+
+/// `read_frame` with the JSON part as its bytes, unparsed.
+pub fn read_frame_raw(r: &mut impl Read) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
     let mut head = [0u8; 8];
     r.read_exact(&mut head)?;
     let jl = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
@@ -45,8 +52,7 @@ pub fn read_frame(r: &mut impl Read) -> std::io::Result<(Value, Vec<u8>)> {
     r.read_exact(&mut js)?;
     let mut bin = vec![0u8; bl];
     r.read_exact(&mut bin)?;
-    let j = serde_json::from_slice(&js).map_err(std::io::Error::other)?;
-    Ok((j, bin))
+    Ok((js, bin))
 }
 
 pub fn f32s(b: &[u8]) -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
@@ -124,6 +130,141 @@ impl Fail {
         }
     }
 }
+
+/// Who goes first when work competes: `interactive` (a person is waiting on it: dictation) or
+/// `batch` (a library job; the default). Requests carry it; it never changes a result's bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Class { Interactive, #[default] Batch }
+
+impl Class {
+    pub fn name(self) -> &'static str { match self { Class::Interactive => "interactive", Class::Batch => "batch" } }
+}
+
+/// The scheduling fields any work request may carry, all optional: `class` (default batch),
+/// `deadline_s` (seconds the caller will wait for an answer; positive) and `guest` (the caller's
+/// name: "spirivia-dictation", "hypodj"; at most 64 bytes of `[a-z0-9._-]`). None of them enters
+/// `Backend`: they decide when work runs, never its bits.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Meta {
+    #[serde(default)]
+    pub class: Class,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<String>,
+}
+
+impl Meta {
+    /// The fields of a request (absent: the defaults), checked; the rest of the request is ignored.
+    pub fn from_request(j: &Value) -> Result<Meta, String> {
+        let class = match &j["class"] {
+            Value::Null => Class::Batch,
+            Value::String(s) if s == "interactive" => Class::Interactive,
+            Value::String(s) if s == "batch" => Class::Batch,
+            v => return Err(format!("class {v}: interactive or batch")),
+        };
+        let deadline_s = match &j["deadline_s"] {
+            Value::Null => None,
+            v => match v.as_f64() { Some(d) if d.is_finite() && d > 0.0 => Some(d), _ => return Err(format!("deadline_s {v}: seconds, above 0")) },
+        };
+        let guest = match &j["guest"] {
+            Value::Null => None,
+            Value::String(g) if !g.is_empty() && g.len() <= 64 && g.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)) => Some(g.clone()),
+            v => return Err(format!("guest {v}: 1 to 64 of a-z 0-9 . _ -")),
+        };
+        Ok(Meta { class, deadline_s, guest })
+    }
+    /// Write the fields into a request (only those that differ from absent).
+    pub fn apply(&self, j: &mut Value) {
+        if self.class != Class::Batch { j["class"] = json!(self.class.name()); }
+        if let Some(d) = self.deadline_s { j["deadline_s"] = json!(d); }
+        if let Some(g) = &self.guest { j["guest"] = json!(g); }
+    }
+}
+
+/// What the worker serves, from its `hello` reply: the ops, the models it can run here, the request
+/// classes and the optional request fields it reads. A worker that predates the list sends none
+/// (`Capabilities::default()`: nothing is known, so a guest must not assume a field is read).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Capabilities {
+    #[serde(default)]
+    pub ops: Vec<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub classes: Vec<String>,
+    #[serde(default)]
+    pub fields: Vec<String>,
+}
+
+/// Longest transcribe `prompt`, in bytes (the worker keeps its last 223 tokens, as faster-whisper).
+pub const PROMPT_MAX_BYTES: usize = 4096;
+
+/// `transcribe`: windows (sample pairs into the request's 16 kHz mono audio) to text.
+/// `lang` None is "auto" (detected on the first 30 s). `decode` None is whisperx's default options.
+/// `clip` encodes the one window on its own length (dictation; at most 25 s). `prompt` is
+/// faster-whisper's `initial_prompt` (vocabulary, the previous sentence): it changes the bits, so it
+/// enters `Backend`; without it the request is the one that existed before the field.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TranscribeRequest {
+    pub model: Option<String>,
+    pub windows: Vec<(u64, u64)>,
+    pub lang: Option<String>,
+    pub decode: Option<Value>,
+    pub clip: bool,
+    pub prompt: Option<String>,
+    pub meta: Meta,
+}
+
+impl TranscribeRequest {
+    pub fn json(&self, job: &str) -> Value {
+        let mut j = json!({"op": "transcribe", "job": job, "lang": self.lang.as_deref().unwrap_or("auto"),
+            "decode": self.decode.clone().unwrap_or_else(|| json!("whisperx_default")), "windows": self.windows.iter().map(|w| [w.0, w.1]).collect::<Vec<_>>()});
+        if let Some(m) = &self.model { j["model"] = json!(m); }
+        if self.clip { j["encode"] = json!("clip"); }
+        if let Some(p) = &self.prompt { j["prompt"] = json!(p); }
+        self.meta.apply(&mut j);
+        j
+    }
+}
+
+/// One transcribed window (a transcribe `part` frame).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct WindowText {
+    /// The window's index in the request's `windows`.
+    pub index: usize,
+    pub window: (u64, u64),
+    pub text: String,
+    #[serde(default)]
+    pub tokens: Vec<u32>,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub score: f64,
+    #[serde(default)]
+    pub avg_logprob: f64,
+    #[serde(default)]
+    pub compression_ratio: f64,
+    #[serde(default)]
+    pub temperature: f64,
+    #[serde(default)]
+    pub cost: Cost,
+}
+
+/// A finished `transcribe`: its windows in index order, the language, the Backend stamp and the cost.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Transcript { pub windows: Vec<WindowText>, pub lang: Option<String>, pub backend: String, pub model: String, pub cost: Cost }
+
+/// A finished `vad`: whisperx's windows (sample pairs), the Backend stamp and the cost.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VadWindows { pub windows: Vec<(u64, u64)>, pub backend: String, pub cost: Cost }
+
+/// A finished `warm`: the model is resident; its Backend stamp so far and the load's cost.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Warm { pub model: String, pub backend: String, pub cost: Cost }
+
+fn cost_of(v: &Value) -> Cost { Cost { cpu_s: v["cpu_s"].as_f64().unwrap_or(0.0), gpu_s: v["gpu_s"].as_f64().unwrap_or(0.0) } }
 
 /// One chat turn of `generate`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -266,7 +407,7 @@ impl From<std::io::Error> for Error { fn from(e: std::io::Error) -> Self { Error
 
 /// One connection to the worker. Requests on a connection are answered in order; a request that is
 /// running when the connection closes is dropped by the worker.
-pub struct Client { s: LocalStream }
+pub struct Client { s: LocalStream, caps: Capabilities }
 
 impl Client {
     /// `default_socket()`.
@@ -282,23 +423,75 @@ impl Client {
         write_frame(&mut s, &json!({"op": "hello", "version": PROTOCOL}), &[])?;
         let (h, _) = read_frame(&mut s)?;
         if h["type"] != "hello" { return Err(Error::Worker(Fail::from_json(&h))); }
-        Ok(Client { s })
+        let caps = serde_json::from_value(h["capabilities"].clone()).unwrap_or_default();
+        Ok(Client { s, caps })
     }
 
     /// A read timeout for every reply (None: wait as long as the work takes).
     pub fn set_timeout(&mut self, t: Option<Duration>) -> Result<(), Error> { Ok(self.s.set_read_timeout(t)?) }
 
+    /// What the worker said it serves in its hello (empty from a worker that predates the list).
+    pub fn capabilities(&self) -> &Capabilities { &self.caps }
+
     /// Send one request; skip `part` frames; the `done` (or other final) frame and its binary part.
-    pub fn call(&mut self, j: Value, bin: &[u8]) -> Result<(Value, Vec<u8>), Error> {
-        write_frame(&mut self.s, &j, bin)?;
+    pub fn call(&mut self, j: Value, bin: &[u8]) -> Result<(Value, Vec<u8>), Error> { self.call_parts(&j, bin, &mut |_| {}) }
+
+    /// `call`, with each `part` frame handed to `on_part` as it arrives.
+    pub fn call_parts(&mut self, j: &Value, bin: &[u8], on_part: &mut dyn FnMut(&Value)) -> Result<(Value, Vec<u8>), Error> {
+        let (t, b) = self.call_raw(j, bin, on_part)?;
+        Ok((serde_json::from_slice(&t).map_err(|e| Error::Protocol(e.to_string()))?, b))
+    }
+
+    /// `call_parts`, the final frame's JSON as the worker wrote it (for a caller that must keep its
+    /// text, key order included: the pipeline's records are byte-compared against the lab's).
+    pub fn call_raw(&mut self, j: &Value, bin: &[u8], on_part: &mut dyn FnMut(&Value)) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        write_frame(&mut self.s, j, bin)?;
         loop {
-            let (r, b) = read_frame(&mut self.s)?;
+            let (t, b) = read_frame_raw(&mut self.s)?;
+            let r: Value = serde_json::from_slice(&t).map_err(|e| Error::Protocol(e.to_string()))?;
             match r["type"].as_str() {
-                Some("part") => continue,
+                Some("part") => on_part(&r),
                 Some("error") => return Err(Error::Worker(Fail::from_json(&r))),
-                _ => return Ok((r, b)),
+                _ => return Ok((t, b)),
             }
         }
+    }
+
+    /// `transcribe`, charged to `job`; `on_window` sees each window as it finishes (in finishing
+    /// order). The reply's windows are in index order; every window of the request is in it.
+    pub fn transcribe(&mut self, req: &TranscribeRequest, audio: &[f32], job: &str, on_window: &mut dyn FnMut(&WindowText)) -> Result<Transcript, Error> {
+        if let Some(p) = &req.prompt { if p.len() > PROMPT_MAX_BYTES { return Err(Error::Worker(Fail::Input(format!("prompt: at most {PROMPT_MAX_BYTES} bytes")))); } }
+        let mut got: Vec<Option<WindowText>> = vec![None; req.windows.len()];
+        let mut bad = None;
+        let (d, _) = self.call_parts(&req.json(job), &f32_bytes(audio), &mut |p| {
+            match serde_json::from_value::<WindowText>(p.clone()) {
+                Ok(w) if w.index < got.len() => { on_window(&w); let i = w.index; got[i] = Some(w); }
+                Ok(w) => bad = Some(format!("transcribe: part index {} of {} windows", w.index, got.len())),
+                Err(e) => bad = Some(format!("transcribe part: {e}")),
+            }
+        })?;
+        if let Some(e) = bad { return Err(Error::Protocol(e)); }
+        let windows = got.into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| Error::Protocol("transcribe: a window is missing from the reply".into()))?;
+        Ok(Transcript { windows, lang: d["lang"].as_str().filter(|l| !l.is_empty()).map(str::to_string), backend: d["backend"].as_str().unwrap_or("").into(), model: d["model"].as_str().unwrap_or("").into(), cost: cost_of(&d["cost"]) })
+    }
+
+    /// whisperx's VAD windows (sample offsets) of 16 kHz mono audio, charged to `job`.
+    pub fn vad(&mut self, audio: &[f32], job: &str, meta: &Meta) -> Result<VadWindows, Error> {
+        let mut j = json!({"op": "vad", "job": job});
+        meta.apply(&mut j);
+        let (d, _) = self.call(j, &f32_bytes(audio))?;
+        let w = d["windows"].as_array().ok_or_else(|| Error::Protocol("vad: no windows in the reply".into()))?
+            .iter().map(|p| (p[0].as_u64().unwrap_or(0), p[1].as_u64().unwrap_or(0))).collect();
+        Ok(VadWindows { windows: w, backend: d["backend"].as_str().unwrap_or("").into(), cost: cost_of(&d["cost"]) })
+    }
+
+    /// `warm`: load `model` now (a person is about to need it: the dictation hotkey went down), so
+    /// the request that follows does not pay the load. Answers once the model is resident.
+    pub fn warm(&mut self, model: &str, meta: &Meta) -> Result<Warm, Error> {
+        let mut j = json!({"op": "warm", "model": model});
+        meta.apply(&mut j);
+        let (d, _) = self.call(j, &[])?;
+        Ok(Warm { model: d["model"].as_str().unwrap_or("").into(), backend: d["backend"].as_str().unwrap_or("").into(), cost: cost_of(&d["cost"]) })
     }
 
     /// Text generation (`generate`), charged to `job` ("" for none).
@@ -321,15 +514,6 @@ impl Client {
         let v = f32s(&b);
         let out = if dim == 0 { Vec::new() } else { v.chunks(dim).map(<[f32]>::to_vec).collect() };
         Ok((out, d["backend"].as_str().unwrap_or("").into(), d["cost"]["cpu_s"].as_f64().unwrap_or(0.0), d["cost"]["gpu_s"].as_f64().unwrap_or(0.0)))
-    }
-
-    /// whisperx's VAD windows (sample offsets) of 16 kHz mono audio; plus the Backend stamp and the
-    /// request's cost (cpu_s, gpu_s).
-    pub fn vad(&mut self, audio: &[f32]) -> Result<(Vec<(u64, u64)>, String, f64, f64), Error> {
-        let (d, _) = self.call(json!({"op": "vad", "job": ""}), &f32_bytes(audio))?;
-        let w = d["windows"].as_array().ok_or_else(|| Error::Protocol("vad: no windows in the reply".into()))?
-            .iter().map(|p| (p[0].as_u64().unwrap_or(0), p[1].as_u64().unwrap_or(0))).collect();
-        Ok((w, d["backend"].as_str().unwrap_or("").into(), d["cost"]["cpu_s"].as_f64().unwrap_or(0.0), d["cost"]["gpu_s"].as_f64().unwrap_or(0.0)))
     }
 
     pub fn status(&mut self) -> Result<WorkerStatus, Error> {
@@ -374,6 +558,47 @@ mod tests {
         assert!(GenerateRequest::chat(GRANITE_LM, vec![Message::new("tool", "x")]).validate().is_err());
         let j = serde_json::to_value(GenerateRequest::chat(GRANITE_LM, vec![Message::new("user", "hi")])).unwrap();
         assert!(j.get("prompt").is_none() && j["messages"][0]["role"] == "user");
+    }
+
+    #[test]
+    fn meta_fields_default_parse_and_refuse() {
+        assert_eq!(Meta::from_request(&json!({"op": "vad"})).unwrap(), Meta { class: Class::Batch, deadline_s: None, guest: None });
+        let m = Meta::from_request(&json!({"class": "interactive", "deadline_s": 2.5, "guest": "spirivia-dictation"})).unwrap();
+        assert_eq!(m, Meta { class: Class::Interactive, deadline_s: Some(2.5), guest: Some("spirivia-dictation".into()) });
+        assert_eq!(Meta::from_request(&json!({"class": "batch"})).unwrap().class, Class::Batch);
+        for bad in [json!({"class": "urgent"}), json!({"class": 1}), json!({"deadline_s": 0}), json!({"deadline_s": -1.0}), json!({"deadline_s": "5"}),
+                    json!({"guest": ""}), json!({"guest": "Hypo DJ"}), json!({"guest": "x".repeat(65)}), json!({"guest": 3})] {
+            assert!(Meta::from_request(&bad).is_err(), "{bad}");
+        }
+        // apply writes only what differs from absent, and reads back the same
+        let mut j = json!({"op": "vad"});
+        Meta::default().apply(&mut j);
+        assert_eq!(j, json!({"op": "vad"}));
+        m.apply(&mut j);
+        assert_eq!(Meta::from_request(&j).unwrap(), m);
+    }
+
+    #[test]
+    fn transcribe_request_without_new_fields_is_the_old_request() {
+        let r = TranscribeRequest { windows: vec![(0, 16000), (16000, 32000)], ..Default::default() };
+        assert_eq!(r.json("job1"), json!({"op": "transcribe", "job": "job1", "lang": "auto", "decode": "whisperx_default", "windows": [[0, 16000], [16000, 32000]]}));
+        let p = TranscribeRequest { prompt: Some("gpud".into()), clip: true, lang: Some("pt".into()), meta: Meta { class: Class::Interactive, ..Default::default() }, ..r };
+        let j = p.json("");
+        assert_eq!((j["prompt"].as_str(), j["encode"].as_str(), j["lang"].as_str(), j["class"].as_str()), (Some("gpud"), Some("clip"), Some("pt"), Some("interactive")));
+    }
+
+    #[test]
+    fn capabilities_absent_is_empty() {
+        let c: Capabilities = serde_json::from_value(json!({"ops": ["warm"], "fields": ["prompt"]})).unwrap();
+        assert_eq!((c.ops, c.fields, c.models.len()), (vec!["warm".to_string()], vec!["prompt".to_string()], 0));
+        assert_eq!(serde_json::from_value::<Capabilities>(Value::Null).unwrap_or_default(), Capabilities::default());
+    }
+
+    #[test]
+    fn window_part_parses() {
+        let w: WindowText = serde_json::from_value(json!({"type": "part", "index": 1, "of": 2, "window": [5, 9], "tokens": [1, 2], "text": " hi", "score": -0.5, "avg_logprob": -0.2,
+            "compression_ratio": 1.1, "temperature": 0.0, "lang": "pt", "cost": {"cpu_s": 0.5, "gpu_s": 0.25}})).unwrap();
+        assert_eq!((w.index, w.window, w.text.as_str(), w.lang.as_str(), w.cost), (1, (5, 9), " hi", "pt", Cost { cpu_s: 0.5, gpu_s: 0.25 }));
     }
 
     #[test]
