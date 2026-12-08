@@ -117,7 +117,8 @@ impl Fail {
     pub fn from_json(v: &Value) -> Fail {
         let msg = v["message"].as_str().unwrap_or("").to_string();
         match v["kind"].as_str() {
-            Some("busy") => Fail::Busy { retry_after_s: v["retry_after_s"].as_u64().unwrap_or(5), why: msg },
+            // whole seconds; a fractional wait is rounded up, never replaced by the default
+            Some("busy") => Fail::Busy { retry_after_s: v["retry_after_s"].as_u64().or_else(|| v["retry_after_s"].as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.ceil() as u64)).unwrap_or(5), why: msg },
             Some("paused") => Fail::Paused,
             Some("device_lost") => Fail::DeviceLost,
             Some("cancelled") => Fail::Cancelled,
@@ -607,6 +608,14 @@ mod tests {
             let back = Fail::from_json(&f.json());
             match (&f, &back) { (Fail::Paused | Fail::DeviceLost | Fail::Cancelled, _) => assert_eq!(f.kind(), back.kind()), _ => assert_eq!(f, back) }
         }
+    }
+
+    #[test]
+    fn busy_fractional_wait_rounds_up() {
+        let f = |v: Value| Fail::from_json(&json!({"type": "error", "kind": "busy", "retry_after_s": v, "message": ""}));
+        assert_eq!(f(json!(0.01)), Fail::Busy { retry_after_s: 1, why: String::new() });
+        assert_eq!(f(json!(30)), Fail::Busy { retry_after_s: 30, why: String::new() });
+        assert_eq!(f(Value::Null), Fail::Busy { retry_after_s: 5, why: String::new() });
     }
 
     #[test]
