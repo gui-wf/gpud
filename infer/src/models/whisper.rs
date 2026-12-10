@@ -136,6 +136,8 @@ impl Decode {
         }
     }
     pub fn with_fallback() -> Decode { Decode { fallback: true, ..Decode::whisperx_default() } }
+    /// The options a [`Stream`] decodes: all but `prompt`, which is per window (its rows are its own).
+    pub fn stream_key(&self) -> Decode { Decode { prompt: Vec::new(), ..self.clone() } }
     /// Everything that decides the tokens, for `Backend`.
     pub fn fingerprint(&self) -> String { format!("{self:?}") }
     /// The prompt rows of a window in language `lang`: the previous text, then SOT, language, task.
@@ -820,6 +822,7 @@ struct Beam { toks: Vec<u32>, hist: Vec<u32>, score: f32 }
 struct WinState { beams: Vec<Beam>, hyps: Vec<(f32, Vec<u32>)>, done: bool, top_finished: bool }
 
 /// CTranslate2's length limits of one beam search.
+#[derive(Clone, Copy)]
 struct BeamLimits { max_len: usize, max_cand: usize }
 
 impl BeamLimits {
@@ -1238,7 +1241,8 @@ impl Whisper {
         let plen = opts.prompt.len() + 4;
         let lim = BeamLimits::new(opts, plen)?;
         if opts.prompt.len() > PROMPT_MAX_TOKENS + 1 || plen + lim.max_len > CTX + 1 { return Err(Error::Input(format!("prompt of {} tokens: at most {}", opts.prompt.len(), PROMPT_MAX_TOKENS + 1))); }
-        Ok(Stream { opts: opts.clone(), sup: self.suppress(opts), live: (0..MAX_WINDOWS).map(|_| None).collect() })
+        let key = opts.stream_key();
+        Ok(Stream { sup: self.suppress(&key), opts: key, live: (0..MAX_WINDOWS).map(|_| None).collect() })
     }
 
     /// whisperx's language of a record (its first 30 s) on a free cross slot of `s`: the slot stays
@@ -1261,20 +1265,26 @@ impl Whisper {
     pub fn stream_admit(&mut self, dev: &mut Device, s: &mut Stream, wins: Vec<StreamWin>) -> Result<(), Error> {
         let free: Vec<usize> = (0..MAX_WINDOWS).filter(|&w| s.live[w].is_none()).collect();
         if wins.len() > free.len() { return Err(Error::Input(format!("{} windows, {} free slots", wins.len(), free.len()))); }
-        let placed: Vec<(usize, StreamWin)> = free.into_iter().zip(wins).collect();
+        let mut lims = Vec::with_capacity(wins.len());
+        for w in &wins {
+            let lim = BeamLimits::new(&s.opts, w.prompt.len() + 4)?;
+            if w.prompt.len() > PROMPT_MAX_TOKENS + 1 || w.prompt.len() + 4 + lim.max_len > CTX + 1 { return Err(Error::Input(format!("prompt of {} tokens: at most {}", w.prompt.len(), PROMPT_MAX_TOKENS + 1))); }
+            lims.push(lim);
+        }
+        let placed: Vec<(usize, StreamWin, BeamLimits)> = free.into_iter().zip(wins).zip(lims).map(|((a, b), c)| (a, b, c)).collect();
         let mut i = 0;
         while i < placed.len() {
             let mut j = i + 1;
             if placed[i].1.clip { j = i + 1; } else { while j < placed.len() && placed[j].0 == placed[j - 1].0 + 1 && !placed[j].1.clip { j += 1; } }
             let (c0, g0) = (cpu_now(), self.gpu_s);
-            let pcm: Vec<&[f32]> = placed[i..j].iter().map(|(_, w)| w.pcm.as_slice()).collect();
+            let pcm: Vec<&[f32]> = placed[i..j].iter().map(|(_, w, _)| w.pcm.as_slice()).collect();
             let et = if placed[i].1.clip { clip_et(placed[i].1.pcm.len()) } else { ENC_T };
             self.encode_et(dev, &pcm, placed[i].0, et)?;
             let n = (j - i) as f64;
             let cost = Cost { cpu_s: (cpu_now() - c0) / n, gpu_s: (self.gpu_s - g0) / n };
-            for (slot, w) in &placed[i..j] {
-                let prompt = s.opts.window_prompt(w.lang);
-                s.live[*slot] = Some(Live { tag: w.tag, window: w.window, st: WinState::new(*slot, s.opts.beam_size, prompt.len()), prompt, pre: 0, cands: Vec::new(), step: 0, fresh: true, cost: cost.clone(), steps: 0 });
+            for (slot, w, lim) in &placed[i..j] {
+                let prompt = Decode { prompt: w.prompt.clone(), ..s.opts.clone() }.window_prompt(w.lang);
+                s.live[*slot] = Some(Live { tag: w.tag, window: w.window, st: WinState::new(*slot, s.opts.beam_size, prompt.len()), prompt, lim: *lim, pre: 0, cands: Vec::new(), step: 0, fresh: true, cost: cost.clone(), steps: 0 });
             }
             i = j;
         }
@@ -1287,13 +1297,12 @@ impl Whisper {
     pub fn stream_step(&mut self, dev: &mut Device, s: &mut Stream) -> Result<Vec<(u64, WindowOut)>, Error> {
         let opts = s.opts.clone();
         let beam = opts.beam_size;
-        let lim = BeamLimits::new(&opts, opts.prompt.len() + 4)?;
         let (c0, g0) = (cpu_now(), self.gpu_s);
         let mut finished = Vec::new();
         for w in 0..MAX_WINDOWS {
             let Some(l) = s.live[w].as_mut() else { continue };
             if l.fresh { continue; }
-            l.st.register(&l.cands, l.step, w, beam, &lim);
+            l.st.register(&l.cands, l.step, w, beam, &l.lim);
             if l.st.done { finished.push(w); }
         }
         let mut rows = Vec::new();
@@ -1396,11 +1405,12 @@ impl Whisper {
 /// A window handed to the continuous decoder: its samples (at most 30 s are encoded), its language
 /// token and a caller tag that comes back with its transcript.
 /// `clip`: encode this window on its own length (`clip_et`), not padded to 30 s; it is encoded alone.
-pub struct StreamWin { pub tag: u64, pub window: (usize, usize), pub pcm: Vec<f32>, pub lang: u32, pub clip: bool }
+/// `prompt`: the request's `initial_prompt` tokens (`Decode::prompt`); windows of one stream may differ.
+pub struct StreamWin { pub tag: u64, pub window: (usize, usize), pub pcm: Vec<f32>, pub lang: u32, pub clip: bool, pub prompt: Vec<u32> }
 
 /// `prompt`: the window's prompt rows; `pre` of them have run (a long prompt runs over several steps,
 /// in the rows the beams leave free; rows are batch-invariant, so how it is split decides no bit).
-struct Live { tag: u64, window: (usize, usize), prompt: Vec<u32>, pre: usize, st: WinState, cands: Vec<Cand>, step: usize, fresh: bool, cost: Cost, steps: usize }
+struct Live { tag: u64, window: (usize, usize), prompt: Vec<u32>, lim: BeamLimits, pre: usize, st: WinState, cands: Vec<Cand>, step: usize, fresh: bool, cost: Cost, steps: usize }
 
 /// Continuous decoder batching: up to MAX_WINDOWS windows decode side by side, each in its own cross
 /// slot (and its beam's self-KV slots); a window joins at a step boundary as soon as a slot is free
@@ -1413,6 +1423,8 @@ impl Stream {
     pub fn free_slots(&self) -> usize { self.live.iter().filter(|l| l.is_none()).count() }
     pub fn is_idle(&self) -> bool { self.live.iter().all(|l| l.is_none()) }
     pub fn tags(&self) -> Vec<u64> { self.live.iter().flatten().map(|l| l.tag).collect() }
+    /// Live windows as (tag, decoder steps run so far).
+    pub fn progress(&self) -> Vec<(u64, usize)> { self.live.iter().flatten().map(|l| (l.tag, l.steps)).collect() }
 }
 
 /// The parsed reference windows file (`prod_whisper.py windows`): {"samples", "windows": [[a, b], ..]}.

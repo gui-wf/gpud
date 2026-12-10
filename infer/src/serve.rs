@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use spirivia_infer_client::{Cost, Fail, PROTOCOL, MAX_FRAME, default_socket, f32_bytes, f32s, read_frame, write_frame};
-use spirivia_infer_client::{GenerateRequest, Generated, Meta, PROMPT_MAX_BYTES};
+use spirivia_infer_client::{Class, GenerateRequest, Generated, Meta, PROMPT_MAX_BYTES};
 pub const WHISPER: &str = "whisper-large-v3-turbo";
 pub const PARAKEET: &str = "parakeet-tdt-0.6b-v3";
 pub const W2V: &str = "wav2vec2-xlsr-53-pt";
@@ -124,6 +124,8 @@ pub struct ServeConfig {
     pub validation: bool,
     /// Nemotron files diarized side by side.
     pub diarize_slots: u32,
+    /// How an interactive Whisper window gets a decoder slot when batch windows hold them all.
+    pub interactive_slot: SlotPolicy,
     pub meminfo: PathBuf,
     /// Pressure files that stand for the human: empty means the user manager's app.slice and
     /// session.slice (`human_psi`), so neighbours throttling against their own MemoryHigh/MemoryMax
@@ -147,6 +149,7 @@ impl Default for ServeConfig {
             max_queue: 4096,
             validation: false,
             diarize_slots: 1,
+            interactive_slot: SlotPolicy::Preempt,
             meminfo: "/proc/meminfo".into(),
             psi: Vec::new(),
         }
@@ -197,6 +200,7 @@ impl ServeConfig {
         if let Some(x) = v.get("max_queue").and_then(Value::as_u64) { c.max_queue = x as usize; }
         if let Some(x) = v.get("validation").and_then(Value::as_bool) { c.validation = x; }
         if let Some(x) = v.get("diarize_slots").and_then(Value::as_u64) { c.diarize_slots = (x as u32).max(1); }
+        if let Some(x) = v.get("interactive_slot").and_then(Value::as_str) { c.interactive_slot = SlotPolicy::parse(x).ok_or_else(|| Error::Input(format!("interactive_slot {x}: wait, reserve or preempt")))?; }
         if let Some(x) = p("meminfo") { c.meminfo = x; }
         match v.get("psi") {
             Some(Value::String(s)) => c.psi = vec![expand(s)],
@@ -524,10 +528,11 @@ impl Loaded {
 /// One request's progress on the device thread.
 struct Req {
     job: String,
-    /// class, deadline and guest as the request gave them. Read by nothing yet: scheduling by class
-    /// and answering busy only past the deadline are U6 (gpud-review.md); U3 only carries them.
-    #[allow(dead_code)]
+    /// class, deadline and guest as the request gave them. The class orders the work (interactive
+    /// first); the deadline and guest are carried, not yet read.
     meta: Meta,
+    /// transcribe: its decode options, for the backend stamp (the stream shares all but the prompt).
+    decode: Option<whisper::Decode>,
     /// transcribe with `"encode": "clip"`: its one window is encoded on its own length, not 30 s.
     clip: bool,
     tx: Sender<Reply>,
@@ -562,11 +567,18 @@ impl Item {
 /// Whisper's continuous decoder and what each of its windows belongs to.
 struct WhisperRun {
     stream: whisper::Stream,
-    /// tag -> (request, part index, window)
-    tags: HashMap<u64, (u64, usize, (usize, usize), Arc<Vec<f32>>, Option<String>)>,
+    /// tag -> the window as it was queued
+    tags: HashMap<u64, Tagged>,
     next_tag: u64,
     /// per request: its language token once known
     lang: HashMap<u64, u32>,
+}
+
+/// A window in the decoder: enough to queue it again (pause, preemption) and to answer it.
+struct Tagged { req: u64, index: usize, window: (usize, usize), audio: Arc<Vec<f32>>, lang: Option<String>, decode: whisper::Decode }
+
+impl Tagged {
+    fn item(self) -> Item { Item::Window { req: self.req, index: self.index, window: self.window, audio: self.audio, lang: self.lang, decode: self.decode } }
 }
 
 /// A diarization in progress on the device.
@@ -680,7 +692,7 @@ impl DeviceState {
         for q in self.queues.values_mut() { q.retain(|i| i.req() != req); }
         self.vad_acc.remove(&req);
         if let Some(w) = self.wrun.as_mut() {
-            let tags: Vec<u64> = w.tags.iter().filter(|(_, v)| v.0 == req).map(|(k, _)| *k).collect();
+            let tags: Vec<u64> = w.tags.iter().filter(|(_, v)| v.req == req).map(|(k, _)| *k).collect();
             let set: HashSet<u64> = tags.iter().copied().collect();
             if let Some(Loaded::Whisper(_)) = self.loaded.get(WHISPER) {
                 let wm = match self.loaded.get_mut(WHISPER) { Some(Loaded::Whisper(m)) => m, _ => unreachable!() };
@@ -819,6 +831,7 @@ impl DeviceState {
         }
         let mut items = Vec::new();
         let clip = matches!(work, Work::Transcribe { clip: true, .. });
+        let decode = match &work { Work::Transcribe { decode, .. } => Some(decode.clone()), _ => None };
         let (of, acc_n) = match work {
             Work::Transcribe { audio, windows, lang, decode, .. } => {
                 let n = windows.len();
@@ -845,7 +858,7 @@ impl DeviceState {
             }
         };
         let left = items.len();
-        let r = Req { job, meta, clip, tx, cost: Cost { cpu_s: conn_cpu, gpu_s: 0.0 }, left, of, model: model.clone(), bin: vec![Vec::new(); acc_n], extra: Value::Null };
+        let r = Req { job, meta, decode, clip, tx, cost: Cost { cpu_s: conn_cpu, gpu_s: 0.0 }, left, of, model: model.clone(), bin: vec![Vec::new(); acc_n], extra: Value::Null };
         self.reqs.insert(req, r);
         if left == 0 { self.complete(req); return; }
         self.queues.entry(model).or_default().extend(items);
@@ -854,7 +867,7 @@ impl DeviceState {
 
     fn complete(&mut self, req: u64) {
         let Some(r) = self.reqs.remove(&req) else { return };
-        let backend = self.backend_of(&r.model);
+        let backend = self.backend_of(&r.model, r.decode.as_ref());
         let mut done = json!({"type": "done", "backend": backend, "cost": r.cost.json(), "model": r.model});
         if let Value::Object(extra) = &r.extra { for (k, v) in extra { done[k] = v.clone(); } }
         let mut bin = Vec::new();
@@ -871,9 +884,9 @@ impl DeviceState {
         let _ = r.tx.send(Reply::Done(done, bin));
     }
 
-    fn backend_of(&self, model: &str) -> String {
+    fn backend_of(&self, model: &str, decode: Option<&whisper::Decode>) -> String {
         match self.loaded.get(model) {
-            Some(Loaded::Whisper(m)) => m.backend(&self.dev, &self.wrun.as_ref().map(|w| w.stream.opts.clone()).unwrap_or_else(whisper::Decode::whisperx_default)).stamp(),
+            Some(Loaded::Whisper(m)) => m.backend(&self.dev, &decode.cloned().unwrap_or_else(whisper::Decode::whisperx_default)).stamp(),
             Some(Loaded::Parakeet(m, _)) => m.backend(&self.dev).stamp(),
             Some(Loaded::W2v(m, _)) => m.backend(&self.dev).stamp(),
             Some(Loaded::Resnet(m)) => m.backend(&self.dev).stamp(),
@@ -910,14 +923,11 @@ impl DeviceState {
                 // front of the queue, for resume: they decode again from their audio, to the same bits
                 let reqs: HashSet<u64> = self.reqs.iter().filter(|(_, r)| r.job == job).map(|(k, _)| *k).collect();
                 if let (Some(w), Some(Loaded::Whisper(m))) = (self.wrun.as_mut(), self.loaded.get_mut(WHISPER)) {
-                    let tags: HashSet<u64> = w.tags.iter().filter(|(_, v)| reqs.contains(&v.0)).map(|(k, _)| *k).collect();
+                    let tags: HashSet<u64> = w.tags.iter().filter(|(_, v)| reqs.contains(&v.req)).map(|(k, _)| *k).collect();
                     let gone = m.stream_drop(&mut w.stream, |t| tags.contains(&t));
                     let q = self.queues.entry(WHISPER.to_string()).or_default();
                     for (tag, _) in gone.into_iter().rev() {
-                        if let Some((req, index, window, audio, lang)) = w.tags.remove(&tag) {
-                            let decode = w.stream.opts.clone();
-                            q.push_front(Item::Window { req, index, window, audio, lang, decode });
-                        }
+                        if let Some(t) = w.tags.remove(&tag) { q.push_front(t.item()); }
                     }
                 }
             }
@@ -926,18 +936,34 @@ impl DeviceState {
         }
     }
 
-    fn runnable(&self, i: &Item) -> bool { self.reqs.get(&i.req()).is_some_and(|r| !self.paused.contains(&r.job)) }
+    fn live_req(&self, req: u64) -> bool { self.reqs.get(&req).is_some_and(|r| !self.paused.contains(&r.job)) }
+    fn interactive(&self, req: u64) -> bool { self.reqs.get(&req).is_some_and(|r| r.meta.class == Class::Interactive) }
 
-    /// Run one unit of the next model with work (round robin). False when nothing ran.
+    /// What `model` could run now: (any work, interactive work).
+    fn work_of(&self, model: &str) -> (bool, bool) {
+        let mut any = false;
+        let mut int = false;
+        let mut see = |req: u64| if self.live_req(req) { any = true; int |= self.interactive(req); };
+        if let Some(q) = self.queues.get(model) { for i in q { see(i.req()); } }
+        match model {
+            WHISPER => if let Some(w) = &self.wrun { for t in w.stream.tags() { if let Some(x) = w.tags.get(&t) { see(x.req); } } },
+            NEMOTRON => for d in self.diar.iter().flatten() { see(d.req); },
+            GRANITE_LM => if let Some((q, _)) = &self.lm_run { see(*q); },
+            _ => {}
+        }
+        // the stream steps its live windows even when their requests are gone (they leave on the step)
+        if model == WHISPER && self.wrun.as_ref().is_some_and(|w| !w.stream.is_idle()) { any = true; }
+        (any, int)
+    }
+
+    /// Run one unit: of a model with interactive work if there is one, else of the next model with
+    /// work (round robin). False when nothing ran.
     fn unit(&mut self) -> Result<bool, Error> {
-        for k in 0..MODELS.len() {
-            let model = MODELS[(self.rr + k) % MODELS.len()];
-            let has = self.queues.get(model).is_some_and(|q| q.iter().any(|i| self.runnable(i)))
-                || (model == WHISPER && self.wrun.as_ref().is_some_and(|w| !w.stream.is_idle()))
-                || (model == NEMOTRON && self.diar.iter().flatten().any(|d| self.reqs.get(&d.req).is_some_and(|r| !self.paused.contains(&r.job))))
-                || (model == GRANITE_LM && self.lm_run.as_ref().is_some_and(|(q, _)| self.reqs.get(q).is_some_and(|r| !self.paused.contains(&r.job))));
-            if !has { continue; }
-            self.rr = (self.rr + k + 1) % MODELS.len();
+        let work: Vec<(bool, bool)> = MODELS.iter().map(|m| self.work_of(m)).collect();
+        if let Some((i, int)) = pick_model(self.rr, &work) {
+            let model = MODELS[i];
+            // interactive work does not take the batch's turn
+            if !int { self.rr = (i + 1) % MODELS.len(); }
             if let Err(f) = self.ensure(model) {
                 // the model cannot come back now: its waiting requests get the reason
                 let reqs: Vec<u64> = self.queues.get(model).map(|q| q.iter().map(Item::req).collect::<HashSet<_>>().into_iter().collect()).unwrap_or_default();
@@ -956,80 +982,98 @@ impl DeviceState {
         Ok(false)
     }
 
+    /// Position in `model`'s queue of the next runnable item, interactive first.
+    fn next_pos(&self, model: &str) -> Option<usize> { next_pos(self.queues.get(model)?, &self.reqs, &self.paused) }
+
     fn take_next(&mut self, model: &str) -> Option<Item> {
-        let q = self.queues.get_mut(model)?;
-        let paused = &self.paused;
-        let reqs = &self.reqs;
-        let pos = q.iter().position(|i| reqs.get(&i.req()).is_some_and(|r| !paused.contains(&r.job)))?;
-        q.remove(pos)
+        let pos = self.next_pos(model)?;
+        self.queues.get_mut(model)?.remove(pos)
     }
 
     fn unit_whisper(&mut self) -> Result<(), Error> {
+        // the queue as admission sees it: per item (a window, its stream key, runnable, interactive)
+        let view: Vec<(bool, Option<whisper::Decode>, bool, bool)> = self.queues.get(WHISPER).map(|q| q.iter().map(|i| match i {
+            Item::Window { req, decode, .. } => (true, Some(decode.stream_key()), self.live_req(*req), self.interactive(*req)),
+            _ => (false, None, false, false),
+        }).collect()).unwrap_or_default();
+        let live_int = self.wrun.as_ref().map(|w| w.stream.tags().iter().filter(|t| w.tags.get(t).is_some_and(|x| self.interactive(x.req))).count()).unwrap_or(0);
         let Some(Loaded::Whisper(m)) = self.loaded.get_mut(WHISPER) else { return Ok(()) };
-        let c0 = thread_cpu();
-        // the stream decodes one set of options; another set waits until it drains
-        let head_opts = self.queues.get(WHISPER).and_then(|q| q.iter().find_map(|i| match i { Item::Window { decode, .. } => Some(decode.clone()), _ => None }));
+        // the stream decodes one set of options but the prompt (that is per window); another set waits
+        // until it drains. The head is the first interactive window, else the first window.
+        let head_opts = first_pos(view.iter().map(|v| (v.0 && v.2, v.3))).and_then(|i| view[i].1.clone());
         let rebuild = match (&self.wrun, &head_opts) { (None, Some(_)) => true, (Some(w), Some(o)) => w.stream.is_idle() && w.stream.opts != *o, _ => false };
         if rebuild {
             let o = head_opts.clone().unwrap();
             match m.stream(&o) {
                 Ok(s) => self.wrun = Some(WhisperRun { stream: s, tags: HashMap::new(), next_tag: 0, lang: HashMap::new() }),
                 Err(e) => {
-                    let reqs: Vec<u64> = self.queues[WHISPER].iter().filter(|i| matches!(i, Item::Window { decode, .. } if *decode == o)).map(Item::req).collect();
+                    let reqs: Vec<u64> = self.queues[WHISPER].iter().filter(|i| matches!(i, Item::Window { decode, .. } if decode.stream_key() == o)).map(Item::req).collect();
                     for r in reqs { self.fail_req(r, Fail::Internal(e.to_string())); }
                     return Ok(());
                 }
             }
         }
         let Some(w) = self.wrun.as_mut() else { return Ok(()) };
-        // admission: free slots take the next runnable windows of the stream's options; a request
-        // without a language gets it detected first (its first 30 s, on a free slot)
+        let q = self.queues.entry(WHISPER.to_string()).or_default();
+        // admission: one window per unit, interactive first. The encoder is the longest unit (a cancel
+        // or pause acts after it), and batching windows through it is not cheaper per window
+        // (calibrated 5.3 s for one, 37.5 s for four under validation)
+        let fits = |v: &(bool, Option<whisper::Decode>, bool, bool)| v.0 && v.2 && v.1.as_ref() == Some(&w.stream.opts);
+        let int_waiting = view.iter().any(|v| v.3 && v.0 && v.2);
+        let pick = admit_pick(Admit {
+            policy: self.cfg.interactive_slot,
+            free: w.stream.free_slots(),
+            live_interactive: live_int,
+            interactive_waiting: int_waiting,
+            next_interactive: first_pos(view.iter().map(|v| (fits(v) && v.3, true))),
+            next_batch: first_pos(view.iter().map(|v| (fits(v) && !v.3, true))),
+        });
         let mut admit = Vec::new();
         let mut detect_cost: Vec<(u64, whisper::Cost)> = Vec::new();
-        let q = self.queues.entry(WHISPER.to_string()).or_default();
-        let mut i = 0;
-        // one window encoded per unit: the encoder is the longest unit (a cancel or pause acts after it),
-        // and batching windows through it is not cheaper per window (calibrated 5.3 s for one, 37.5 s
-        // for four under validation)
-        while w.stream.free_slots() > admit.len() && admit.is_empty() && i < q.len() {
-            let ok = match &q[i] { Item::Window { req, decode, .. } => *decode == w.stream.opts && self.reqs.get(req).is_some_and(|r| !self.paused.contains(&r.job)), _ => false };
-            if !ok { i += 1; continue; }
-            let Some(Item::Window { req, index, window, audio, lang, decode: _ }) = q.remove(i) else { unreachable!() };
-            let tok = match w.lang.get(&req) {
-                Some(t) => *t,
-                None => {
-                    let t = match &lang {
-                        Some(code) => match m.tokens.lang.get(code) { Some(t) => *t, None => { q.push_front(Item::Window { req, index, window, audio, lang, decode: w.stream.opts.clone() }); let r = req; self.fail_req(r, Fail::Input(format!("language {}", lang_name(&self.reqs, r)))); return Ok(()); } },
+        if let Some((mut i, preempt)) = pick {
+            if preempt {
+                // the batch window with the least decoding done gives its slot back and waits at the
+                // front of the queue; it decodes again from its audio, to the same bits (T4)
+                let batch: Vec<(u64, usize)> = w.stream.progress().into_iter().filter(|(t, _)| !w.tags.get(t).is_some_and(|x| self.reqs.get(&x.req).is_some_and(|r| r.meta.class == Class::Interactive))).collect();
+                let mut moved = 0;
+                if let Some(&(tag, _)) = batch.iter().min_by_key(|(_, s)| *s) {
+                    m.stream_drop(&mut w.stream, |t| t == tag);
+                    if let Some(t) = w.tags.remove(&tag) { q.push_front(t.item()); moved = 1; }
+                }
+                i += moved;
+            }
+            let window_item = if w.stream.free_slots() > 0 { q.remove(i) } else { None };
+            if let Some(Item::Window { req, index, window, audio, lang, decode }) = window_item {
+                let tok = match w.lang.get(&req) {
+                    Some(t) => *t,
+                    None => match &lang {
+                        Some(code) => match m.tokens.lang.get(code) { Some(t) => *t, None => { q.push_front(Item::Window { req, index, window, audio, lang, decode }); let r = req; self.fail_req(r, Fail::Input(format!("language {}", lang_name(&self.reqs, r)))); return Ok(()); } },
                         None => {
-                            if w.stream.free_slots() == admit.len() { q.insert(i, Item::Window { req, index, window, audio, lang, decode: w.stream.opts.clone() }); break; }
                             let clip = self.reqs.get(&req).is_some_and(|r| r.clip);
                             let head = if clip { &audio[window.0.min(audio.len())..window.1.min(audio.len())] } else { &audio[..] };
                             let (t, c) = m.stream_detect_clip(&mut self.dev, &w.stream, head, clip)?;
                             detect_cost.push((req, c));
                             t
                         }
-                    };
-                    w.lang.insert(req, t);
-                    t
-                }
-            };
-            let tag = w.next_tag;
-            w.next_tag += 1;
-            let pcm = audio[window.0.min(audio.len())..window.1.min(audio.len())].to_vec();
-            w.tags.insert(tag, (req, index, window, audio.clone(), lang.clone()));
-            let clip = self.reqs.get(&req).is_some_and(|r| r.clip);
-            admit.push(whisper::StreamWin { tag, window, pcm, lang: tok, clip });
+                    },
+                };
+                w.lang.insert(req, tok);
+                let tag = w.next_tag;
+                w.next_tag += 1;
+                let pcm = audio[window.0.min(audio.len())..window.1.min(audio.len())].to_vec();
+                let clip = self.reqs.get(&req).is_some_and(|r| r.clip);
+                admit.push(whisper::StreamWin { tag, window, pcm, lang: tok, clip, prompt: decode.prompt.clone() });
+                w.tags.insert(tag, Tagged { req, index, window, audio, lang, decode });
+            }
         }
         if !admit.is_empty() { m.stream_admit(&mut self.dev, &mut w.stream, admit)?; }
         let outs = m.stream_step(&mut self.dev, &mut w.stream)?;
         let mut done = Vec::new();
         for (tag, o) in outs {
-            let Some((req, index, window, _, _)) = w.tags.remove(&tag) else { continue };
+            let Some(Tagged { req, index, window, .. }) = w.tags.remove(&tag) else { continue };
             let lang_code = w.lang.get(&req).and_then(|t| m.tokens.lang_code(*t)).unwrap_or("").to_string();
             done.push((req, index, window, o, lang_code));
         }
-        let host = thread_cpu() - c0;
-        let _ = host;
         for (req, c) in detect_cost { if let Some(r) = self.reqs.get_mut(&req) { r.cost.add(Cost { cpu_s: c.cpu_s, gpu_s: c.gpu_s }); } }
         for (req, index, window, o, lang) in done {
             let of = self.reqs.get(&req).map(|r| r.of).unwrap_or(0);
@@ -1048,11 +1092,8 @@ impl DeviceState {
         // files join free slots at chunk boundaries
         for s in 0..slots {
             if self.diar[s].is_some() { continue; }
-            let q = self.queues.entry(NEMOTRON.to_string()).or_default();
-            let paused = &self.paused;
-            let reqs = &self.reqs;
-            let Some(pos) = q.iter().position(|i| reqs.get(&i.req()).is_some_and(|r| !paused.contains(&r.job))) else { break };
-            let Some(Item::File { req, audio }) = q.remove(pos) else { continue };
+            let Some(pos) = self.queues.get(NEMOTRON).and_then(|q| next_pos(q, &self.reqs, &self.paused)) else { break };
+            let Some(Item::File { req, audio }) = self.queues.get_mut(NEMOTRON).and_then(|q| q.remove(pos)) else { continue };
             let (c0, g0) = (thread_cpu(), m.gpu_s);
             match m.start(&mut self.dev, &audio) {
                 Ok(run) => self.diar[s] = Some(DiarRun { req, run, cost: Cost { cpu_s: thread_cpu() - c0, gpu_s: m.gpu_s - g0 } }),
@@ -1499,6 +1540,153 @@ pub fn serve(mut cfg: ServeConfig) -> Result<i32, Error> {
     }
     let code = device_thread(cfg, shared, rx, conns, last_conn, t0);
     Ok(code)
+}
+
+/// How an interactive Whisper window gets a decoder slot when batch windows hold them all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotPolicy {
+    /// At the next slot a batch window frees.
+    Wait,
+    /// Batch windows never take the last free slot, so one is always there.
+    Reserve,
+    /// The batch window with the least decoding done leaves (it decodes again later, to the same bits).
+    Preempt,
+}
+
+impl SlotPolicy {
+    pub fn parse(s: &str) -> Option<SlotPolicy> {
+        match s { "wait" => Some(SlotPolicy::Wait), "reserve" => Some(SlotPolicy::Reserve), "preempt" => Some(SlotPolicy::Preempt), _ => None }
+    }
+}
+
+/// The model to serve next: the first from `rr` (round robin) with interactive work, else the first
+/// with any work. `work[i]` is model i's (any work, interactive work). Returns (model, interactive).
+fn pick_model(rr: usize, work: &[(bool, bool)]) -> Option<(usize, bool)> {
+    let n = work.len();
+    let order = || (0..n).map(|k| (rr + k) % n);
+    order().find(|&i| work[i].1).map(|i| (i, true)).or_else(|| order().find(|&i| work[i].0).map(|i| (i, false)))
+}
+
+/// Position in a queue of the next runnable item (its job not paused), interactive first.
+fn next_pos(q: &VecDeque<Item>, reqs: &HashMap<u64, Req>, paused: &HashSet<String>) -> Option<usize> {
+    first_pos(q.iter().map(|i| match reqs.get(&i.req()) {
+        Some(r) => (!paused.contains(&r.job), r.meta.class == Class::Interactive),
+        None => (false, false),
+    }))
+}
+
+/// The first item that can run, interactive first: items are (runnable, interactive).
+fn first_pos(items: impl Iterator<Item = (bool, bool)>) -> Option<usize> {
+    let mut first = None;
+    for (k, (ok, int)) in items.enumerate() {
+        if !ok { continue; }
+        if int { return Some(k); }
+        first.get_or_insert(k);
+    }
+    first
+}
+
+/// What Whisper admission sees in one unit.
+#[derive(Clone, Copy, Debug)]
+struct Admit {
+    policy: SlotPolicy,
+    /// free decoder slots
+    free: usize,
+    /// interactive windows decoding now
+    live_interactive: usize,
+    /// a runnable interactive window is queued (whatever its options)
+    interactive_waiting: bool,
+    /// queue position of the first runnable interactive window the stream can take, and of the first batch one
+    next_interactive: Option<usize>,
+    next_batch: Option<usize>,
+}
+
+/// The queue position to admit, and whether a batch window must give its slot up first. Batch
+/// windows wait while interactive work waits or decodes: no batch encode runs ahead of an interactive
+/// window's steps, and a stream that must change options for it drains.
+fn admit_pick(a: Admit) -> Option<(usize, bool)> {
+    if let Some(i) = a.next_interactive {
+        if a.free > 0 { return Some((i, false)); }
+        return (a.policy == SlotPolicy::Preempt && a.live_interactive < whisper::MAX_WINDOWS).then_some((i, true));
+    }
+    if a.interactive_waiting || a.live_interactive > 0 { return None; }
+    let keep = if a.policy == SlotPolicy::Reserve { 1 } else { 0 };
+    a.next_batch.filter(|_| a.free > keep).map(|i| (i, false))
+}
+
+#[cfg(test)]
+mod interactive_first {
+    use super::{admit_pick, first_pos, pick_model, Admit, ServeConfig, SlotPolicy};
+    use crate::models::whisper::MAX_WINDOWS;
+
+    #[test]
+    fn interactive_model_first() {
+        // (any, interactive) per model
+        let w = [(true, false), (false, false), (true, true), (true, false)];
+        assert_eq!(pick_model(0, &w), Some((2, true)));
+        // interactive wins even when the round robin is past it
+        assert_eq!(pick_model(3, &w), Some((2, true)));
+        // batch only: round robin from rr
+        let b = [(true, false), (false, false), (true, false), (true, false)];
+        assert_eq!(pick_model(0, &b), Some((0, false)));
+        assert_eq!(pick_model(1, &b), Some((2, false)));
+        assert_eq!(pick_model(3, &b), Some((3, false)));
+        // two models with interactive work: the round robin decides between them
+        let two = [(true, true), (true, false), (true, true)];
+        assert_eq!(pick_model(1, &two), Some((2, true)));
+        assert_eq!(pick_model(0, &two), Some((0, true)));
+        assert_eq!(pick_model(0, &[(false, false); 3]), None);
+    }
+
+    #[test]
+    fn interactive_item_first() {
+        // (runnable, interactive)
+        assert_eq!(first_pos([(true, false), (true, false), (true, true)].into_iter()), Some(2));
+        assert_eq!(first_pos([(true, false), (false, true), (true, false)].into_iter()), Some(0), "a paused interactive item does not run");
+        assert_eq!(first_pos([(false, false), (true, false)].into_iter()), Some(1));
+        assert_eq!(first_pos([(false, true)].into_iter()), None);
+        assert_eq!(first_pos(std::iter::empty()), None);
+    }
+
+    fn adm(policy: SlotPolicy, free: usize) -> Admit {
+        Admit { policy, free, live_interactive: 0, interactive_waiting: false, next_interactive: None, next_batch: Some(0) }
+    }
+
+    #[test]
+    fn whisper_admission() {
+        use SlotPolicy::*;
+        for p in [Wait, Reserve, Preempt] {
+            // interactive goes ahead of batch windows queued before it
+            let a = Admit { next_interactive: Some(5), interactive_waiting: true, ..adm(p, 2) };
+            assert_eq!(admit_pick(a), Some((5, false)), "{p:?}");
+            // while an interactive window decodes, batch windows wait
+            assert_eq!(admit_pick(Admit { live_interactive: 1, ..adm(p, 3) }), None, "{p:?}");
+            // an interactive window the stream cannot take yet (other options) holds batch back: the stream drains
+            assert_eq!(admit_pick(Admit { interactive_waiting: true, ..adm(p, 3) }), None, "{p:?}");
+        }
+        // a full decoder: wait for a slot, or preempt a batch window
+        let full = Admit { next_interactive: Some(3), interactive_waiting: true, ..adm(Wait, 0) };
+        assert_eq!(admit_pick(full), None);
+        assert_eq!(admit_pick(Admit { policy: Reserve, ..full }), None);
+        assert_eq!(admit_pick(Admit { policy: Preempt, ..full }), Some((3, true)));
+        // nothing to preempt when every slot is interactive
+        assert_eq!(admit_pick(Admit { policy: Preempt, live_interactive: MAX_WINDOWS, ..full }), None);
+        // reserve: batch never takes the last slot
+        assert_eq!(admit_pick(adm(Reserve, 1)), None);
+        assert_eq!(admit_pick(adm(Reserve, 2)), Some((0, false)));
+        assert_eq!(admit_pick(adm(Wait, 1)), Some((0, false)));
+        assert_eq!(admit_pick(adm(Preempt, 1)), Some((0, false)));
+        assert_eq!(admit_pick(adm(Wait, 0)), None);
+        assert_eq!(admit_pick(Admit { next_batch: None, ..adm(Wait, 4) }), None);
+    }
+
+    #[test]
+    fn slot_policy_config() {
+        assert_eq!(ServeConfig::default().interactive_slot, SlotPolicy::Preempt);
+        let c = ServeConfig::from_json(&serde_json::json!({"interactive_slot": "reserve"})).unwrap();
+        assert_eq!(c.interactive_slot, SlotPolicy::Reserve);
+        assert!(ServeConfig::from_json(&serde_json::json!({"interactive_slot": "first"})).is_err());
+    }
 }
 
 #[cfg(test)]
