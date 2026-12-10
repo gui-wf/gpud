@@ -1294,14 +1294,19 @@ impl Whisper {
     /// One decoder step over every live window: finished windows leave (returned with their cost),
     /// admitted windows run their prompt, the rest one beam step. The windows' bits are those of
     /// `transcribe` (beam search state is per window; rows are batch-invariant).
-    pub fn stream_step(&mut self, dev: &mut Device, s: &mut Stream) -> Result<Vec<(u64, WindowOut)>, Error> {
+    pub fn stream_step(&mut self, dev: &mut Device, s: &mut Stream) -> Result<Vec<(u64, WindowOut)>, Error> { self.stream_step_held(dev, s, |_| false) }
+
+    /// `stream_step` with the windows `held` names left out of this step: they keep their search state
+    /// and their slots and continue at a later step, to the same bits (their rows and state are their own).
+    pub fn stream_step_held(&mut self, dev: &mut Device, s: &mut Stream, held: impl Fn(u64) -> bool) -> Result<Vec<(u64, WindowOut)>, Error> {
         let opts = s.opts.clone();
         let beam = opts.beam_size;
         let (c0, g0) = (cpu_now(), self.gpu_s);
         let mut finished = Vec::new();
+        let skip: Vec<bool> = s.live.iter().map(|l| l.as_ref().is_some_and(|l| held(l.tag))).collect();
         for w in 0..MAX_WINDOWS {
             let Some(l) = s.live[w].as_mut() else { continue };
-            if l.fresh { continue; }
+            if l.fresh || skip[w] { continue; }
             l.st.register(&l.cands, l.step, w, beam, &l.lim);
             if l.st.done { finished.push(w); }
         }
@@ -1309,11 +1314,12 @@ impl Whisper {
         let mut owner: Vec<(usize, Option<usize>)> = Vec::new();
         let mut weight = [0usize; MAX_WINDOWS];
         // the beams' rows first; prompts take what is left of RMAX (whisperx's 4-row prompts always fit)
-        let beam_rows: usize = s.live.iter().flatten().filter(|l| !l.fresh && !l.st.done).map(|l| l.st.beams.len()).sum();
+        let beam_rows: usize = s.live.iter().enumerate().filter(|(w, _)| !skip[*w]).filter_map(|(_, l)| l.as_ref()).filter(|l| !l.fresh && !l.st.done).map(|l| l.st.beams.len()).sum();
         let mut room = (RMAX as usize).saturating_sub(beam_rows);
         let mut ran_last = [false; MAX_WINDOWS];
         for w in 0..MAX_WINDOWS {
             let Some(l) = s.live[w].as_mut() else { continue };
+            if skip[w] { continue; }
             if l.fresh {
                 let k = (l.prompt.len() - l.pre).min(room);
                 room -= k;
@@ -1330,7 +1336,7 @@ impl Whisper {
         if !rows.is_empty() {
             let sup = s.sup.clone();
             let o = self.run_step(dev, &rows, false, &sup)?;
-            for (w, l) in s.live.iter_mut().enumerate() { if let Some(l) = l { if !l.fresh && !l.st.done { l.cands.clear(); } let _ = w; } }
+            for (w, l) in s.live.iter_mut().enumerate() { if let Some(l) = l { if !l.fresh && !l.st.done && !skip[w] { l.cands.clear(); } } }
             for (i, &(w, ob)) in owner.iter().enumerate() {
                 let l = s.live[w].as_mut().unwrap();
                 match ob {
@@ -1342,6 +1348,7 @@ impl Whisper {
             }
             for (w, l) in s.live.iter_mut().enumerate() {
                 let Some(l) = l else { continue };
+                if skip[w] { continue; }
                 if l.fresh { if ran_last[w] { l.fresh = false; } } else if !l.st.done { sort_cands(&mut l.cands, beam); }
             }
         }

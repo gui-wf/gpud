@@ -126,6 +126,9 @@ pub struct ServeConfig {
     pub diarize_slots: u32,
     /// How an interactive Whisper window gets a decoder slot when batch windows hold them all.
     pub interactive_slot: SlotPolicy,
+    /// While an interactive Whisper window decodes, batch windows hold their place and do not step,
+    /// so its steps carry only its own rows.
+    pub interactive_alone: bool,
     pub meminfo: PathBuf,
     /// Pressure files that stand for the human: empty means the user manager's app.slice and
     /// session.slice (`human_psi`), so neighbours throttling against their own MemoryHigh/MemoryMax
@@ -150,6 +153,7 @@ impl Default for ServeConfig {
             validation: false,
             diarize_slots: 1,
             interactive_slot: SlotPolicy::Preempt,
+            interactive_alone: true,
             meminfo: "/proc/meminfo".into(),
             psi: Vec::new(),
         }
@@ -200,6 +204,7 @@ impl ServeConfig {
         if let Some(x) = v.get("max_queue").and_then(Value::as_u64) { c.max_queue = x as usize; }
         if let Some(x) = v.get("validation").and_then(Value::as_bool) { c.validation = x; }
         if let Some(x) = v.get("diarize_slots").and_then(Value::as_u64) { c.diarize_slots = (x as u32).max(1); }
+        if let Some(x) = v.get("interactive_alone").and_then(Value::as_bool) { c.interactive_alone = x; }
         if let Some(x) = v.get("interactive_slot").and_then(Value::as_str) { c.interactive_slot = SlotPolicy::parse(x).ok_or_else(|| Error::Input(format!("interactive_slot {x}: wait, reserve or preempt")))?; }
         if let Some(x) = p("meminfo") { c.meminfo = x; }
         match v.get("psi") {
@@ -1067,7 +1072,9 @@ impl DeviceState {
             }
         }
         if !admit.is_empty() { m.stream_admit(&mut self.dev, &mut w.stream, admit)?; }
-        let outs = m.stream_step(&mut self.dev, &mut w.stream)?;
+        let int_tags: HashSet<u64> = w.tags.iter().filter(|(_, x)| self.reqs.get(&x.req).is_some_and(|r| r.meta.class == Class::Interactive)).map(|(t, _)| *t).collect();
+        let alone = self.cfg.interactive_alone && w.stream.tags().iter().any(|t| int_tags.contains(t));
+        let outs = m.stream_step_held(&mut self.dev, &mut w.stream, |t| alone && !int_tags.contains(&t))?;
         let mut done = Vec::new();
         for (tag, o) in outs {
             let Some(Tagged { req, index, window, .. }) = w.tags.remove(&tag) else { continue };
@@ -1686,6 +1693,8 @@ mod interactive_first {
         let c = ServeConfig::from_json(&serde_json::json!({"interactive_slot": "reserve"})).unwrap();
         assert_eq!(c.interactive_slot, SlotPolicy::Reserve);
         assert!(ServeConfig::from_json(&serde_json::json!({"interactive_slot": "first"})).is_err());
+        assert!(ServeConfig::default().interactive_alone);
+        assert!(!ServeConfig::from_json(&serde_json::json!({"interactive_alone": false})).unwrap().interactive_alone);
     }
 }
 

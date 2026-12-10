@@ -281,7 +281,8 @@ fn t4_sampling_is_keyed_not_positional() {
 /// (cancel) and admitted again later decodes to the same bits. Language detection on a free slot,
 /// beside live windows, finds the language `transcribe`'s Auto finds, and disturbs none of them.
 /// Every third window carries an initial prompt (dictation's vocabulary) in the same stream as
-/// windows without one, and equals `transcribe` with that prompt.
+/// windows without one, and equals `transcribe` with that prompt. Windows held out of some steps
+/// (an interactive window decoding alone) resume to the same bits.
 #[test]
 #[ignore]
 fn t4_stream_equals_transcribe() {
@@ -321,7 +322,8 @@ fn t4_stream_equals_transcribe() {
             queue.push_back(1);
             dropped = true;
         }
-        for (tag, o) in w.stream_step(&mut dev, &mut s).unwrap() {
+        // interactive first: on every third step the even windows hold (they do not step) and resume later
+        for (tag, o) in w.stream_step_held(&mut dev, &mut s, |t| steps % 3 == 0 && t % 2 == 0).unwrap() {
             assert!(o.cost.gpu_s > 0.0 && o.cost.cpu_s > 0.0, "cost attributed");
             got[tag as usize] = Some((o.tokens, o.score.to_bits()));
         }
