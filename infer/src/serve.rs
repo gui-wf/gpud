@@ -1037,11 +1037,13 @@ impl DeviceState {
         let mut detect_cost: Vec<(u64, whisper::Cost)> = Vec::new();
         if let Some((mut i, preempt)) = pick {
             if preempt {
-                // the batch window with the least decoding done gives its slot back and waits at the
-                // front of the queue; it decodes again from its audio, to the same bits (T4)
-                let batch: Vec<(u64, usize)> = w.stream.progress().into_iter().filter(|(t, _)| !w.tags.get(t).is_some_and(|x| self.reqs.get(&x.req).is_some_and(|r| r.meta.class == Class::Interactive))).collect();
+                // a batch window gives its slot back and waits at the front of the queue; it decodes
+                // again from its audio, to the same bits (T4). For a clip, a slot whose encoder for its
+                // length is built goes first (a first build calibrates, seconds); then the least decoding done.
+                let clip_len = match &q[i] { Item::Window { req, window, audio, .. } if self.reqs.get(req).is_some_and(|r| r.clip) => Some(window.1.min(audio.len()).saturating_sub(window.0)), _ => None };
+                let batch: Vec<(u64, usize, usize)> = w.stream.progress().into_iter().filter(|(t, _, _)| !w.tags.get(t).is_some_and(|x| self.reqs.get(&x.req).is_some_and(|r| r.meta.class == Class::Interactive))).collect();
                 let mut moved = 0;
-                if let Some(&(tag, _)) = batch.iter().min_by_key(|(_, s)| *s) {
+                if let Some(&(tag, _, _)) = batch.iter().min_by_key(|(_, slot, steps)| (!clip_len.is_some_and(|n| m.clip_ready(*slot, n)), *steps)) {
                     m.stream_drop(&mut w.stream, |t| t == tag);
                     if let Some(t) = w.tags.remove(&tag) { q.push_front(t.item()); moved = 1; }
                 }

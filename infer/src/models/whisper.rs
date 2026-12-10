@@ -951,6 +951,9 @@ impl Whisper {
         v
     }
 
+    /// The clip encoder of `samples` into cross slot `slot` is built (its first use builds and calibrates it).
+    pub fn clip_ready(&self, slot: usize, samples: usize) -> bool { self.enc.contains_key(&(1, slot, clip_et(samples.min(N_SAMPLES)))) }
+
     pub fn encoder(&mut self, dev: &mut Device, nb: usize) -> Result<&mut EncProg, Error> { self.encoder_at(dev, nb, 0) }
 
     pub fn encoder_at(&mut self, dev: &mut Device, nb: usize, slot0: usize) -> Result<&mut EncProg, Error> { self.encoder_len(dev, nb, slot0, ENC_T) }
@@ -1251,9 +1254,11 @@ impl Whisper {
 
     /// `stream_detect`; with `clip` the head is encoded on its own length (`clip_et`).
     pub fn stream_detect_clip(&mut self, dev: &mut Device, s: &Stream, head: &[f32], clip: bool) -> Result<(u32, Cost), Error> {
-        let w = s.live.iter().position(|l| l.is_none()).ok_or_else(|| Error::Input("no free cross slot".into()))?;
-        let (c0, g0) = (cpu_now(), self.gpu_s);
         let head = &head[..head.len().min(N_SAMPLES)];
+        let free = || s.live.iter().enumerate().filter(|(_, l)| l.is_none()).map(|(w, _)| w);
+        // a clip detects in the slot `stream_admit` will give it (one whose encoder is built)
+        let w = free().find(|&w| clip && self.clip_ready(w, head.len())).or_else(|| free().next()).ok_or_else(|| Error::Input("no free cross slot".into()))?;
+        let (c0, g0) = (cpu_now(), self.gpu_s);
         let et = if clip { clip_et(head.len()) } else { ENC_T };
         self.encode_et(dev, &[head], w, et)?;
         let id = self.detect_language_at(dev, w as u32, kv_slot(w, s.opts.beam_size, 0))?;
@@ -1271,7 +1276,15 @@ impl Whisper {
             if w.prompt.len() > PROMPT_MAX_TOKENS + 1 || w.prompt.len() + 4 + lim.max_len > CTX + 1 { return Err(Error::Input(format!("prompt of {} tokens: at most {}", w.prompt.len(), PROMPT_MAX_TOKENS + 1))); }
             lims.push(lim);
         }
-        let placed: Vec<(usize, StreamWin, BeamLimits)> = free.into_iter().zip(wins).zip(lims).map(|((a, b), c)| (a, b, c)).collect();
+        // a clip goes to a free slot whose encoder for its length is already built (a first build
+        // calibrates, seconds), else to the lowest free slot
+        let mut free = free;
+        let mut placed: Vec<(usize, StreamWin, BeamLimits)> = Vec::with_capacity(wins.len());
+        for (w, lim) in wins.into_iter().zip(lims) {
+            let k = if w.clip { free.iter().position(|&f| self.clip_ready(f, w.pcm.len())).unwrap_or(0) } else { 0 };
+            placed.push((free.remove(k), w, lim));
+        }
+        placed.sort_by_key(|p| p.0);
         let mut i = 0;
         while i < placed.len() {
             let mut j = i + 1;
@@ -1430,8 +1443,8 @@ impl Stream {
     pub fn free_slots(&self) -> usize { self.live.iter().filter(|l| l.is_none()).count() }
     pub fn is_idle(&self) -> bool { self.live.iter().all(|l| l.is_none()) }
     pub fn tags(&self) -> Vec<u64> { self.live.iter().flatten().map(|l| l.tag).collect() }
-    /// Live windows as (tag, decoder steps run so far).
-    pub fn progress(&self) -> Vec<(u64, usize)> { self.live.iter().flatten().map(|l| (l.tag, l.steps)).collect() }
+    /// Live windows as (tag, cross slot, decoder steps run so far).
+    pub fn progress(&self) -> Vec<(u64, usize, usize)> { self.live.iter().enumerate().filter_map(|(w, l)| l.as_ref().map(|l| (l.tag, w, l.steps))).collect() }
 }
 
 /// The parsed reference windows file (`prod_whisper.py windows`): {"samples", "windows": [[a, b], ..]}.
