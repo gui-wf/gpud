@@ -526,7 +526,7 @@ impl Client {
     /// Text generation (`generate`), charged to `job` ("" for none).
     pub fn generate(&mut self, req: &GenerateRequest, job: &str) -> Result<GenerateReply, Error> {
         req.validate().map_err(|e| Error::Worker(Fail::Input(e)))?;
-        let mut j = req.json(job)?;
+        let j = req.json(job)?;
         let (d, _) = self.call(j, &[])?;
         Self::generated(req, d)
     }
