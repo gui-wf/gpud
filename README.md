@@ -112,4 +112,6 @@ variables; see `infer/tests/`.
 
 ## Licence
 
-AGPL-3.0-or-later. See [LICENSE](LICENSE).
+The client-side crates `client/`, `ipc/` and `paths/` are MIT (see [LICENSE-MIT](LICENSE-MIT)), so
+programs that only talk to gpud can link them under MIT. They depend on no other crate in this workspace.
+Everything else, including `infer/` and the gpud server, is AGPL-3.0-or-later (see [LICENSE](LICENSE)).

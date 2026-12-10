@@ -4,7 +4,7 @@ description = "Local sockets between Spirivia's processes (jobs service, GPU wor
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-license.workspace = true
+license = "MIT"
 
 [dependencies]
 spirivia-paths = { workspace = true }
