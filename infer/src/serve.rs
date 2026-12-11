@@ -1025,13 +1025,22 @@ impl DeviceState {
         // (calibrated 5.3 s for one, 37.5 s for four under validation)
         let fits = |v: &(bool, Option<whisper::Decode>, bool, bool)| v.0 && v.2 && v.1.as_ref() == Some(&w.stream.opts);
         let int_waiting = view.iter().any(|v| v.3 && v.0 && v.2);
+        let next_interactive = first_pos(view.iter().map(|v| (fits(v) && v.3, true)));
+        let next_batch = first_pos(view.iter().map(|v| (fits(v) && !v.3, true)));
+        // where the interactive clip's encoder program is built: in a free slot, in a batch window's slot
+        let clip_len = next_interactive.and_then(|i| match &q[i] { Item::Window { req, window, audio, .. } if self.reqs.get(req).is_some_and(|r| r.clip) => Some(window.1.min(audio.len()).saturating_sub(window.0)), _ => None });
+        let prog = w.stream.progress();
+        let free_slots: Vec<usize> = (0..whisper::MAX_WINDOWS).filter(|k| !prog.iter().any(|p| p.1 == *k)).collect();
+        let is_int = |t: &u64| w.tags.get(t).is_some_and(|x| self.reqs.get(&x.req).is_some_and(|r| r.meta.class == Class::Interactive));
         let pick = admit_pick(Admit {
             policy: self.cfg.interactive_slot,
             free: w.stream.free_slots(),
             live_interactive: live_int,
             interactive_waiting: int_waiting,
-            next_interactive: first_pos(view.iter().map(|v| (fits(v) && v.3, true))),
-            next_batch: first_pos(view.iter().map(|v| (fits(v) && !v.3, true))),
+            next_interactive,
+            next_batch,
+            free_ready: clip_len.is_none_or(|n| free_slots.iter().any(|&k| m.clip_ready(k, n))),
+            busy_ready: clip_len.is_some_and(|n| prog.iter().any(|(t, k, _)| !is_int(t) && m.clip_ready(*k, n))),
         });
         let mut admit = Vec::new();
         let mut detect_cost: Vec<(u64, whisper::Cost)> = Vec::new();
@@ -1040,7 +1049,6 @@ impl DeviceState {
                 // a batch window gives its slot back and waits at the front of the queue; it decodes
                 // again from its audio, to the same bits (T4). For a clip, a slot whose encoder for its
                 // length is built goes first (a first build calibrates, seconds); then the least decoding done.
-                let clip_len = match &q[i] { Item::Window { req, window, audio, .. } if self.reqs.get(req).is_some_and(|r| r.clip) => Some(window.1.min(audio.len()).saturating_sub(window.0)), _ => None };
                 let batch: Vec<(u64, usize, usize)> = w.stream.progress().into_iter().filter(|(t, _, _)| !w.tags.get(t).is_some_and(|x| self.reqs.get(&x.req).is_some_and(|r| r.meta.class == Class::Interactive))).collect();
                 let mut moved = 0;
                 if let Some(&(tag, _, _)) = batch.iter().min_by_key(|(_, slot, steps)| (!clip_len.is_some_and(|n| m.clip_ready(*slot, n)), *steps)) {
@@ -1608,14 +1616,22 @@ struct Admit {
     /// queue position of the first runnable interactive window the stream can take, and of the first batch one
     next_interactive: Option<usize>,
     next_batch: Option<usize>,
+    /// the interactive window's encoder program is built for a free slot (always true for a non-clip)
+    free_ready: bool,
+    /// it is built for a slot a batch window holds
+    busy_ready: bool,
 }
 
-/// The queue position to admit, and whether a batch window must give its slot up first. Batch
+/// The queue position to admit, and whether a batch window must give its slot up first (with
+/// `Preempt`, also when only a batch window's slot has the interactive clip's encoder built). Batch
 /// windows wait while interactive work waits or decodes: no batch encode runs ahead of an interactive
 /// window's steps, and a stream that must change options for it drains.
 fn admit_pick(a: Admit) -> Option<(usize, bool)> {
     if let Some(i) = a.next_interactive {
-        if a.free > 0 { return Some((i, false)); }
+        let preempt = a.policy == SlotPolicy::Preempt && a.live_interactive < whisper::MAX_WINDOWS;
+        // a program built in a batch window's slot beats building one in a free slot (a first build
+        // calibrates, about 0.6 to 1 s for a clip)
+        if a.free > 0 && (a.free_ready || !a.busy_ready || !preempt) { return Some((i, false)); }
         return (a.policy == SlotPolicy::Preempt && a.live_interactive < whisper::MAX_WINDOWS).then_some((i, true));
     }
     if a.interactive_waiting || a.live_interactive > 0 { return None; }
@@ -1658,7 +1674,7 @@ mod interactive_first {
     }
 
     fn adm(policy: SlotPolicy, free: usize) -> Admit {
-        Admit { policy, free, live_interactive: 0, interactive_waiting: false, next_interactive: None, next_batch: Some(0) }
+        Admit { policy, free, live_interactive: 0, interactive_waiting: false, next_interactive: None, next_batch: Some(0), free_ready: true, busy_ready: false }
     }
 
     #[test]
@@ -1680,6 +1696,12 @@ mod interactive_first {
         assert_eq!(admit_pick(Admit { policy: Preempt, ..full }), Some((3, true)));
         // nothing to preempt when every slot is interactive
         assert_eq!(admit_pick(Admit { policy: Preempt, live_interactive: MAX_WINDOWS, ..full }), None);
+        // a clip whose encoder is built only in a batch window's slot: preempt takes that slot
+        let cold = Admit { next_interactive: Some(2), interactive_waiting: true, free_ready: false, busy_ready: true, ..adm(Preempt, 1) };
+        assert_eq!(admit_pick(cold), Some((2, true)));
+        assert_eq!(admit_pick(Admit { free_ready: true, ..cold }), Some((2, false)));
+        assert_eq!(admit_pick(Admit { busy_ready: false, ..cold }), Some((2, false)), "built nowhere: a free slot");
+        assert_eq!(admit_pick(Admit { policy: Wait, ..cold }), Some((2, false)));
         // reserve: batch never takes the last slot
         assert_eq!(admit_pick(adm(Reserve, 1)), None);
         assert_eq!(admit_pick(adm(Reserve, 2)), Some((0, false)));
