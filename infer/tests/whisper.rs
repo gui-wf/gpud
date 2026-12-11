@@ -280,6 +280,9 @@ fn t4_sampling_is_keyed_not_positional() {
 /// and score bits of `transcribe` (same windows, fixed encoder batches). A window dropped mid-decode
 /// (cancel) and admitted again later decodes to the same bits. Language detection on a free slot,
 /// beside live windows, finds the language `transcribe`'s Auto finds, and disturbs none of them.
+/// Every third window carries an initial prompt (dictation's vocabulary) in the same stream as
+/// windows without one, and equals `transcribe` with that prompt. Windows held out of some steps
+/// (an interactive window decoding alone) resume to the same bits.
 #[test]
 #[ignore]
 fn t4_stream_equals_transcribe() {
@@ -287,8 +290,14 @@ fn t4_stream_equals_transcribe() {
     let wins = &wins[..10];
     let mut dev = open();
     let mut w = load(&mut dev, spirivia_infer::models::whisper::DEFAULT_DEC);
-    let want = run(&mut w, &mut dev, &pcm, wins);
+    let mut want = run(&mut w, &mut dev, &pcm, wins);
     let opts = Decode::whisperx_default();
+    let prompt = w.tokens.prompt("Spirivia, gpud, bubble-gum, light-bulb").unwrap();
+    let prompted = |i: usize| i % 3 == 2;
+    let popts = Decode { prompt: prompt.clone(), ..opts.clone() };
+    for i in (0..wins.len()).filter(|&i| prompted(i)) {
+        w.transcribe(&mut dev, &pcm, &wins[i..i + 1], Lang::Token(50267), &popts, |_, o| want[i] = (o.tokens, o.score.to_bits())).unwrap();
+    }
     let mut s = w.stream(&opts).unwrap();
     let sl = |i: usize| pcm[wins[i].0.min(pcm.len())..wins[i].1.min(pcm.len())].to_vec();
     let mut got: Vec<Option<(Vec<u32>, u32)>> = vec![None; wins.len()];
@@ -303,7 +312,7 @@ fn t4_stream_equals_transcribe() {
         }
         if s.free_slots() > 0 {
             if let Some(i) = queue.pop_front() {
-                w.stream_admit(&mut dev, &mut s, vec![StreamWin { tag: i as u64, window: wins[i], pcm: sl(i), lang: 50267, clip: false }]).unwrap();
+                w.stream_admit(&mut dev, &mut s, vec![StreamWin { tag: i as u64, window: wins[i], pcm: sl(i), lang: 50267, clip: false, prompt: if prompted(i) { prompt.clone() } else { Vec::new() } }]).unwrap();
             }
         }
         // cancel window 1 once it has decoded a few steps; it comes back at the end of the queue
@@ -313,7 +322,8 @@ fn t4_stream_equals_transcribe() {
             queue.push_back(1);
             dropped = true;
         }
-        for (tag, o) in w.stream_step(&mut dev, &mut s).unwrap() {
+        // interactive first: on every third step the even windows hold (they do not step) and resume later
+        for (tag, o) in w.stream_step_held(&mut dev, &mut s, |t| steps % 3 == 0 && t % 2 == 0).unwrap() {
             assert!(o.cost.gpu_s > 0.0 && o.cost.cpu_s > 0.0, "cost attributed");
             got[tag as usize] = Some((o.tokens, o.score.to_bits()));
         }

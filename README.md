@@ -29,7 +29,7 @@ Design, contract and measurements: [docs/design.md](docs/design.md).
 - **Idle unload.** A model unused for `idle_s` (default 300) is unloaded. With nothing loaded and no
   connection for `exit_s`, the process exits and the next connection starts it again.
 - **One device thread.** Every model has its own queue, served round robin one unit at a time, so cancel
-  and pause take effect between units.
+  and pause take effect between units. Interactive requests (dictation) go first at every unit boundary.
 
 ## Protocol
 
