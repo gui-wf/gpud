@@ -205,8 +205,15 @@ pub struct Capabilities {
     pub frames: Vec<String>,
 }
 
+/// Two `waiting` reasons say the same thing when only their figures differ (MiB free and the PSI
+/// value move on every read). The worker tells a new reason at once and the same one every second.
+pub fn same_reason(a: &str, b: &str) -> bool {
+    let k = |s: &str| s.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
+    k(a) == k(b)
+}
+
 /// A `waiting` frame: the worker holds the request (it is not refused) and says why: the memory
-/// gate ("whisper-large-v3-turbo needs about 2600 MiB; ... memory PSI 23.2 in your apps"), batch
+/// gate ("whisper-large-v3-turbo waits to load: memory PSI 23.2 in your apps"), batch
 /// work deferred under the person's memory pressure, a full queue, a GPU slice over budget. It comes
 /// at once and then about every second while the request is held. `busy` follows only if the
 /// request's `deadline_s` passes while it is held.

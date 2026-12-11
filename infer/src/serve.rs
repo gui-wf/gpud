@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use spirivia_infer_client::{Cost, Fail, PROTOCOL, MAX_FRAME, default_socket, f32_bytes, f32s, read_frame, write_frame};
-use spirivia_infer_client::{Class, GenerateRequest, Generated, Meta, PROMPT_MAX_BYTES};
+use spirivia_infer_client::{same_reason, Class, GenerateRequest, Generated, Meta, PROMPT_MAX_BYTES};
 pub const WHISPER: &str = "whisper-large-v3-turbo";
 pub const PARAKEET: &str = "parakeet-tdt-0.6b-v3";
 pub const W2V: &str = "wav2vec2-xlsr-53-pt";
@@ -604,7 +604,7 @@ fn wait_step(w: &mut Wait, hold: Option<(String, Option<f64>)>, since: Instant, 
         let retry = est.map(|e| e.ceil().max(1.0) as u64).unwrap_or(5);
         return WaitAct::Busy(Fail::Busy { retry_after_s: retry, why: format!("{reason} (held {waited:.1} s, past deadline_s {d})") });
     }
-    let due = w.reason.as_deref() != Some(reason.as_str()) || w.beat.is_none_or(|b| now.saturating_duration_since(b) >= WAIT_BEAT);
+    let due = w.reason.as_deref().is_none_or(|r| !same_reason(r, &reason)) || w.beat.is_none_or(|b| now.saturating_duration_since(b) >= WAIT_BEAT);
     if !due { return WaitAct::Nothing; }
     let mut f = json!({"type": "waiting", "reason": reason, "waited_s": (waited * 10.0).round() / 10.0});
     if let Some(e) = est { f["estimate_s"] = json!((e * 10.0).round() / 10.0); }
@@ -965,7 +965,9 @@ impl DeviceState {
             // evict the least recently used model with no queued or live work
             let idle: Vec<String> = self.loaded.keys().filter(|m| !self.busy(m)).cloned().collect();
             let Some(victim) = idle.into_iter().min_by_key(|m| self.last_use.get(m).copied().unwrap_or_else(Instant::now)) else {
-                return Err(Fail::Busy { retry_after_s: 30, why: format!("{model} needs about {need_mb} MiB; {avail} MiB available (reserve {} MiB), {}", self.cfg.reserve_mb, psi_reason(psi, src)) });
+                let why = if psi > self.cfg.psi_limit { format!("{model} waits to load: {}", psi_reason(psi, src)) }
+                    else { format!("{model} needs about {need_mb} MiB; {avail} MiB available (reserve {} MiB)", self.cfg.reserve_mb) };
+                return Err(Fail::Busy { retry_after_s: 30, why });
             };
             self.unload(&victim);
         }
@@ -2174,6 +2176,10 @@ mod admission {
         let WaitAct::Beat(f) = wait_step(&mut w, why(), t0, None, t0) else { panic!("no frame at once") };
         assert_eq!((f["type"].as_str(), f["reason"].as_str(), f.get("estimate_s")), (Some("waiting"), Some("memory PSI 23.2 in your apps"), None));
         assert_eq!(wait_step(&mut w, why(), t0, None, t0 + S / 2), WaitAct::Nothing, "not before the beat");
+        // only the figures moved: the same reason, told at the beat
+        assert_eq!(wait_step(&mut w, Some(("memory PSI 24.9 in your apps".into(), None)), t0, None, t0 + S * 6 / 10), WaitAct::Nothing);
+        assert!(same_reason("x needs about 2580 MiB; 40313 MiB available", "x needs about 2580 MiB; 40320 MiB available"));
+        assert!(!same_reason("memory PSI 23.2 in your apps", "batch work waits while memory PSI 23.2 in your apps"));
         assert!(matches!(wait_step(&mut w, why(), t0, None, t0 + S), WaitAct::Beat(_)), "a beat each second");
         // a new reason is told at once, with its estimate
         let WaitAct::Beat(f) = wait_step(&mut w, Some(("slice".into(), Some(1.26))), t0, None, t0 + S + S / 10) else { panic!("a changed reason is told at once") };
