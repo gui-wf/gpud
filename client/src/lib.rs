@@ -80,7 +80,9 @@ impl Cost {
 /// The worker's answer that is not a result: an `error` frame `{type: "error", kind, message}`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fail {
-    /// No room now (memory, queue length, a slice over budget): retry after `retry_after_s`.
+    /// The request was held (memory, queue length, a slice over budget) until its own `deadline_s`
+    /// passed: retry after `retry_after_s`. A worker that holds requests (it lists `waiting` in its
+    /// frames) never answers busy to a request without a deadline: that one waits.
     Busy { retry_after_s: u64, why: String },
     /// The caller's job is paused; its work waits, new work is refused.
     Paused,
@@ -197,6 +199,33 @@ pub struct Capabilities {
     pub classes: Vec<String>,
     #[serde(default)]
     pub fields: Vec<String>,
+    /// Frame kinds besides part, done and error that the worker sends to a client that asks for
+    /// them in its hello (`waiting`). Empty from a worker that predates them.
+    #[serde(default)]
+    pub frames: Vec<String>,
+}
+
+/// Two `waiting` reasons say the same thing when only their figures differ (MiB free and the PSI
+/// value move on every read). The worker tells a new reason at once and the same one every second.
+pub fn same_reason(a: &str, b: &str) -> bool {
+    let k = |s: &str| s.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
+    k(a) == k(b)
+}
+
+/// A `waiting` frame: the worker holds the request (it is not refused) and says why: the memory
+/// gate ("whisper-large-v3-turbo waits to load: memory PSI 23.2 in your apps"), batch
+/// work deferred under the person's memory pressure, a full queue, a GPU slice over budget. It comes
+/// at once and then about every second while the request is held. `busy` follows only if the
+/// request's `deadline_s` passes while it is held.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct Waiting {
+    pub reason: String,
+    /// Seconds since the request arrived.
+    #[serde(default)]
+    pub waited_s: f64,
+    /// Seconds until the worker expects to try it again, when it knows.
+    #[serde(default)]
+    pub estimate_s: Option<f64>,
 }
 
 /// Longest transcribe `prompt`, in bytes (the worker keeps its last 223 tokens, as faster-whisper).
@@ -436,7 +465,14 @@ impl From<std::io::Error> for Error { fn from(e: std::io::Error) -> Self { Error
 
 /// One connection to the worker. Requests on a connection are answered in order; a request that is
 /// running when the connection closes is dropped by the worker.
-pub struct Client { s: LocalStream, caps: Capabilities }
+///
+/// The client asks for `waiting` frames in its hello. Every call reads them and hands them to the
+/// callback set with `on_waiting` (none set: they are read and dropped), so a held request never
+/// looks like an answer. Each frame also proves the worker alive within a reply timeout.
+pub struct Client { s: LocalStream, caps: Capabilities, on_wait: Option<OnWaiting> }
+
+/// What `Client::on_waiting` keeps.
+type OnWaiting = Box<dyn FnMut(&Waiting) + Send>;
 
 impl Client {
     /// `default_socket()`.
@@ -449,11 +485,22 @@ impl Client {
     pub fn connect_timeout(p: &Path, t: Option<Duration>) -> Result<Client, Error> {
         let mut s = LocalStream::connect(p)?;
         s.set_read_timeout(t)?;
-        write_frame(&mut s, &json!({"op": "hello", "version": PROTOCOL}), &[])?;
+        write_frame(&mut s, &json!({"op": "hello", "version": PROTOCOL, "frames": ["waiting"]}), &[])?;
         let (h, _) = read_frame(&mut s)?;
         if h["type"] != "hello" { return Err(Error::Worker(Fail::from_json(&h))); }
         let caps = serde_json::from_value(h["capabilities"].clone()).unwrap_or_default();
-        Ok(Client { s, caps })
+        Ok(Client { s, caps, on_wait: None })
+    }
+
+    /// Hear every `waiting` frame (why a request is held) on this connection, in every call.
+    pub fn on_waiting(&mut self, f: impl FnMut(&Waiting) + Send + 'static) { self.on_wait = Some(Box::new(f)); }
+
+    fn waiting(&mut self, r: &Value) {
+        if let Some(f) = self.on_wait.as_mut() {
+            // a frame this client cannot read still means "held", never an answer
+            let w = serde_json::from_value::<Waiting>(r.clone()).unwrap_or_else(|_| Waiting { reason: r["reason"].to_string(), ..Waiting::default() });
+            f(&w);
+        }
     }
 
     /// A read timeout for every reply (None: wait as long as the work takes).
@@ -480,6 +527,7 @@ impl Client {
             let r: Value = serde_json::from_slice(&t).map_err(|e| Error::Protocol(e.to_string()))?;
             match r["type"].as_str() {
                 Some("part") => on_part(&r),
+                Some("waiting") => self.waiting(&r),
                 Some("error") => return Err(Error::Worker(Fail::from_json(&r))),
                 _ => return Ok((t, b)),
             }
@@ -541,6 +589,7 @@ impl Client {
         loop {
             let (r, _) = read_frame(&mut self.s)?;
             match r["type"].as_str() {
+                Some("waiting") => self.waiting(&r),
                 Some("part") => {
                     let p: GenPart = serde_json::from_value(r).map_err(|e| Error::Protocol(format!("generate part: {e}")))?;
                     if !on_part(&p) {
@@ -676,6 +725,48 @@ mod tests {
         assert_eq!(f(json!(0.01)), Fail::Busy { retry_after_s: 1, why: String::new() });
         assert_eq!(f(json!(30)), Fail::Busy { retry_after_s: 30, why: String::new() });
         assert_eq!(f(Value::Null), Fail::Busy { retry_after_s: 5, why: String::new() });
+    }
+
+    /// A worker that holds a request: `waiting` frames, then the answer. The callback hears each
+    /// frame, the call returns the answer; without a callback the frames are skipped.
+    #[cfg(unix)]
+    #[test]
+    fn waiting_frames_reach_the_callback_and_never_end_a_call() {
+        use std::sync::{Arc, Mutex};
+        let d = std::env::temp_dir().join(format!("gpud-client-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("s.sock");
+        let l = spirivia_ipc::LocalListener::bind(&p).unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let mut s = l.accept().unwrap();
+                let (h, _) = read_frame(&mut s).unwrap();
+                assert_eq!(h["frames"], json!(["waiting"]), "the client asks for waiting frames");
+                write_frame(&mut s, &json!({"type": "hello", "version": PROTOCOL, "capabilities": {"frames": ["waiting"]}}), &[]).unwrap();
+                let (_, _) = read_frame(&mut s).unwrap();
+                write_frame(&mut s, &json!({"type": "waiting", "reason": "memory PSI 23.2 in your apps", "waited_s": 0.0}), &[]).unwrap();
+                write_frame(&mut s, &json!({"type": "waiting", "reason": "memory PSI 23.2 in your apps", "waited_s": 1.0, "estimate_s": 2.5}), &[]).unwrap();
+                write_frame(&mut s, &json!({"type": "waiting", "reason": 7}), &[]).unwrap();
+                write_frame(&mut s, &json!({"type": "done", "windows": [[0, 16000]], "backend": "b", "cost": {"cpu_s": 0.1, "gpu_s": 0.2}}), &[]).unwrap();
+            }
+        });
+        let heard: Arc<Mutex<Vec<Waiting>>> = Arc::default();
+        let mut c = Client::connect(&p).unwrap();
+        assert_eq!(c.capabilities().frames, vec!["waiting".to_string()]);
+        let h = heard.clone();
+        c.on_waiting(move |w| h.lock().unwrap().push(w.clone()));
+        let v = c.vad(&[0.0; 16], "", &Meta::default()).unwrap();
+        assert_eq!(v.windows, vec![(0, 16000)]);
+        let heard = heard.lock().unwrap().clone();
+        assert_eq!(heard.len(), 3);
+        assert_eq!((heard[0].reason.as_str(), heard[1].estimate_s), ("memory PSI 23.2 in your apps", Some(2.5)));
+        assert_eq!(heard[2].reason, "7", "an unreadable waiting frame still reads as held");
+        // no callback: skipped
+        let mut c = Client::connect(&p).unwrap();
+        assert_eq!(c.vad(&[0.0; 16], "", &Meta::default()).unwrap().backend, "b");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
