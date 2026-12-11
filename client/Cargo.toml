@@ -2,10 +2,11 @@
 name = "spirivia-infer-client"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "MIT"
 description = "Client of spirivia-gpud: the wire protocol's frames and types, and a blocking Unix-socket client. No Vulkan."
 
 [dependencies]
 spirivia-paths = { workspace = true }
+spirivia-ipc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

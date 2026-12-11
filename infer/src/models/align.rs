@@ -63,6 +63,14 @@ pub fn dict_from_vocab(json: &str) -> Result<Dict, String> {
     Ok(d)
 }
 
+/// torchaudio WAV2VEC2_ASR_BASE_960H's labels (`bundle.get_labels()`), the en aligner's vocabulary.
+pub const EN_LABELS: [&str; 29] = ["-", "|", "E", "T", "A", "O", "N", "I", "H", "S", "R", "D", "L", "U", "M", "W", "C", "F", "G", "Y", "P", "B", "V", "K", "'", "X", "J", "Q", "Z"];
+
+/// whisperx's dictionary for a torchaudio bundle: `{c.lower(): i for i, c in enumerate(labels)}`.
+pub fn dict_from_labels(labels: &[&str]) -> Dict {
+    labels.iter().enumerate().map(|(i, c)| (py_lower(c), i as i64)).collect()
+}
+
 fn py_isspace(c: char) -> bool { c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c) }
 fn py_lower(s: &str) -> String { s.chars().flat_map(|c| c.to_lowercase()).collect() }
 fn py_strip(s: &[char]) -> String {

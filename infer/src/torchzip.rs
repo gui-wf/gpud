@@ -194,13 +194,22 @@ pub struct Tensor { pub shape: Vec<u64>, pub data: Vec<f32> }
 
 /// The float32 tensors of the dict at `key` of the checkpoint's top-level dict (`state_dict`).
 pub fn state_dict(path: &std::path::Path, key: &str) -> Result<BTreeMap<String, Tensor>, Error> {
+    load(path, Some(key))
+}
+
+/// The float32 tensors of a checkpoint that is itself the state dict (torchaudio's bundles).
+pub fn state_dict_top(path: &std::path::Path) -> Result<BTreeMap<String, Tensor>, Error> {
+    load(path, None)
+}
+
+fn load(path: &std::path::Path, key: Option<&str>) -> Result<BTreeMap<String, Tensor>, Error> {
     let file = std::fs::File::open(path)?;
     let z = unsafe { memmap2::Mmap::map(&file)? };
     let mem = members(&z)?;
     let (pkl, &(po, pl)) = mem.iter().find(|(n, _)| n.ends_with("/data.pkl") || n.as_str() == "data.pkl").ok_or_else(|| bad("no data.pkl"))?;
     let prefix = &pkl[..pkl.len() - "data.pkl".len()];
     let top = unpickle(&z[po..po + pl])?;
-    let sd = top.get(key).ok_or_else(|| bad(format!("no {key}")))?;
+    let (sd, key) = match key { Some(k) => (top.get(k).ok_or_else(|| bad(format!("no {k}")))?, k), None => (top, "the top level") };
     let Val::Dict(d) = sd else { return Err(bad(format!("{key} is not a dict"))) };
     let mut out = BTreeMap::new();
     for (k, v) in d.borrow().iter() {

@@ -425,7 +425,7 @@ fn vocoder(c: &mut Ctx, mut y: T, f: usize) -> Result<T, Error> {
             t, Some(dww), dw, Some(dwb), None)?;
         let ln = c.inter(&format!("up{u}.ln.y"), l * LAT);
         let (g, bt) = (c.w(&format!("up{u}.lng"))?, c.w(&format!("up{u}.lnb"))?);
-        ops::norm(&mut c.b, &format!("up{u}.ln"), NormContract { MODE: 0, IN_F32: true, OUT_F32: true }, NormPush { rows: l as u32, W: LAT as u32, ldi: LAT as u32, ldo: LAT as u32, gridx: 0, eps: 1e-6 }, dw, ln, Some(g), Some(bt))?;
+        ops::norm(&mut c.b, &format!("up{u}.ln"), NormContract { MODE: 0, IN_F32: true, OUT_F32: true }, NormPush { rows: l as u32, W: LAT as u32, ldi: LAT as u32, ldo: LAT as u32, gridx: 0, eps: 1e-6, rpb: 0, rbase: 0 }, dw, ln, Some(g), Some(bt))?;
         let p1 = c.mm(&format!("up{u}.pw1"), ln, l, LAT, &format!("up{u}.pw1"), 4 * LAT, Some(&format!("up{u}.pw1b")), 1, None, None)?;
         y = c.mm(&format!("up{u}.pw2"), p1, l, 4 * LAT, &format!("up{u}.pw2"), LAT, Some(&format!("up{u}.pw2b")), 0, Some(t), None)?;
     }

@@ -1,0 +1,23 @@
+{
+ "source": "hand-written: every keyword the constraint enforces, alone and nested",
+ "schemas": [
+  {"id": "dns-record", "summary": "create a DNS record: set the TTL to 300 and proxy it",
+   "schema": {"type": "object", "properties": {"type": {"type": "string", "enum": ["A", "AAAA", "CNAME", "TXT"]}, "name": {"type": "string", "minLength": 1, "maxLength": 253},
+     "ttl": {"type": "integer", "minimum": 60, "maximum": 86400}, "proxied": {"type": "boolean"}, "comment": {"type": ["string", "null"], "maxLength": 100}},
+     "required": ["type", "name", "ttl"], "additionalProperties": false}},
+  {"id": "purge", "summary": "purge the cache for these tags",
+   "schema": {"type": "object", "properties": {"tags": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9-]+$", "maxLength": 32}, "minItems": 1, "maxItems": 5},
+     "zone_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}, "required": ["tags", "zone_id"], "additionalProperties": false}},
+  {"id": "numbers", "summary": "literals that prefix each other, negative bounds, const",
+   "schema": {"type": "object", "properties": {"level": {"enum": [1, 10, 100, -1.5, null, true, "x"]}, "offset": {"type": "integer", "minimum": -40, "maximum": -3},
+     "version": {"const": "v2"}, "weight": {"type": "number"}}, "required": ["level", "offset", "version", "weight"], "additionalProperties": false}},
+  {"id": "nested", "summary": "a list of rules, each an object with an open settings map",
+   "schema": {"type": "object", "properties": {"rules": {"type": "array", "maxItems": 3, "items": {"type": "object",
+     "properties": {"expression": {"type": "string", "maxLength": 80}, "action": {"enum": ["block", "challenge", "skip"]}, "enabled": {"type": "boolean"}},
+     "required": ["expression", "action"], "additionalProperties": {"type": ["integer", "boolean"]}}}, "note": false}, "required": ["rules"]}},
+  {"id": "top-integer", "summary": "a bare bounded integer at the top level", "schema": {"type": "integer", "minimum": 5, "maximum": 1234}},
+  {"id": "top-enum", "summary": "a bare enum at the top level", "schema": {"enum": ["yes", "no", 3, 30]}},
+  {"id": "any", "summary": "the schema true: any JSON value", "schema": true},
+  {"id": "empty-array", "summary": "items false: only []", "schema": {"type": "array", "items": false}}
+ ]
+}

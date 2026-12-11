@@ -4,6 +4,7 @@
 //!   spirivia-infer verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate]
 //!                                                warm-up battery + gate, pipeline binaries, blob hashes
 //!   spirivia-infer pack-w2v SAFETENSORS BLOB      pack the wav2vec2 checkpoint into a weight blob
+//!   spirivia-infer pack-w2v-en PTH BLOB            pack torchaudio's en wav2vec2 (base 960h) into a weight blob
 //!   spirivia-infer align --blob BLOB --req REQ.json [--precision f16|split] [--batch N] [--out OUT.json] [--validate]
 //!                                                whisperx align (pt) with wav2vec2 emissions on the GPU;
 //!                                                REQ is the generator's align fixture shape (audio .f32
@@ -72,6 +73,7 @@ fn main() {
         Some("whisper") => whisper(&args),
         Some("align") => align_cmd(&args),
         Some("pack-w2v") => pack_w2v(&args),
+        Some("pack-w2v-en") => pack_w2v_en(&args),
         Some("pack-resnet") => pack_resnet(&args),
         Some("embed") => embed(&args),
         Some("pack-nemotron") => pack_nemotron(&args),
@@ -87,7 +89,7 @@ fn main() {
         Some("pack-qwen-codec") => pack_qwen_codec(&args),
         Some("qwen-codec") => qwen_codec(&args),
         Some("qwen-say") => qwen_say(&args),
-        _ => { eprintln!("usage: spirivia-infer facts | verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate] | bench [--rounds N] [--json FILE] | pack-w2v SAFETENSORS BLOB | align --blob BLOB --req REQ.json [--precision f16|split] [--batch N] [--out OUT.json] [--validate]"); std::process::exit(2) }
+        _ => { eprintln!("usage: spirivia-infer facts | verify [--cache DIR] [--probe-dir DIR] [--blob FILE] [--validate] | bench [--rounds N] [--json FILE] | pack-w2v SAFETENSORS BLOB | pack-w2v-en PTH BLOB | align --blob BLOB --req REQ.json [--precision f16|split] [--batch N] [--out OUT.json] [--validate]"); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e}"); std::process::exit(1); }
 }
@@ -328,6 +330,13 @@ fn pack_w2v(args: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
+fn pack_w2v_en(args: &[String]) -> Result<(), Error> {
+    let (src, dst) = (args.get(2).ok_or_else(|| Error::Input("PTH".into()))?, args.get(3).ok_or_else(|| Error::Input("BLOB".into()))?);
+    let e = spirivia_infer::models::wav2vec2::pack_torchaudio(&PathBuf::from(src), &PathBuf::from(dst))?;
+    println!("packed {} entries into {dst}", e.len());
+    Ok(())
+}
+
 fn bits(v: &serde_json::Value) -> Option<f64> { v.as_str().and_then(|s| u64::from_str_radix(s, 16).ok()).map(f64::from_bits) }
 fn bits_s(x: Option<f64>) -> serde_json::Value { x.map(|v| serde_json::Value::String(format!("{:016x}", v.to_bits()))).unwrap_or(serde_json::Value::Null) }
 
@@ -371,7 +380,7 @@ fn align_cmd(args: &[String]) -> Result<(), Error> {
     let wall_em = w0.elapsed().as_secs_f64();
     let c_em = cpu_s() - c0;
     let mut ems: Vec<Option<align::Emission>> = vec![None; preps.len()];
-    for ((i, _), e) in waves.iter().zip(em) { ems[*i] = Some(align::Emission { frames: e.len() / w2v::VOCAB as usize, vocab: w2v::VOCAB as usize, data: e }); }
+    for ((i, _), e) in waves.iter().zip(em) { ems[*i] = Some(align::Emission { frames: e.len() / eng.weights.arch.vocab as usize, vocab: eng.weights.arch.vocab as usize, data: e }); }
     let c1 = cpu_s();
     let res = align::align(&segs, &spans, &dict, &preps, &ems);
     let c_host = cpu_s() - c1;
@@ -676,12 +685,19 @@ fn granite_lm(args: &[String]) -> Result<(), Error> {
             g.encode(&granite_lm::render(&msgs)?)?
         };
         let forced: Option<Vec<u32>> = l["forced"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect());
+        // decode options per line, as `generate` takes them (temperature, top_k, top_p, seed, schema)
+        let schema = match l.get("schema") {
+            Some(s) => Some(std::sync::Arc::new(spirivia_infer::json_schema::Grammar::compile(s).map_err(|e| Error::Input(format!("schema: {e}")))?)),
+            None => None,
+        };
+        let sampling = granite_lm::Sampling { temperature: l["temperature"].as_f64().unwrap_or(0.0) as f32, top_k: l["top_k"].as_u64().unwrap_or(0) as usize,
+            top_p: l["top_p"].as_f64().unwrap_or(1.0) as f32, seed: l["seed"].as_u64().unwrap_or(0), stop: Vec::new(), schema };
         let (a, tw) = (cpu_s(), std::time::Instant::now());
-        let run = g.generate(&mut dev, ids.clone(), max_new, forced, keep)?;
+        let run = g.generate_with(&mut dev, ids.clone(), max_new, forced, keep, sampling)?;
         let (cpu, wall) = (cpu_s() - a, tw.elapsed().as_secs_f64());
         cw += cpu; gw += run.cost.gpu_s; ww += wall; ptok += ids.len(); ntok += run.tokens.len();
         let steps: Vec<serde_json::Value> = run.steps.iter().map(|s| serde_json::json!({"top": s.top.iter().map(|(i, v)| serde_json::json!([i, v])).collect::<Vec<_>>(), "lse": s.lse})).collect();
-        writeln!(out, "{}", serde_json::json!({"id": l["id"], "prompt_ids": ids, "tokens": run.tokens, "text": g.text(&run), "steps": steps,
+        writeln!(out, "{}", serde_json::json!({"id": l["id"], "prompt_ids": ids, "tokens": run.tokens, "text": g.text(&run), "steps": steps, "finish": run.finish.name(),
             "cached": run.reused, "cpu_s": cpu, "engine_cpu_s": run.cost.cpu_s, "gpu_s": run.cost.gpu_s, "wall_s": wall}))?;
         out.flush()?;
         eprintln!("granite-lm: line {} pt={} cached={} gen={} cpu={cpu:.2} gpu={:.2} wall={wall:.2} max_slice={:.1}ms", l["id"], ids.len(), run.reused, run.tokens.len(), run.cost.gpu_s, g.max_slice_ms);
@@ -691,6 +707,7 @@ fn granite_lm(args: &[String]) -> Result<(), Error> {
         "lines": lines.len(), "prompt_tokens": ptok, "gen_tokens": ntok, "dec": dec.name(), "buckets": g.prefill_buckets(),
         "cpu_load_s": c_load - c0, "gpu_load_s": gpu_load, "wall_load_s": wall_load,
         "cpu_work_s": cw, "gpu_work_s": gw, "wall_work_s": ww, "cpu_total_s": cpu_s() - c0, "max_slice_ms": g.max_slice_ms,
+        "mask_s": g.mask_s, "max_mask_ms": g.max_mask_ms,
         "validation_messages": msgs.len(), "backend": g.backend(&dev).hex(),
     }));
     if !msgs.is_empty() { eprintln!("validation:\n{}", msgs.iter().take(20).cloned().collect::<Vec<_>>().join("\n")); }

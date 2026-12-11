@@ -29,7 +29,7 @@ Design, contract and measurements: [docs/design.md](docs/design.md).
 - **Idle unload.** A model unused for `idle_s` (default 300) is unloaded. With nothing loaded and no
   connection for `exit_s`, the process exits and the next connection starts it again.
 - **One device thread.** Every model has its own queue, served round robin one unit at a time, so cancel
-  and pause take effect between units.
+  and pause take effect between units. Interactive requests (dictation) go first at every unit boundary.
 
 ## Protocol
 
@@ -50,7 +50,22 @@ A `generate` request takes either `prompt` or chat `messages`, never both:
  "max_tokens": 512, "temperature": 0.7, "top_p": 0.9, "top_k": 40, "seed": 7, "stop": ["\n\n"]}
 ```
 
-Its `done` frame carries `text`, `finish_reason`, `tokens` and `prompt_tokens`.
+Its `done` frame carries `text`, `finish_reason`, `tokens` and `prompt_tokens`. With `"schema": {...}` (a JSON
+Schema) every token is chosen among those that keep the text a prefix of a value the schema accepts, so a `stop`
+finish is a complete, valid value; a keyword the worker cannot enforce is refused as `input`. Without a schema
+the output is the same, bit for bit, as before the option existed.
+
+With `"stream": true` the reply streams: one `part` frame per decode step,
+`{"type": "part", "text": "...", "tokens": [id], "channel": "text"}`, then the same `done` frame. A part's
+`text` holds back what a later token can still change (an incomplete UTF-8 sequence, a tail that may grow
+into a stop string), so the parts' texts concatenated equal `done.text` and their tokens equal
+`done.tokens`. Streaming changes no token. Without `stream` the frames are the ones sent before the field
+existed.
+
+A client that closes its connection drops its request (any op: its queued windows and decoder slots go
+too): the worker watches every connection waiting on work for a hangup (every 20 ms; a client that only
+shut down its writing half and still reads is not a hangup), so a dropped generation frees the model within a decode step or two,
+streaming or not. `cancel` with the job id does the same from another connection.
 
 `client/` (crate `spirivia-infer-client`) holds the frame format, the request and reply types and a
 blocking client. It has no Vulkan dependency.
@@ -97,4 +112,6 @@ variables; see `infer/tests/`.
 
 ## Licence
 
-AGPL-3.0-or-later. See [LICENSE](LICENSE).
+The client-side crates `client/`, `ipc/` and `paths/` are MIT (see [LICENSE-MIT](LICENSE-MIT)), so
+programs that only talk to gpud can link them under MIT. They depend on no other crate in this workspace.
+Everything else, including `infer/` and the gpud server, is AGPL-3.0-or-later (see [LICENSE](LICENSE)).

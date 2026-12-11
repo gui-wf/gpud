@@ -2,7 +2,10 @@
 // K4 norm: one workgroup per row of W elements. LayerNorm two-pass: mean, then variance of (x - mean),
 // each a strided per-thread sequential sum followed by a fixed shared-memory tree of WG. Then
 // y = (x - mean) * rsqrt(var + eps) * g + b. MODE 0: affine per column (LayerNorm), 1: affine per row
-// (GroupNorm with one channel per group over time, wav2vec2's first extractor layer), 2: no affine.
+// (GroupNorm with one channel per group over time), 2: no affine, 3: GroupNorm with one channel per
+// group over a masked time length (wav2vec2 base's first extractor layer, batched): rows are
+// (slot, channel) pairs of `rpb` channels per slot, row `rbase + row` normalises over its slot's first
+// lens[slot] (at most W) elements with gamma/beta of its channel, and writes +0.0 beyond them.
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
@@ -17,8 +20,9 @@ layout(std430, binding = 1) writeonly buffer BufO16 { float16_t o16[]; };
 layout(std430, binding = 1) writeonly buffer BufO32 { float o32[]; };
 layout(std430, binding = 2) readonly buffer BufG { float gamma[]; };
 layout(std430, binding = 3) readonly buffer BufB { float beta[]; };
+layout(std430, binding = 4) readonly buffer BufL { uint lens[]; };
 
-layout(push_constant) uniform Push { uint rows; uint W; uint ldi; uint ldo; uint gridx; float eps; } p;
+layout(push_constant) uniform Push { uint rows; uint W; uint ldi; uint ldo; uint gridx; float eps; uint rpb; uint rbase; } p;
 
 shared float red[gl_WorkGroupSize.x];
 
@@ -29,23 +33,32 @@ void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint row = gl_WorkGroupID.y * p.gridx + gl_WorkGroupID.x;
     if (row >= p.rows) return;
+    const uint g = p.rbase + row;
+    const uint ch = MODE == 3u ? g % p.rpb : 0u;
+    // MODE 3 normalises over the slot's own length; an empty slot (length 0) writes +0.0
+    const uint n = MODE == 3u ? min(lens[g / p.rpb], p.W) : p.W;
+    if (n == 0u) {
+        for (uint i = tid; i < p.W; i += WG) { uint k = row * p.ldo + i; if (OUT_F32) o32[k] = 0.0; else o16[k] = float16_t(0.0); }
+        return;
+    }
     precise float s = 0.0;
-    for (uint i = tid; i < p.W; i += WG) s = s + ld(row, i);
+    for (uint i = tid; i < n; i += WG) s = s + ld(row, i);
     red[tid] = s;
     barrier();
     TREE_SUM(red, tid, WG)
-    const float mean = div_acc(red[0], float(p.W));
+    const float mean = div_acc(red[0], float(n));
     barrier();
     precise float v = 0.0;
-    for (uint i = tid; i < p.W; i += WG) { precise float d = ld(row, i) - mean; v = fma(d, d, v); }
+    for (uint i = tid; i < n; i += WG) { precise float d = ld(row, i) - mean; v = fma(d, d, v); }
     red[tid] = v;
     barrier();
     TREE_SUM(red, tid, WG)
-    const float inv = rsqrt_acc(div_acc(red[0], float(p.W)) + p.eps);
+    const float inv = rsqrt_acc(div_acc(red[0], float(n)) + p.eps);
     for (uint i = tid; i < p.W; i += WG) {
         precise float y = (ld(row, i) - mean) * inv;
         if (MODE == 0u) y = fma(y, gamma[i], beta[i]);
         else if (MODE == 1u) y = fma(y, gamma[row], beta[row]);
+        else if (MODE == 3u) y = i < n ? fma(y, gamma[ch], beta[ch]) : 0.0;
         uint k = row * p.ldo + i;
         if (OUT_F32) o32[k] = y; else o16[k] = float16_t(y);
     }

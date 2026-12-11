@@ -214,7 +214,7 @@ impl Ctx<'_> {
     /// LayerNorm of f32 rows into f32 (the residual stream) and its f16 copy (the next GEMM's input).
     fn ln(&mut self, label: &str, rows: u32, x: T, y32: T, y16: Option<T>, g: &str) -> Result<(), Error> {
         let (gm, bt) = (self.wt(&format!("{g}.g"))?, self.wt(&format!("{g}.beta"))?);
-        ops::norm(&mut self.b, label, NormContract { MODE: 0, IN_F32: true, OUT_F32: true }, NormPush { rows, W: D, ldi: D, ldo: D, gridx: 0, eps: EPS }, x, y32, Some(gm), Some(bt))?;
+        ops::norm(&mut self.b, label, NormContract { MODE: 0, IN_F32: true, OUT_F32: true }, NormPush { rows, W: D, ldi: D, ldo: D, gridx: 0, eps: EPS, rpb: 0, rbase: 0 }, x, y32, Some(gm), Some(bt))?;
         let Some(y16) = y16 else { return Ok(()) };
         ops::eltwise(&mut self.b, &format!("{label}.f16"), EltwiseContract { OP: 11, IN_F32: true, OUT_F32: false }, EltwisePush { n: rows * D, rows: 0, cols: 0, is0: 0, is1: 0, os0: 0, os1: 0 }, y32, None, y16)
     }

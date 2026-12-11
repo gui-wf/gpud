@@ -79,7 +79,7 @@ fn whisper(c: &mut Ctx) -> Result<(), Error> {
         if kern == wh::DEFAULT_DEC {
             for nb in 1..=wh::MAX_WINDOWS {
                 for slot0 in 0..=(wh::MAX_WINDOWS - nb) {
-                    c.one(format!("whisper encoder nb={nb} slot0={slot0} taps=false"), |d| wh::build_encoder_at(d, &w.weights, &w.cross, nb, slot0, false), |p, d| p.prog.free(d));
+                    c.one(format!("whisper encoder nb={nb} slot0={slot0} taps=false"), |d| wh::build_encoder_at(d, &w.weights, &w.cross, nb, slot0, wh::ENC_T, false), |p, d| p.prog.free(d));
                 }
             }
             c.one("whisper encoder nb=1 slot0=0 taps=true".into(), |d| wh::build_encoder(d, &w.weights, &w.cross, 1, true), |p, d| p.prog.free(d));

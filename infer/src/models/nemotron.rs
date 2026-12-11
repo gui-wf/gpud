@@ -263,7 +263,7 @@ impl Ctx<'_> {
     }
     fn ln(&mut self, label: &str, rows: u32, x: T, y: T, g: &str, bt: &str) -> Result<(), Error> {
         let (g, bt) = (self.wt(g)?, self.wt(bt)?);
-        ops::norm(&mut self.b, label, NormContract { MODE: 0, IN_F32: true, OUT_F32: true }, NormPush { rows, W: D, ldi: D, ldo: D, gridx: 0, eps: EPS }, x, y, Some(g), Some(bt))
+        ops::norm(&mut self.b, label, NormContract { MODE: 0, IN_F32: true, OUT_F32: true }, NormPush { rows, W: D, ldi: D, ldo: D, gridx: 0, eps: EPS, rpb: 0, rbase: 0 }, x, y, Some(g), Some(bt))
     }
 }
 

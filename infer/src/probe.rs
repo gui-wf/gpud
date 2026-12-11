@@ -83,7 +83,7 @@ fn build(caps: &crate::caps::Caps) -> Result<Bat, Error> {
     let tg = s.in32("gamma", k as usize, 1.0);
     let tbeta = s.in32("beta", k as usize, 0.2);
     let to = s.out("norm", (m * k * 4) as u64);
-    ops::forced::norm(&mut s.b, "k4", NormSpec { WG_X: 256, MODE: 0, IN_F32: false, OUT_F32: true }, NormPush { rows: m, W: k, ldi: k, ldo: k, gridx: 0, eps: 1e-5 }, ta, to, Some(tg), Some(tbeta))?;
+    ops::forced::norm(&mut s.b, "k4", NormSpec { WG_X: 256, MODE: 0, IN_F32: false, OUT_F32: true }, NormPush { rows: m, W: k, ldi: k, ldo: k, gridx: 0, eps: 1e-5, rpb: 0, rbase: 0 }, ta, to, Some(tg), Some(tbeta))?;
     // K5a/b/c/d on one q/k/v set: [t, h=1, d=64]
     let (t, d) = (24u32, 64u32);
     let tq = s.in16("q", (t * d) as usize, 1.0);

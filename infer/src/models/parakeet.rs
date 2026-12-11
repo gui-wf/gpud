@@ -351,7 +351,7 @@ impl Ctx<'_> {
     }
     fn ln(&mut self, label: &str, rows: u32, x: T, y: T, g: &str) -> Result<(), Error> {
         let (gg, bt) = (self.wt(&format!("{g}.g"))?, self.wt(&format!("{g}.b"))?);
-        ops::norm(&mut self.b, label, NormContract { MODE: 0, IN_F32: true, OUT_F32: true }, NormPush { rows, W: D, ldi: D, ldo: D, gridx: 0, eps: EPS }, x, y, Some(gg), Some(bt))
+        ops::norm(&mut self.b, label, NormContract { MODE: 0, IN_F32: true, OUT_F32: true }, NormPush { rows, W: D, ldi: D, ldo: D, gridx: 0, eps: EPS, rpb: 0, rbase: 0 }, x, y, Some(gg), Some(bt))
     }
     fn gemv(&mut self, label: &str, wname: &str, bias: Option<&str>, rows: u32, n: u32, k: u32, x: T, xoff: u64, y: T, res: Option<T>) -> Result<(), Error> {
         let w = self.wt(wname)?;

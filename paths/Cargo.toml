@@ -4,7 +4,7 @@ description = "Where Spirivia's files live on each platform, and the platform se
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-license.workspace = true
+license = "MIT"
 
 [dependencies]
 dirs = { workspace = true }

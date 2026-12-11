@@ -38,6 +38,22 @@ pub const DEC_LAYERS: usize = 4;
 pub const VOCAB: usize = 51866;
 pub const CTX: usize = 448;
 
+/// Short-clip encoder lengths come in steps of CLIP_STEP output frames (5 s); a lone window that
+/// fits in at most CLIP_BUCKETS steps is encoded on that length instead of the full 30 s.
+pub const CLIP_STEP: usize = 250;
+pub const CLIP_BUCKETS: usize = 5;
+/// The shortest clip encoder is CLIP_MIN steps (10 s). On 5 s the decoder repeated a 2 s English
+/// clip ("Open the Spirivia notes. Open the ..."); from 10 s on, the 2 to 15 s test clips decode as
+/// the 30 s window does in English (U1b, 2026-12-07).
+pub const CLIP_MIN: usize = 2;
+
+/// The encoder length (output frames) for one window of `n` samples: its 5 s bucket, else ENC_T.
+pub fn clip_et(n: usize) -> usize {
+    let frames = n.div_ceil(2 * HOP);
+    let et = frames.div_ceil(CLIP_STEP).max(CLIP_MIN) * CLIP_STEP;
+    if et <= CLIP_STEP * CLIP_BUCKETS { et } else { ENC_T }
+}
+
 pub const EOT: u32 = 50257;
 pub const SOT: u32 = 50258;
 pub const LANG0: u32 = 50259;
@@ -77,7 +93,7 @@ impl DecKernel {
 }
 
 /// Decode options (whisperx `TranscriptionOptions`, the subset its batched pipeline passes on).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Decode {
     pub beam_size: usize,
     pub patience: f32,
@@ -92,6 +108,23 @@ pub struct Decode {
     pub best_of: usize,
     pub compression_ratio_threshold: Option<f32>,
     pub log_prob_threshold: Option<f32>,
+    /// faster-whisper's `initial_prompt` as tokens: `<|startofprev|>` then the text's last
+    /// PROMPT_MAX_TOKENS tokens (`Tokens::prompt`), put before every window's SOT. Empty: none.
+    pub prompt: Vec<u32>,
+}
+
+/// The derived Debug of the options as they were before `prompt` existed, with `prompt` only when
+/// there is one: the fingerprint (so `Backend`) of a request without a prompt is unchanged.
+impl std::fmt::Debug for Decode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Decode");
+        d.field("beam_size", &self.beam_size).field("patience", &self.patience).field("length_penalty", &self.length_penalty)
+            .field("max_length", &self.max_length).field("suppress_blank", &self.suppress_blank).field("suppress_tokens", &self.suppress_tokens)
+            .field("fallback", &self.fallback).field("temperatures", &self.temperatures).field("best_of", &self.best_of)
+            .field("compression_ratio_threshold", &self.compression_ratio_threshold).field("log_prob_threshold", &self.log_prob_threshold);
+        if !self.prompt.is_empty() { d.field("prompt", &self.prompt); }
+        d.finish()
+    }
 }
 
 impl Decode {
@@ -99,13 +132,24 @@ impl Decode {
         Decode {
             beam_size: 5, patience: 1.0, length_penalty: 1.0, max_length: 448, suppress_blank: true, suppress_tokens: vec![-1],
             fallback: false, temperatures: vec![0.0, 0.2, 0.4, 0.6, 0.8, 1.0], best_of: 5,
-            compression_ratio_threshold: Some(2.4), log_prob_threshold: Some(-1.0),
+            compression_ratio_threshold: Some(2.4), log_prob_threshold: Some(-1.0), prompt: Vec::new(),
         }
     }
     pub fn with_fallback() -> Decode { Decode { fallback: true, ..Decode::whisperx_default() } }
+    /// The options a [`Stream`] decodes: all but `prompt`, which is per window (its rows are its own).
+    pub fn stream_key(&self) -> Decode { Decode { prompt: Vec::new(), ..self.clone() } }
     /// Everything that decides the tokens, for `Backend`.
     pub fn fingerprint(&self) -> String { format!("{self:?}") }
+    /// The prompt rows of a window in language `lang`: the previous text, then SOT, language, task.
+    pub fn window_prompt(&self, lang: u32) -> Vec<u32> {
+        let mut p = self.prompt.clone();
+        p.extend([SOT, lang, TRANSCRIBE, NO_TIMESTAMPS]);
+        p
+    }
 }
+
+/// faster-whisper keeps the last `max_length // 2 - 1` tokens of the previous text.
+pub const PROMPT_MAX_TOKENS: usize = 223;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang { Token(u32), Auto }
@@ -257,7 +301,7 @@ impl Weights {
 // --------------------------------------------------------------------------------------- tokenizer
 
 /// Byte-level BPE detokeniser (GPT-2 byte map), from the snapshot's vocab.json.
-pub struct Tokens { bytes: Vec<Vec<u8>>, pub lang: HashMap<String, u32> }
+pub struct Tokens { bytes: Vec<Vec<u8>>, pub lang: HashMap<String, u32>, enc: Option<tokenizers::Tokenizer>, sot_prev: Option<u32> }
 
 impl Tokens {
     pub fn load(model_dir: &Path) -> Result<Tokens, Error> {
@@ -281,12 +325,26 @@ impl Tokens {
             if (LANG0..LANG0 + N_LANGS).contains(&id) { lang.insert(s.trim_start_matches("<|").trim_end_matches("|>").to_string(), id); }
         }
         if lang.len() != N_LANGS as usize { return Err(Error::Input(format!("{} language tokens, expected {N_LANGS}", lang.len()))); }
-        Ok(Tokens { bytes, lang })
+        let sot_prev = added.get("<|startofprev|>").and_then(serde_json::Value::as_u64).map(|t| t as u32);
+        // the encoder (for prompts only): a snapshot without tokenizer.json transcribes, without prompts
+        let enc = tokenizers::Tokenizer::from_file(model_dir.join("tokenizer.json")).ok();
+        Ok(Tokens { bytes, lang, enc, sot_prev })
     }
     /// The text of the tokens below EOT (whisperx: `[t for t in tk if t < eot]`, HF ByteLevel decode).
     pub fn text(&self, toks: &[u32]) -> String {
         let b: Vec<u8> = toks.iter().filter(|&&t| t < EOT).flat_map(|&t| self.bytes[t as usize].iter().copied()).collect();
         String::from_utf8_lossy(&b).into_owned()
+    }
+    /// faster-whisper's `initial_prompt` tokens: `<|startofprev|>`, then the last PROMPT_MAX_TOKENS
+    /// of `" " + text.strip()` encoded without special tokens. An empty text is no prompt.
+    pub fn prompt(&self, text: &str) -> Result<Vec<u32>, Error> {
+        let t = text.trim();
+        if t.is_empty() { return Ok(Vec::new()); }
+        let (Some(enc), Some(prev)) = (&self.enc, self.sot_prev) else { return Err(Error::Input("prompt: this whisper snapshot has no tokenizer.json or <|startofprev|>".into())) };
+        let ids = enc.encode(format!(" {t}"), false).map_err(|e| Error::Input(format!("prompt: {e}")))?.get_ids().to_vec();
+        let mut p = vec![prev];
+        p.extend_from_slice(&ids[ids.len().saturating_sub(PROMPT_MAX_TOKENS)..]);
+        Ok(p)
     }
     pub fn lang_code(&self, id: u32) -> Option<&str> { self.lang.iter().find(|(_, v)| **v == id).map(|(k, _)| k.as_str()) }
 }
@@ -360,7 +418,7 @@ impl<'a> Ctx<'a> {
         let (g, bt) = (self.w(&format!("{ln}.g"))?, self.w(&format!("{ln}.b"))?);
         let y = self.inter(&format!("{label}.y"), rows * D * 2);
         ops::norm(&mut self.b, label, NormContract { MODE: 0, IN_F32: in32, OUT_F32: false },
-            NormPush { rows: rows as u32, W: D as u32, ldi: D as u32, ldo: D as u32, gridx: 0, eps: 1e-5 }, x, y, Some(g), Some(bt))?;
+            NormPush { rows: rows as u32, W: D as u32, ldi: D as u32, ldo: D as u32, gridx: 0, eps: 1e-5, rpb: 0, rbase: 0 }, x, y, Some(g), Some(bt))?;
         Ok(y)
     }
     /// Encoder-side GEMM against a packed weight [n, k] (+ bias), optional residual.
@@ -423,61 +481,67 @@ pub fn mel_filters() -> Vec<f32> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_encoder(dev: &mut Device, w: &Weights, cross: &CrossCache, nb: usize, taps: bool) -> Result<EncProg, Error> { build_encoder_at(dev, w, cross, nb, 0, taps) }
+pub fn build_encoder(dev: &mut Device, w: &Weights, cross: &CrossCache, nb: usize, taps: bool) -> Result<EncProg, Error> { build_encoder_at(dev, w, cross, nb, 0, ENC_T, taps) }
 
 /// The encoder of `nb` windows writing cross slots `slot0..slot0 + nb` (the continuous decoder admits
 /// windows into whichever slots are free). Only the cross K/V views move; every op and its bits are
 /// those of `build_encoder`.
-pub fn build_encoder_at(dev: &mut Device, w: &Weights, cross: &CrossCache, nb: usize, slot0: usize, taps: bool) -> Result<EncProg, Error> {
+///
+/// `et` is the encoder length in output frames (ENC_T for the full 30 s window). A shorter `et` encodes
+/// only the first `2 * et` mel frames (`et * 320` samples) with the first `et` positions: a short clip
+/// is not padded to 30 s. It needs `nb == 1`, because the cross slots keep their ENC_T stride.
+pub fn build_encoder_at(dev: &mut Device, w: &Weights, cross: &CrossCache, nb: usize, slot0: usize, et: usize, taps: bool) -> Result<EncProg, Error> {
     if nb == 0 || slot0 + nb > MAX_WINDOWS { return Err(Error::Plan(format!("encoder bucket {nb} at slot {slot0}"))); }
+    if et == 0 || et > ENC_T || (et < ENC_T && nb != 1) { return Err(Error::Plan(format!("encoder length {et} for {nb} windows"))); }
+    let (ns, nf) = (et * 2 * HOP, et * 2);
     let mut c = Ctx::new(dev, w);
-    let pcm = c.b.tensor("pcm", Kind::Input, (nb * N_SAMPLES * 4) as u64);
+    let pcm = c.b.tensor("pcm", Kind::Input, (nb * ns * 4) as u64);
     let th = c.b.tensor("hann", Kind::Weight, (N_FFT * 4) as u64);
     let tdft = c.b.tensor("dft", Kind::Weight, (2 * N_BINS * N_FFT * 4) as u64);
     let tmel = c.b.tensor("melfb", Kind::Weight, (N_MELS * N_BINS * 4) as u64);
-    let mel = c.inter("mel", nb * N_FRAMES * N_MELS * 4);
+    let mel = c.inter("mel", nb * nf * N_MELS * 4);
     // K8 log-mel per window (each window its own global max)
     for wi in 0..nb {
-        let x = c.b.view(&format!("pcm{wi}"), pcm, (wi * N_SAMPLES * 4) as u64, (N_SAMPLES * 4) as u64)?;
-        let fr = c.inter(&format!("frames{wi}"), N_FRAMES * N_FFT * 4);
+        let x = c.b.view(&format!("pcm{wi}"), pcm, (wi * ns * 4) as u64, (ns * 4) as u64)?;
+        let fr = c.inter(&format!("frames{wi}"), nf * N_FFT * 4);
         ops::features(&mut c.b, &format!("w{wi}.frame"), FeaturesContract { MODE: 0, PAD: 1, REMOVE_DC: false, KIND: 0 },
-            FeaturesPush { n: N_SAMPLES as u32, F: N_FRAMES as u32, NFFT: N_FFT as u32, L: N_FFT as u32, HOP: HOP as u32, off: (N_FFT / 2) as i32, scale: 1.0, ..Default::default() }, x, Some(th), fr)?;
-        let sp = c.inter(&format!("spec{wi}"), N_FRAMES * 2 * N_BINS * 4);
-        ops::gemm(&mut c.b, &format!("w{wi}.dft"), f32_gemm(), push(N_FRAMES, 2 * N_BINS, N_FFT), 1, fr, tdft, sp, None, None)?;
-        let pw = c.inter(&format!("pow{wi}"), N_FRAMES * N_BINS * 4);
-        ops::features(&mut c.b, &format!("w{wi}.power"), FeaturesContract { MODE: 1, ..Default::default() }, FeaturesPush { F: N_FRAMES as u32, NB: N_BINS as u32, ld: (2 * N_BINS) as u32, ..Default::default() }, sp, None, pw)?;
-        let ml = c.inter(&format!("mellin{wi}"), N_FRAMES * N_MELS * 4);
-        ops::gemm(&mut c.b, &format!("w{wi}.mel"), f32_gemm(), push(N_FRAMES, N_MELS, N_BINS), 1, pw, tmel, ml, None, None)?;
-        let n = (N_FRAMES * N_MELS) as u32;
-        let lg = c.inter(&format!("log{wi}"), N_FRAMES * N_MELS * 4);
+            FeaturesPush { n: ns as u32, F: nf as u32, NFFT: N_FFT as u32, L: N_FFT as u32, HOP: HOP as u32, off: (N_FFT / 2) as i32, scale: 1.0, ..Default::default() }, x, Some(th), fr)?;
+        let sp = c.inter(&format!("spec{wi}"), nf * 2 * N_BINS * 4);
+        ops::gemm(&mut c.b, &format!("w{wi}.dft"), f32_gemm(), push(nf, 2 * N_BINS, N_FFT), 1, fr, tdft, sp, None, None)?;
+        let pw = c.inter(&format!("pow{wi}"), nf * N_BINS * 4);
+        ops::features(&mut c.b, &format!("w{wi}.power"), FeaturesContract { MODE: 1, ..Default::default() }, FeaturesPush { F: nf as u32, NB: N_BINS as u32, ld: (2 * N_BINS) as u32, ..Default::default() }, sp, None, pw)?;
+        let ml = c.inter(&format!("mellin{wi}"), nf * N_MELS * 4);
+        ops::gemm(&mut c.b, &format!("w{wi}.mel"), f32_gemm(), push(nf, N_MELS, N_BINS), 1, pw, tmel, ml, None, None)?;
+        let n = (nf * N_MELS) as u32;
+        let lg = c.inter(&format!("log{wi}"), nf * N_MELS * 4);
         ops::features(&mut c.b, &format!("w{wi}.log"), FeaturesContract { MODE: 2, ..Default::default() }, FeaturesPush { n, guard: 0.0, floor_: 1e-10, mul: std::f32::consts::LOG10_E, ..Default::default() }, ml, None, lg)?;
         let gm = c.inter(&format!("gmax{wi}"), 4);
         ops::features(&mut c.b, &format!("w{wi}.gmax"), FeaturesContract { MODE: 3, ..Default::default() }, FeaturesPush { n, ..Default::default() }, lg, None, gm)?;
-        let mw = c.b.view(&format!("mel{wi}"), mel, (wi * N_FRAMES * N_MELS * 4) as u64, (N_FRAMES * N_MELS * 4) as u64)?;
+        let mw = c.b.view(&format!("mel{wi}"), mel, (wi * nf * N_MELS * 4) as u64, (nf * N_MELS * 4) as u64)?;
         ops::features(&mut c.b, &format!("w{wi}.wnorm"), FeaturesContract { MODE: 4, ..Default::default() }, FeaturesPush { n, ..Default::default() }, lg, Some(gm), mw)?;
     }
     let mut tap_list = Vec::new();
     let mel_tap = if taps {
-        let t = c.b.tensor("tap.mel", Kind::Output, (nb * N_FRAMES * N_MELS * 4) as u64);
-        let n = (nb * N_FRAMES * N_MELS) as u32;
+        let t = c.b.tensor("tap.mel", Kind::Output, (nb * nf * N_MELS * 4) as u64);
+        let n = (nb * nf * N_MELS) as u32;
         ops::eltwise(&mut c.b, "tap.mel", EltwiseContract { OP: 11, IN_F32: true, OUT_F32: true }, EltwisePush { n, ..Default::default() }, mel, None, t)?;
         Some(t)
     } else { None };
     // conv stem: im2col (K6) + K1, GELU; conv2 adds the positions per window
-    let col1 = c.inter("col1", nb * N_FRAMES * 128 * 3 * 2);
+    let col1 = c.inter("col1", nb * nf * 128 * 3 * 2);
     ops::conv1d(&mut c.b, "conv1.im2col", Conv1dContract { MODE: 1, IN_F32: true, ..Default::default() },
-        Conv1dPush { B: nb as u32, Cin: 128, T: N_FRAMES as u32, Cout: D as u32, Tout: N_FRAMES as u32, KS: 3, S: 1, P: 1, DIL: 1, G: 1, i_sc: 1, i_st: N_MELS as u32, i_sb: (N_FRAMES * N_MELS) as u32, ..Default::default() }, mel, None, col1, None, None)?;
-    let h1 = c.mm("conv1", col1, nb * N_FRAMES, 384, "enc.conv1", D, true, 1, None, false, None)?;
-    let col2 = c.inter("col2", nb * ENC_T * D * 3 * 2);
+        Conv1dPush { B: nb as u32, Cin: 128, T: nf as u32, Cout: D as u32, Tout: nf as u32, KS: 3, S: 1, P: 1, DIL: 1, G: 1, i_sc: 1, i_st: N_MELS as u32, i_sb: (nf * N_MELS) as u32, ..Default::default() }, mel, None, col1, None, None)?;
+    let h1 = c.mm("conv1", col1, nb * nf, 384, "enc.conv1", D, true, 1, None, false, None)?;
+    let col2 = c.inter("col2", nb * et * D * 3 * 2);
     ops::conv1d(&mut c.b, "conv2.im2col", Conv1dContract { MODE: 1, IN_F32: false, ..Default::default() },
-        Conv1dPush { B: nb as u32, Cin: D as u32, T: N_FRAMES as u32, Cout: D as u32, Tout: ENC_T as u32, KS: 3, S: 2, P: 1, DIL: 1, G: 1, i_sc: 1, i_st: D as u32, i_sb: (N_FRAMES * D) as u32, ..Default::default() }, h1, None, col2, None, None)?;
-    let m = nb * ENC_T;
+        Conv1dPush { B: nb as u32, Cin: D as u32, T: nf as u32, Cout: D as u32, Tout: et as u32, KS: 3, S: 2, P: 1, DIL: 1, G: 1, i_sc: 1, i_st: D as u32, i_sb: (nf * D) as u32, ..Default::default() }, h1, None, col2, None, None)?;
+    let m = nb * et;
     let mut x = c.inter("x0", m * D * 4);
     let pos = c.w("enc.pos")?;
     for wi in 0..nb {
-        let a = c.b.view(&format!("col2.{wi}"), col2, (wi * ENC_T * 3 * D * 2) as u64, (ENC_T * 3 * D * 2) as u64)?;
-        let o = c.b.view(&format!("x0.{wi}"), x, (wi * ENC_T * D * 4) as u64, (ENC_T * D * 4) as u64)?;
-        c.mm(&format!("conv2.w{wi}"), a, ENC_T, 3 * D, "enc.conv2", D, true, 1, Some((pos, false)), true, Some(o))?;
+        let a = c.b.view(&format!("col2.{wi}"), col2, (wi * et * 3 * D * 2) as u64, (et * 3 * D * 2) as u64)?;
+        let o = c.b.view(&format!("x0.{wi}"), x, (wi * et * D * 4) as u64, (et * D * 4) as u64)?;
+        c.mm(&format!("conv2.w{wi}"), a, et, 3 * D, "enc.conv2", D, true, 1, Some((pos, false)), true, Some(o))?;
     }
     let mut tap = |c: &mut Ctx, idx: usize, x: T, in32: bool| -> Result<(), Error> {
         if !taps || !ENC_TAPS.contains(&idx) { return Ok(()); }
@@ -497,8 +561,8 @@ pub fn build_encoder_at(dev: &mut Device, w: &Weights, cross: &CrossCache, nb: u
         let att = c.inter(&format!("{p}.att"), m * D * 2);
         let (s3, s1) = ((3 * D) as u32, D as u32);
         ops::attn_bidir(&mut c.b, &format!("{p}.attn"), AttnBidirContract { D: HD as u32, OUT_F32: false, HAS_KLEN: false, QKV_F32: false },
-            AttnBidirPush { Tq: ENC_T as u32, Tk: ENC_T as u32, q_st: s3, q_sh: HD as u32, q_sb: ENC_T as u32 * s3, k_st: s3, k_sh: HD as u32, k_sb: ENC_T as u32 * s3,
-                v_st: s3, v_sh: HD as u32, v_sb: ENC_T as u32 * s3, o_st: s1, o_sh: HD as u32, o_sb: ENC_T as u32 * s1, scale: 0.125 },
+            AttnBidirPush { Tq: et as u32, Tk: et as u32, q_st: s3, q_sh: HD as u32, q_sb: et as u32 * s3, k_st: s3, k_sh: HD as u32, k_sb: et as u32 * s3,
+                v_st: s3, v_sh: HD as u32, v_sb: et as u32 * s3, o_st: s1, o_sh: HD as u32, o_sb: et as u32 * s1, scale: 0.125 },
             nb as u32, HEADS as u32, qkv, kq, vq, att, None)?;
         let x2 = c.mm(&format!("{p}.out"), att, m, D, &format!("{p}.sa.out"), D, true, 0, Some((x, true)), true, None)?;
         let h2 = c.norm(&format!("{p}.ln2"), x2, m, &format!("{p}.ln2"), true)?;
@@ -729,8 +793,10 @@ pub struct Whisper {
     pub kern: DecKernel,
     pub slice_ms: f64,
     /// Encoder programs by (windows, first cross slot), least recently used first in `enc_lru`.
-    enc: BTreeMap<(usize, usize), EncProg>,
-    enc_lru: Vec<(usize, usize)>,
+    enc: BTreeMap<(usize, usize, usize), EncProg>,
+    enc_lru: Vec<(usize, usize, usize)>,
+    /// Key count of each cross slot's window (0: all ENC_T). Set when a short clip is encoded.
+    slot_keys: [u32; MAX_WINDOWS],
     /// Built encoder programs kept at most (each holds its own arena, about 40 MB per window).
     pub enc_keep: usize,
     /// Every pipeline an encoder program used, kept past the program's eviction: Backend names the
@@ -756,6 +822,7 @@ struct Beam { toks: Vec<u32>, hist: Vec<u32>, score: f32 }
 struct WinState { beams: Vec<Beam>, hyps: Vec<(f32, Vec<u32>)>, done: bool, top_finished: bool }
 
 /// CTranslate2's length limits of one beam search.
+#[derive(Clone, Copy)]
 struct BeamLimits { max_len: usize, max_cand: usize }
 
 impl BeamLimits {
@@ -873,7 +940,7 @@ impl Whisper {
         let selfc = SelfCache { k: mk(dev, SLOTS * CTX * D * 2, DEC_LAYERS)?, v: mk(dev, SLOTS * CTX * D * 2, DEC_LAYERS)? };
         // zero the caches once: no read of uninitialised memory anywhere (validation, determinism)
         for b in cross.k.iter().chain(&cross.v).chain(&selfc.k).chain(&selfc.v) { let z = vec![0u8; b.bytes as usize]; dev.upload(b, 0, &z)?; }
-        Ok(Whisper { weights, tokens, cross, selfc, kern, slice_ms: 4.0, enc: BTreeMap::new(), enc_lru: Vec::new(), enc_keep: 4, enc_pipes: Vec::new(), dec: BTreeMap::new(), sup, lang_sup, swap_rows: None, gpu_s: 0.0, max_slice_ms: 0.0 })
+        Ok(Whisper { weights, tokens, cross, selfc, kern, slice_ms: 4.0, enc: BTreeMap::new(), enc_lru: Vec::new(), enc_keep: 4 + CLIP_BUCKETS, slot_keys: [0; MAX_WINDOWS], enc_pipes: Vec::new(), dec: BTreeMap::new(), sup, lang_sup, swap_rows: None, gpu_s: 0.0, max_slice_ms: 0.0 })
     }
 
     fn suppress(&self, opts: &Decode) -> Vec<u32> {
@@ -884,10 +951,15 @@ impl Whisper {
         v
     }
 
+    /// The clip encoder of `samples` into cross slot `slot` is built (its first use builds and calibrates it).
+    pub fn clip_ready(&self, slot: usize, samples: usize) -> bool { self.enc.contains_key(&(1, slot, clip_et(samples.min(N_SAMPLES)))) }
+
     pub fn encoder(&mut self, dev: &mut Device, nb: usize) -> Result<&mut EncProg, Error> { self.encoder_at(dev, nb, 0) }
 
-    pub fn encoder_at(&mut self, dev: &mut Device, nb: usize, slot0: usize) -> Result<&mut EncProg, Error> {
-        let key = (nb, slot0);
+    pub fn encoder_at(&mut self, dev: &mut Device, nb: usize, slot0: usize) -> Result<&mut EncProg, Error> { self.encoder_len(dev, nb, slot0, ENC_T) }
+
+    fn encoder_len(&mut self, dev: &mut Device, nb: usize, slot0: usize, et: usize) -> Result<&mut EncProg, Error> {
+        let key = (nb, slot0, et);
         self.enc_lru.retain(|k| *k != key);
         self.enc_lru.push(key);
         if !self.enc.contains_key(&key) {
@@ -897,7 +969,7 @@ impl Whisper {
                 let old = self.enc_lru.remove(0);
                 if let Some(e) = self.enc.remove(&old) { e.prog.free(dev); }
             }
-            let mut e = build_encoder_at(dev, &self.weights, &self.cross, nb, slot0, false)?;
+            let mut e = build_encoder_at(dev, &self.weights, &self.cross, nb, slot0, et, false)?;
             e.prog.calibrate(dev, self.slice_ms)?;
             report_slow("encoder", &e.prog, self.slice_ms);
             for p in e.prog.pipelines() {
@@ -934,13 +1006,18 @@ impl Whisper {
     pub fn encode(&mut self, dev: &mut Device, pcm: &[&[f32]]) -> Result<f64, Error> { self.encode_at(dev, pcm, 0) }
 
     /// `encode` into cross slots `slot0..slot0 + pcm.len()`.
-    pub fn encode_at(&mut self, dev: &mut Device, pcm: &[&[f32]], slot0: usize) -> Result<f64, Error> {
+    pub fn encode_at(&mut self, dev: &mut Device, pcm: &[&[f32]], slot0: usize) -> Result<f64, Error> { self.encode_et(dev, pcm, slot0, ENC_T) }
+
+    /// `encode_at` on an encoder of `et` output frames (`clip_et` for a short clip, ENC_T otherwise).
+    pub fn encode_et(&mut self, dev: &mut Device, pcm: &[&[f32]], slot0: usize, et: usize) -> Result<f64, Error> {
         let nb = pcm.len();
-        let e = self.encoder_at(dev, nb, slot0)?;
-        let mut buf = vec![0f32; nb * N_SAMPLES];
+        for i in 0..nb { self.slot_keys[slot0 + i] = if et < ENC_T { et as u32 } else { 0 }; }
+        let ns = et * 2 * HOP;
+        let e = self.encoder_len(dev, nb, slot0, et)?;
+        let mut buf = vec![0f32; nb * ns];
         for (i, x) in pcm.iter().enumerate() {
-            let n = x.len().min(N_SAMPLES);
-            buf[i * N_SAMPLES..i * N_SAMPLES + n].copy_from_slice(&x[..n]);
+            let n = x.len().min(ns);
+            buf[i * ns..i * ns + n].copy_from_slice(&x[..n]);
         }
         e.prog.write(dev, e.pcm, 0, &f32b(&buf))?;
         let st = e.prog.run(dev)?;
@@ -952,6 +1029,12 @@ impl Whisper {
     fn run_step(&mut self, dev: &mut Device, rows: &[Row], full: bool, sup: &[u32]) -> Result<StepOut, Error> { self.run_step_swap(dev, rows, full, sup, None) }
 
     fn run_step_swap(&mut self, dev: &mut Device, rows: &[Row], full: bool, sup: &[u32], swap: Option<(usize, usize)>) -> Result<StepOut, Error> {
+        // a short-clip window attends only to its own keys (the count rides in win's high bits)
+        let keyed: Vec<Row>;
+        let rows = if rows.iter().any(|r| self.slot_keys[r.win as usize] != 0) {
+            keyed = rows.iter().map(|r| Row { win: r.win | (self.slot_keys[r.win as usize] << 16), ..r.clone() }).collect();
+            &keyed[..]
+        } else { rows };
         let d = self.decoder(dev, rows.len(), full, sup)?;
         let o = d.step(dev, rows, swap)?;
         self.gpu_s += o.gpu_s;
@@ -1093,7 +1176,7 @@ impl Whisper {
                 self.detect_language(dev)?
             }
         };
-        let prompt = [SOT, lang_id, TRANSCRIBE, NO_TIMESTAMPS];
+        let prompt = opts.window_prompt(lang_id);
         for (bi, chunk) in windows.chunks(MAX_WINDOWS).enumerate() {
             let c0 = cpu_now();
             let g0 = self.gpu_s;
@@ -1158,17 +1241,26 @@ impl Whisper {
     pub fn stream(&self, opts: &Decode) -> Result<Stream, Error> {
         if opts.beam_size * MAX_WINDOWS > RMAX as usize { return Err(Error::Input(format!("beam {} x {MAX_WINDOWS} windows > {RMAX} rows", opts.beam_size))); }
         if opts.fallback && opts.best_of > opts.beam_size { return Err(Error::Input(format!("best_of {} > beam {}: a window's fallback samples in its own beam slots", opts.best_of, opts.beam_size))); }
-        BeamLimits::new(opts, 4)?;
-        Ok(Stream { opts: opts.clone(), sup: self.suppress(opts), live: (0..MAX_WINDOWS).map(|_| None).collect() })
+        let plen = opts.prompt.len() + 4;
+        let lim = BeamLimits::new(opts, plen)?;
+        if opts.prompt.len() > PROMPT_MAX_TOKENS + 1 || plen + lim.max_len > CTX + 1 { return Err(Error::Input(format!("prompt of {} tokens: at most {}", opts.prompt.len(), PROMPT_MAX_TOKENS + 1))); }
+        let key = opts.stream_key();
+        Ok(Stream { sup: self.suppress(&key), opts: key, live: (0..MAX_WINDOWS).map(|_| None).collect() })
     }
 
     /// whisperx's language of a record (its first 30 s) on a free cross slot of `s`: the slot stays
     /// free (the prompt of the window admitted there later overwrites what detection wrote).
-    pub fn stream_detect(&mut self, dev: &mut Device, s: &Stream, head: &[f32]) -> Result<(u32, Cost), Error> {
-        let w = s.live.iter().position(|l| l.is_none()).ok_or_else(|| Error::Input("no free cross slot".into()))?;
-        let (c0, g0) = (cpu_now(), self.gpu_s);
+    pub fn stream_detect(&mut self, dev: &mut Device, s: &Stream, head: &[f32]) -> Result<(u32, Cost), Error> { self.stream_detect_clip(dev, s, head, false) }
+
+    /// `stream_detect`; with `clip` the head is encoded on its own length (`clip_et`).
+    pub fn stream_detect_clip(&mut self, dev: &mut Device, s: &Stream, head: &[f32], clip: bool) -> Result<(u32, Cost), Error> {
         let head = &head[..head.len().min(N_SAMPLES)];
-        self.encode_at(dev, &[head], w)?;
+        let free = || s.live.iter().enumerate().filter(|(_, l)| l.is_none()).map(|(w, _)| w);
+        // a clip detects in the slot `stream_admit` will give it (one whose encoder is built)
+        let w = free().find(|&w| clip && self.clip_ready(w, head.len())).or_else(|| free().next()).ok_or_else(|| Error::Input("no free cross slot".into()))?;
+        let (c0, g0) = (cpu_now(), self.gpu_s);
+        let et = if clip { clip_et(head.len()) } else { ENC_T };
+        self.encode_et(dev, &[head], w, et)?;
         let id = self.detect_language_at(dev, w as u32, kv_slot(w, s.opts.beam_size, 0))?;
         Ok((id, Cost { cpu_s: cpu_now() - c0, gpu_s: self.gpu_s - g0 }))
     }
@@ -1178,18 +1270,34 @@ impl Whisper {
     pub fn stream_admit(&mut self, dev: &mut Device, s: &mut Stream, wins: Vec<StreamWin>) -> Result<(), Error> {
         let free: Vec<usize> = (0..MAX_WINDOWS).filter(|&w| s.live[w].is_none()).collect();
         if wins.len() > free.len() { return Err(Error::Input(format!("{} windows, {} free slots", wins.len(), free.len()))); }
-        let placed: Vec<(usize, StreamWin)> = free.into_iter().zip(wins).collect();
+        let mut lims = Vec::with_capacity(wins.len());
+        for w in &wins {
+            let lim = BeamLimits::new(&s.opts, w.prompt.len() + 4)?;
+            if w.prompt.len() > PROMPT_MAX_TOKENS + 1 || w.prompt.len() + 4 + lim.max_len > CTX + 1 { return Err(Error::Input(format!("prompt of {} tokens: at most {}", w.prompt.len(), PROMPT_MAX_TOKENS + 1))); }
+            lims.push(lim);
+        }
+        // a clip goes to a free slot whose encoder for its length is already built (a first build
+        // calibrates, seconds), else to the lowest free slot
+        let mut free = free;
+        let mut placed: Vec<(usize, StreamWin, BeamLimits)> = Vec::with_capacity(wins.len());
+        for (w, lim) in wins.into_iter().zip(lims) {
+            let k = if w.clip { free.iter().position(|&f| self.clip_ready(f, w.pcm.len())).unwrap_or(0) } else { 0 };
+            placed.push((free.remove(k), w, lim));
+        }
+        placed.sort_by_key(|p| p.0);
         let mut i = 0;
         while i < placed.len() {
             let mut j = i + 1;
-            while j < placed.len() && placed[j].0 == placed[j - 1].0 + 1 { j += 1; }
+            if placed[i].1.clip { j = i + 1; } else { while j < placed.len() && placed[j].0 == placed[j - 1].0 + 1 && !placed[j].1.clip { j += 1; } }
             let (c0, g0) = (cpu_now(), self.gpu_s);
-            let pcm: Vec<&[f32]> = placed[i..j].iter().map(|(_, w)| w.pcm.as_slice()).collect();
-            self.encode_at(dev, &pcm, placed[i].0)?;
+            let pcm: Vec<&[f32]> = placed[i..j].iter().map(|(_, w, _)| w.pcm.as_slice()).collect();
+            let et = if placed[i].1.clip { clip_et(placed[i].1.pcm.len()) } else { ENC_T };
+            self.encode_et(dev, &pcm, placed[i].0, et)?;
             let n = (j - i) as f64;
             let cost = Cost { cpu_s: (cpu_now() - c0) / n, gpu_s: (self.gpu_s - g0) / n };
-            for (slot, w) in &placed[i..j] {
-                s.live[*slot] = Some(Live { tag: w.tag, window: w.window, prompt: [SOT, w.lang, TRANSCRIBE, NO_TIMESTAMPS], st: WinState::new(*slot, s.opts.beam_size, 4), cands: Vec::new(), step: 0, fresh: true, cost: cost.clone(), steps: 0 });
+            for (slot, w, lim) in &placed[i..j] {
+                let prompt = Decode { prompt: w.prompt.clone(), ..s.opts.clone() }.window_prompt(w.lang);
+                s.live[*slot] = Some(Live { tag: w.tag, window: w.window, st: WinState::new(*slot, s.opts.beam_size, prompt.len()), prompt, lim: *lim, pre: 0, cands: Vec::new(), step: 0, fresh: true, cost: cost.clone(), steps: 0 });
             }
             i = j;
         }
@@ -1199,25 +1307,38 @@ impl Whisper {
     /// One decoder step over every live window: finished windows leave (returned with their cost),
     /// admitted windows run their prompt, the rest one beam step. The windows' bits are those of
     /// `transcribe` (beam search state is per window; rows are batch-invariant).
-    pub fn stream_step(&mut self, dev: &mut Device, s: &mut Stream) -> Result<Vec<(u64, WindowOut)>, Error> {
+    pub fn stream_step(&mut self, dev: &mut Device, s: &mut Stream) -> Result<Vec<(u64, WindowOut)>, Error> { self.stream_step_held(dev, s, |_| false) }
+
+    /// `stream_step` with the windows `held` names left out of this step: they keep their search state
+    /// and their slots and continue at a later step, to the same bits (their rows and state are their own).
+    pub fn stream_step_held(&mut self, dev: &mut Device, s: &mut Stream, held: impl Fn(u64) -> bool) -> Result<Vec<(u64, WindowOut)>, Error> {
         let opts = s.opts.clone();
         let beam = opts.beam_size;
-        let lim = BeamLimits::new(&opts, 4)?;
         let (c0, g0) = (cpu_now(), self.gpu_s);
         let mut finished = Vec::new();
+        let skip: Vec<bool> = s.live.iter().map(|l| l.as_ref().is_some_and(|l| held(l.tag))).collect();
         for w in 0..MAX_WINDOWS {
             let Some(l) = s.live[w].as_mut() else { continue };
-            if l.fresh { continue; }
-            l.st.register(&l.cands, l.step, w, beam, &lim);
+            if l.fresh || skip[w] { continue; }
+            l.st.register(&l.cands, l.step, w, beam, &l.lim);
             if l.st.done { finished.push(w); }
         }
         let mut rows = Vec::new();
         let mut owner: Vec<(usize, Option<usize>)> = Vec::new();
         let mut weight = [0usize; MAX_WINDOWS];
+        // the beams' rows first; prompts take what is left of RMAX (whisperx's 4-row prompts always fit)
+        let beam_rows: usize = s.live.iter().enumerate().filter(|(w, _)| !skip[*w]).filter_map(|(_, l)| l.as_ref()).filter(|l| !l.fresh && !l.st.done).map(|l| l.st.beams.len()).sum();
+        let mut room = (RMAX as usize).saturating_sub(beam_rows);
+        let mut ran_last = [false; MAX_WINDOWS];
         for w in 0..MAX_WINDOWS {
             let Some(l) = s.live[w].as_mut() else { continue };
+            if skip[w] { continue; }
             if l.fresh {
-                for r in prompt_rows(w, beam, &l.prompt, &opts) { rows.push(r); owner.push((w, None)); weight[w] += 1; }
+                let k = (l.prompt.len() - l.pre).min(room);
+                room -= k;
+                for r in prompt_rows(w, beam, &l.prompt, &opts).into_iter().skip(l.pre).take(k) { rows.push(r); owner.push((w, None)); weight[w] += 1; }
+                l.pre += k;
+                ran_last[w] = k > 0 && l.pre == l.prompt.len();
             } else if !l.st.done {
                 l.step += 1;
                 for (b, r) in l.st.rows(w, beam).into_iter().enumerate() { rows.push(r); owner.push((w, Some(b))); weight[w] += 1; }
@@ -1228,18 +1349,20 @@ impl Whisper {
         if !rows.is_empty() {
             let sup = s.sup.clone();
             let o = self.run_step(dev, &rows, false, &sup)?;
-            for (w, l) in s.live.iter_mut().enumerate() { if let Some(l) = l { if !l.fresh && !l.st.done { l.cands.clear(); } let _ = w; } }
+            for (w, l) in s.live.iter_mut().enumerate() { if let Some(l) = l { if !l.fresh && !l.st.done && !skip[w] { l.cands.clear(); } } }
             for (i, &(w, ob)) in owner.iter().enumerate() {
                 let l = s.live[w].as_mut().unwrap();
                 match ob {
                     Some(b) => { let st = &l.st; st.expand(&mut l.cands, &o, i, b); }
                     // the prompt's last row gives the window's first candidates (not expanded)
-                    None if i + 1 == owner.len() || owner[i + 1].0 != w => { l.cands = first_cands(&o, i); }
+                    None if ran_last[w] && (i + 1 == owner.len() || owner[i + 1].0 != w) => { l.cands = first_cands(&o, i); }
                     None => {}
                 }
             }
-            for l in s.live.iter_mut().flatten() {
-                if l.fresh { l.fresh = false; } else if !l.st.done { sort_cands(&mut l.cands, beam); }
+            for (w, l) in s.live.iter_mut().enumerate() {
+                let Some(l) = l else { continue };
+                if skip[w] { continue; }
+                if l.fresh { if ran_last[w] { l.fresh = false; } } else if !l.st.done { sort_cands(&mut l.cands, beam); }
             }
         }
         let (cpu, gpu) = (cpu_now() - c0, self.gpu_s - g0);
@@ -1301,9 +1424,13 @@ impl Whisper {
 
 /// A window handed to the continuous decoder: its samples (at most 30 s are encoded), its language
 /// token and a caller tag that comes back with its transcript.
-pub struct StreamWin { pub tag: u64, pub window: (usize, usize), pub pcm: Vec<f32>, pub lang: u32 }
+/// `clip`: encode this window on its own length (`clip_et`), not padded to 30 s; it is encoded alone.
+/// `prompt`: the request's `initial_prompt` tokens (`Decode::prompt`); windows of one stream may differ.
+pub struct StreamWin { pub tag: u64, pub window: (usize, usize), pub pcm: Vec<f32>, pub lang: u32, pub clip: bool, pub prompt: Vec<u32> }
 
-struct Live { tag: u64, window: (usize, usize), prompt: [u32; 4], st: WinState, cands: Vec<Cand>, step: usize, fresh: bool, cost: Cost, steps: usize }
+/// `prompt`: the window's prompt rows; `pre` of them have run (a long prompt runs over several steps,
+/// in the rows the beams leave free; rows are batch-invariant, so how it is split decides no bit).
+struct Live { tag: u64, window: (usize, usize), prompt: Vec<u32>, lim: BeamLimits, pre: usize, st: WinState, cands: Vec<Cand>, step: usize, fresh: bool, cost: Cost, steps: usize }
 
 /// Continuous decoder batching: up to MAX_WINDOWS windows decode side by side, each in its own cross
 /// slot (and its beam's self-KV slots); a window joins at a step boundary as soon as a slot is free
@@ -1316,6 +1443,8 @@ impl Stream {
     pub fn free_slots(&self) -> usize { self.live.iter().filter(|l| l.is_none()).count() }
     pub fn is_idle(&self) -> bool { self.live.iter().all(|l| l.is_none()) }
     pub fn tags(&self) -> Vec<u64> { self.live.iter().flatten().map(|l| l.tag).collect() }
+    /// Live windows as (tag, cross slot, decoder steps run so far).
+    pub fn progress(&self) -> Vec<(u64, usize, usize)> { self.live.iter().enumerate().filter_map(|(w, l)| l.as_ref().map(|l| (l.tag, w, l.steps))).collect() }
 }
 
 /// The parsed reference windows file (`prod_whisper.py windows`): {"samples", "windows": [[a, b], ..]}.
@@ -1329,6 +1458,19 @@ pub fn read_pcm(path: &Path) -> Result<Vec<f32>, Error> { Ok(as_f32(&std::fs::re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clip_et_buckets() {
+        use super::*;
+        assert_eq!(clip_et(0), 500);
+        assert_eq!(clip_et(2 * 16000), 500);
+        assert_eq!(clip_et(10 * 16000), 500);
+        assert_eq!(clip_et(10 * 16000 + 1), 750);
+        assert_eq!(clip_et(15 * 16000), 750);
+        assert_eq!(clip_et(25 * 16000), 1250);
+        assert_eq!(clip_et(25 * 16000 + 1), ENC_T);
+        assert_eq!(clip_et(N_SAMPLES), ENC_T);
+    }
+
     use super::*;
     fn file(n: &str) -> Vec<f32> { as_f32(&std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/whisper").join(n)).unwrap()) }
 
@@ -1348,5 +1490,28 @@ mod tests {
     fn philox_known_answer() {
         // Random123 kat_vectors: philox4x32_10, ctr = key = 0
         assert_eq!(philox([0; 4], [0; 2]), [0x6627e8d5, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8]);
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_without_prompt_is_the_one_before_prompt_existed() {
+        // the derived Debug of Decode at 9d8ba36 (before `prompt`): Backend's decode input
+        assert_eq!(Decode::whisperx_default().fingerprint(), "Decode { beam_size: 5, patience: 1.0, length_penalty: 1.0, max_length: 448, suppress_blank: true, suppress_tokens: [-1], fallback: false, temperatures: [0.0, 0.2, 0.4, 0.6, 0.8, 1.0], best_of: 5, compression_ratio_threshold: Some(2.4), log_prob_threshold: Some(-1.0) }");
+        assert_eq!(Decode::with_fallback().fingerprint(), Decode::whisperx_default().fingerprint().replace("fallback: false", "fallback: true"));
+    }
+
+    #[test]
+    fn a_prompt_changes_the_fingerprint_and_the_rows() {
+        let d = Decode::whisperx_default();
+        let p = Decode { prompt: vec![50362, 1000, 2000], ..d.clone() };
+        let q = Decode { prompt: vec![50362, 1000, 2001], ..d.clone() };
+        assert_ne!(p.fingerprint(), d.fingerprint());
+        assert_ne!(p.fingerprint(), q.fingerprint());
+        assert_eq!(d.window_prompt(50259), vec![SOT, 50259, TRANSCRIBE, NO_TIMESTAMPS]);
+        assert_eq!(p.window_prompt(50259), vec![50362, 1000, 2000, SOT, 50259, TRANSCRIBE, NO_TIMESTAMPS]);
     }
 }

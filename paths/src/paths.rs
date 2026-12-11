@@ -95,6 +95,20 @@ pub fn runtime_dir() -> PathBuf {
     return runtime_in(&process_env);
 }
 
+/// Spirivia's own sockets and per-session files: `<runtime>/spirivia`, or
+/// under Flatpak `$XDG_RUNTIME_DIR/app/<app id>`, the one runtime folder the
+/// sandbox shares between the app's processes (and with the host).
+pub fn app_runtime_dir() -> PathBuf {
+    app_runtime_in(&process_env, runtime_dir())
+}
+
+fn app_runtime_in(env: Env, run: PathBuf) -> PathBuf {
+    match non_empty(env, "FLATPAK_ID") {
+        Some(id) => run.join("app").join(id),
+        None => run.join("spirivia"),
+    }
+}
+
 /// [`state_dir`], or `<temp>/.local/state` with no home at all (what the
 /// daemons used before: a service with no `HOME` still gets somewhere to write).
 pub fn state_dir_or_temp() -> PathBuf {
@@ -199,6 +213,14 @@ mod tests {
         let env = env_of(&[("HOME", "/home/u"), ("XDG_CONFIG_HOME", "rel"), ("XDG_CACHE_HOME", "")]);
         assert_eq!(xdg_in(&env, "XDG_CONFIG_HOME", ".config"), Some("/home/u/.config".into()));
         assert_eq!(xdg_in(&env, "XDG_CACHE_HOME", ".cache"), Some("/home/u/.cache".into()));
+    }
+
+    /// Outside Flatpak `<runtime>/spirivia`; inside, the app's shared runtime folder.
+    #[test]
+    fn app_runtime_dir_is_the_flatpak_app_folder_in_the_sandbox() {
+        let run = PathBuf::from("/run/user/1000");
+        assert_eq!(app_runtime_in(&env_of(&[]), run.clone()), PathBuf::from("/run/user/1000/spirivia"));
+        assert_eq!(app_runtime_in(&env_of(&[("FLATPAK_ID", "tech.familiartools.Spirivia")]), run), PathBuf::from("/run/user/1000/app/tech.familiartools.Spirivia"));
     }
 
     #[test]
