@@ -11,6 +11,13 @@
 //! stamp that decided the bits and the request's `cost` {cpu_s, gpu_s}; or one `error` frame of kind
 //! `busy` (with `retry_after_s`), `paused`, `device_lost`, `cancelled` or `input`.
 //!
+//! Wait, don't refuse: a request that cannot run now (the memory gate, a full queue, a slice over
+//! budget, batch work under the human's memory pressure) is held, not refused. While it is held, a
+//! connection that said `"frames": ["waiting"]` in its hello gets a `waiting` frame at once and then
+//! every WAIT_BEAT, `{type: "waiting", reason, waited_s[, estimate_s]}`; another connection waits in
+//! silence. `busy` comes only once the request's own `deadline_s` has passed while it is held; a
+//! request without one waits until it runs. When admission reopens, interactive work goes first.
+//!
 //! Threads: one accept loop, one thread per connection (parses and validates the request into domain
 //! types, writes the replies) and the device thread, the only one that touches Vulkan. The device
 //! thread keeps one queue per model and serves them round robin, one unit at a time: one decoder step
@@ -65,6 +72,13 @@ pub const FIELDS: [&str; 6] = ["class", "deadline_s", "guest", "prompt", "encode
 /// Frames larger than this are refused (an hour of audio is 230 MB).
 /// Pause before a request whose run met the slice ceiling is retried.
 const SLICE_RETRY_S: u64 = 2;
+/// A held request hears why at once, then every WAIT_BEAT (below any client's read timeout).
+const WAIT_BEAT: Duration = Duration::from_secs(1);
+/// How often a held request's admission is tried again (a load that failed on the device waits LOAD_RETRY).
+const ADMIT_RETRY: Duration = Duration::from_millis(250);
+const LOAD_RETRY: Duration = Duration::from_secs(5);
+/// The frame kinds a connection may opt into in its hello (`"frames": [...]`).
+pub const FRAMES: [&str; 1] = ["waiting"];
 
 // ----------------------------------------------------------------------------------------- config
 
@@ -320,6 +334,8 @@ pub fn psi_reason(v: f64, src: Option<&Path>) -> String {
 /// What the device thread sends back to a connection.
 enum Reply {
     Part(Value, Vec<u8>),
+    /// The request is held: why, for how long so far (only to connections that opted in).
+    Waiting(Value),
     Done(Value, Vec<u8>),
     Fail(Fail),
 }
@@ -330,6 +346,7 @@ enum Reply {
 #[derive(Clone, Debug)]
 enum GenInput { Messages(Vec<(String, String)>), Prompt(String) }
 
+#[derive(Clone)]
 enum Work {
     /// `prompt`: faster-whisper's initial_prompt, tokenized on the device thread (the tokenizer is the
     /// loaded model's) into `decode.prompt`.
@@ -475,6 +492,9 @@ struct Shared {
     served: u64,
     probe: Option<String>,
     refused: Option<String>,
+    /// Requests held now (not admitted, or deferred), and the reason of the first.
+    waiting: usize,
+    waiting_reason: Option<String>,
     /// The device this worker opened: its name and class (`gpu`, or `cpu` for a CPU Vulkan device such as lavapipe).
     device: Option<Value>,
     /// The models this worker runs: weights configured and kernels the device supports (`runnable`).
@@ -534,8 +554,17 @@ impl Loaded {
 struct Req {
     job: String,
     /// class, deadline and guest as the request gave them. The class orders the work (interactive
-    /// first); the deadline and guest are carried, not yet read.
+    /// first); the deadline bounds how long it is held (`busy` after it); the guest is carried.
     meta: Meta,
+    /// When the request arrived (its deadline counts from here, across retries).
+    since: Instant,
+    /// The request as it came, to run it again after a slice overrun.
+    work: Work,
+    /// What was delivered already: window indices and streamed parts (a retry skips them).
+    resume: Resume,
+    /// Streamed parts of this run so far (generate).
+    parts_seen: usize,
+    wait: Wait,
     /// transcribe: its decode options, for the backend stamp (the stream shares all but the prompt).
     decode: Option<whisper::Decode>,
     /// transcribe with `"encode": "clip"`: its one window is encoded on its own length, not 30 s.
@@ -548,6 +577,73 @@ struct Req {
     model: String,
     bin: Vec<Vec<u8>>,
     extra: Value,
+}
+
+/// What a request delivered before it was sent back to wait (a slice overrun): a retry runs only
+/// the windows not yet delivered and holds back the streamed parts already sent, so the client sees
+/// each once. Results are deterministic, so the run again gives the same bits.
+#[derive(Clone, Default)]
+struct Resume { windows: HashSet<usize>, parts: usize, extra: Value, cost: Cost }
+
+/// Why a request is held now, and when it last heard (a `waiting` frame).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Wait { reason: Option<String>, beat: Option<Instant> }
+
+/// What a held request is owed this pass.
+#[derive(Debug, PartialEq)]
+enum WaitAct { Nothing, Beat(Value), Busy(Fail) }
+
+/// One pass over a request that may be held. `hold` is why it cannot run now (and an estimate in
+/// seconds when one is known), None when it can. A request held past its own deadline gets `busy`;
+/// without a deadline it waits. Otherwise it hears why at once, when the reason changes and every
+/// WAIT_BEAT.
+fn wait_step(w: &mut Wait, hold: Option<(String, Option<f64>)>, since: Instant, deadline_s: Option<f64>, now: Instant) -> WaitAct {
+    let Some((reason, est)) = hold else { *w = Wait::default(); return WaitAct::Nothing };
+    let waited = now.saturating_duration_since(since).as_secs_f64();
+    if let Some(d) = deadline_s && waited >= d {
+        let retry = est.map(|e| e.ceil().max(1.0) as u64).unwrap_or(5);
+        return WaitAct::Busy(Fail::Busy { retry_after_s: retry, why: format!("{reason} (held {waited:.1} s, past deadline_s {d})") });
+    }
+    let due = w.reason.as_deref() != Some(reason.as_str()) || w.beat.is_none_or(|b| now.saturating_duration_since(b) >= WAIT_BEAT);
+    if !due { return WaitAct::Nothing; }
+    let mut f = json!({"type": "waiting", "reason": reason, "waited_s": (waited * 10.0).round() / 10.0});
+    if let Some(e) = est { f["estimate_s"] = json!((e * 10.0).round() / 10.0); }
+    w.reason = Some(reason);
+    w.beat = Some(now);
+    WaitAct::Beat(f)
+}
+
+/// A request not admitted yet, or sent back to wait: held, not refused.
+struct Pending {
+    req: u64,
+    job: String,
+    meta: Meta,
+    work: Work,
+    tx: Sender<Reply>,
+    since: Instant,
+    /// A slice overrun sent it back: not before this.
+    not_before: Option<Instant>,
+    next_try: Instant,
+    resume: Resume,
+    wait: Wait,
+}
+
+/// The order admission tries held requests in: interactive first, then by arrival (`(interactive, since)` each).
+fn admit_order(p: &[(bool, Instant)]) -> Vec<usize> {
+    let mut o: Vec<usize> = (0..p.len()).collect();
+    o.sort_by_key(|&i| (!p[i].0, p[i].1));
+    o
+}
+
+/// Why a held request cannot be admitted before its model is asked to fit (None: try the model).
+/// `pressure` is the human's memory pressure now; `int_short` says an interactive request is
+/// waiting for memory, so a batch load does not take it first.
+fn hold_before_load(interactive: bool, pressure: Option<&str>, int_short: bool, loaded: bool, queued: usize, max_queue: usize, model: &str) -> Option<String> {
+    if !interactive {
+        if let Some(p) = pressure { return Some(format!("batch work waits while {p}")); }
+        if int_short && !loaded { return Some("an interactive request waits for memory first".into()); }
+    }
+    (queued >= max_queue).then(|| format!("{queued} items queued for {model}"))
 }
 
 /// A unit of queued work: one window, segment batch, span batch, file or text batch.
@@ -608,6 +704,15 @@ struct DeviceState {
     lm_run: Option<(u64, granite_lm::Run)>,
     /// The running generation streams: the text and token count its parts have carried so far.
     lm_sent: Option<(String, usize)>,
+    /// Requests not admitted yet (held, not refused).
+    pending: Vec<Pending>,
+    /// The human's memory pressure as last read (batch work is deferred while it lasts), and when.
+    pressure: Option<String>,
+    pressure_at: Option<Instant>,
+    /// A model whose load the gate refused in `unit` (its queued work is held): why, and when.
+    blocked: HashMap<String, (String, Instant)>,
+    /// The last `ensure` failed in the device's own load (not the gate): its retry waits LOAD_RETRY.
+    load_refused: bool,
 }
 
 const MODELS: [&str; 9] = [WHISPER, W2V, W2V_EN, NEMOTRON, RESNET, PARAKEET, GRANITE, VAD, GRANITE_LM];
@@ -693,7 +798,13 @@ pub fn model_blob(cfg: &ServeConfig, model: &str) -> Result<PathBuf, Error> {
 
 impl DeviceState {
     fn fail_req(&mut self, req: u64, f: Fail) {
-        if let Some(r) = self.reqs.remove(&req) { let _ = r.tx.send(Reply::Fail(f)); }
+        if let Some(i) = self.pending.iter().position(|p| p.req == req) { let p = self.pending.remove(i); let _ = p.tx.send(Reply::Fail(f)); return; }
+        if let Some(r) = self.drop_req(req) { let _ = r.tx.send(Reply::Fail(f)); }
+    }
+
+    /// Take a request off the device: its queued items, its windows in the decoder, its runs.
+    fn drop_req(&mut self, req: u64) -> Option<Req> {
+        let r = self.reqs.remove(&req);
         for q in self.queues.values_mut() { q.retain(|i| i.req() != req); }
         self.vad_acc.remove(&req);
         if let Some(w) = self.wrun.as_mut() {
@@ -712,6 +823,116 @@ impl DeviceState {
             let (_, run) = self.lm_run.take().unwrap();
             if let Some(Loaded::GraniteLm(m)) = self.loaded.get_mut(GRANITE_LM) { m.abandon(run); }
         }
+        r
+    }
+
+    /// A slice overrun stopped the run: every request on the device goes back to wait SLICE_RETRY_S
+    /// and runs again (to the same bits), keeping what it delivered; `busy` only past its deadline.
+    fn requeue_all(&mut self) {
+        let ids: Vec<u64> = self.reqs.keys().copied().collect();
+        let now = Instant::now();
+        for id in ids {
+            let Some(r) = self.drop_req(id) else { continue };
+            let resume = Resume { windows: r.resume.windows, parts: r.resume.parts.max(r.parts_seen), extra: r.extra, cost: r.cost };
+            let nb = now + Duration::from_secs(SLICE_RETRY_S);
+            self.pending.push(Pending { req: id, job: r.job, meta: r.meta, work: r.work, tx: r.tx, since: r.since, not_before: Some(nb), next_try: nb, resume, wait: r.wait });
+        }
+    }
+
+    /// The human's memory pressure (PSI over the limit, or MemAvailable under the reserve), read at
+    /// most every ADMIT_RETRY.
+    fn human_pressure(&mut self) -> Option<String> {
+        if self.pressure_at.is_none_or(|t| t.elapsed() >= ADMIT_RETRY) {
+            let (psi, src) = psi_max(&self.cfg.psi);
+            let avail = mem_available_mb(&self.cfg.meminfo).unwrap_or(u64::MAX);
+            self.pressure = if psi > self.cfg.psi_limit { Some(psi_reason(psi, src)) }
+                else if avail < self.cfg.reserve_mb { Some(format!("{avail} MiB available, under the reserve of {} MiB", self.cfg.reserve_mb)) }
+                else { None };
+            self.pressure_at = Some(Instant::now());
+        }
+        self.pressure.clone()
+    }
+
+    /// Admit what can run now, interactive first; the rest stays held and hears why. True when
+    /// something was admitted or answered.
+    fn admit_pending(&mut self) -> bool {
+        if self.pending.is_empty() { return false; }
+        let now = Instant::now();
+        let pressure = self.human_pressure();
+        let mut pend = std::mem::take(&mut self.pending);
+        let order = admit_order(&pend.iter().map(|p| (p.meta.class == Class::Interactive, p.since)).collect::<Vec<_>>());
+        let mut slots: Vec<Option<Pending>> = pend.drain(..).map(Some).collect();
+        let mut keep: Vec<(usize, Pending)> = Vec::new();
+        let mut moved = false;
+        let mut int_short = false;
+        for i in order {
+            let mut p = slots[i].take().unwrap();
+            let interactive = p.meta.class == Class::Interactive;
+            if self.paused.contains(&p.job) { let _ = p.tx.send(Reply::Fail(Fail::Paused)); moved = true; continue; }
+            let model = p.work.model().to_string();
+            let hold = if let Some(nb) = p.not_before.filter(|nb| now < *nb) {
+                Some(("a GPU slice ran over budget (the GPU is contended): running again".to_string(), Some(nb.duration_since(now).as_secs_f64())))
+            } else if now < p.next_try {
+                p.wait.reason.clone().map(|r| (r, None))
+            } else {
+                let queued = self.queues.get(&model).map(VecDeque::len).unwrap_or(0);
+                match hold_before_load(interactive, pressure.as_deref(), int_short, self.loaded.contains_key(&model), queued, self.cfg.max_queue, &model) {
+                    Some(why) => { p.next_try = now + ADMIT_RETRY; Some((why, None)) }
+                    None => match self.ensure(&model) {
+                        Ok(()) => { self.blocked.remove(&model); self.accept(p); moved = true; continue; }
+                        Err(Fail::Busy { why, .. }) => {
+                            int_short |= interactive;
+                            // a load the device refused (its own memory) is not tried again at once
+                            p.next_try = now + if std::mem::take(&mut self.load_refused) { LOAD_RETRY } else { ADMIT_RETRY };
+                            Some((why, None))
+                        }
+                        Err(f) => { let _ = p.tx.send(Reply::Fail(f)); moved = true; continue; }
+                    },
+                }
+            };
+            match wait_step(&mut p.wait, hold, p.since, p.meta.deadline_s, now) {
+                WaitAct::Busy(f) => { let _ = p.tx.send(Reply::Fail(f)); moved = true; }
+                WaitAct::Beat(v) => { let _ = p.tx.send(Reply::Waiting(v)); keep.push((i, p)); }
+                WaitAct::Nothing => keep.push((i, p)),
+            }
+        }
+        keep.sort_by_key(|(i, _)| *i);
+        // requests that arrived meanwhile (none: control runs on this thread) stay after the held ones
+        let mut held: Vec<Pending> = keep.into_iter().map(|(_, p)| p).collect();
+        held.append(&mut self.pending);
+        self.pending = held;
+        moved
+    }
+
+    /// Admitted requests that cannot run now hear why too: work queued for a model the gate keeps
+    /// out, and batch work deferred under the human's pressure with nothing of it on the device.
+    fn beat_held(&mut self) {
+        let now = Instant::now();
+        let hold_batch = self.pressure.clone();
+        let mut acts = Vec::new();
+        let ids: Vec<u64> = self.reqs.keys().copied().collect();
+        for id in ids {
+            let r = &self.reqs[&id];
+            let queued = self.queues.get(&r.model).is_some_and(|q| q.iter().any(|i| i.req() == id));
+            let hold = if !queued || self.in_flight(id) { None }
+                else if let Some((why, _)) = self.blocked.get(&r.model) { Some((why.clone(), None)) }
+                else if r.meta.class == Class::Batch && let Some(p) = &hold_batch { Some((format!("batch work waits while {p}"), None)) }
+                else { None };
+            let r = self.reqs.get_mut(&id).unwrap();
+            match wait_step(&mut r.wait, hold, r.since, r.meta.deadline_s, now) {
+                WaitAct::Busy(f) => acts.push((id, f)),
+                WaitAct::Beat(v) => { let _ = r.tx.send(Reply::Waiting(v)); }
+                WaitAct::Nothing => {}
+            }
+        }
+        for (id, f) in acts { self.fail_req(id, f); }
+    }
+
+    /// Something of `req` is on the device now (a window decoding, a diarization, a generation).
+    fn in_flight(&self, req: u64) -> bool {
+        self.wrun.as_ref().is_some_and(|w| w.stream.tags().iter().any(|t| w.tags.get(t).is_some_and(|x| x.req == req)))
+            || self.diar.iter().flatten().any(|d| d.req == req)
+            || self.lm_run.as_ref().is_some_and(|(r, _)| *r == req)
     }
 
     fn publish(&mut self) {
@@ -722,6 +943,9 @@ impl DeviceState {
         s.loaded = self.loaded.keys().cloned().collect();
         s.resident_mb = used;
         s.queued = queued;
+        let held: Vec<&String> = self.pending.iter().map(|p| &p.wait).chain(self.reqs.values().map(|r| &r.wait)).filter_map(|w| w.reason.as_ref()).collect();
+        s.waiting = held.len();
+        s.waiting_reason = held.first().map(|r| r.to_string());
     }
 
     /// Make room for `model` and load it; Fail::Busy when it cannot fit now.
@@ -749,13 +973,21 @@ impl DeviceState {
         match r {
             Ok(l) => { self.loaded.insert(model.to_string(), l); self.publish(); Ok(()) }
             Err(Error::DeviceLost) => { self.lost = true; Err(Fail::DeviceLost) }
-            Err(Error::Memory { needed_mb, free_mb }) => Err(Fail::Busy { retry_after_s: 30, why: format!("{model}: needed {needed_mb} MiB, free {free_mb} MiB") }),
+            Err(Error::Memory { needed_mb, free_mb }) => { self.load_refused = true; Err(Fail::Busy { retry_after_s: 30, why: format!("{model}: needed {needed_mb} MiB, free {free_mb} MiB") }) }
             Err(e) => Err(Fail::Unavailable(format!("{model}: {e}"))),
         }
     }
 
     fn busy(&self, model: &str) -> bool {
         self.queues.get(model).is_some_and(|q| !q.is_empty())
+            || (model == WHISPER && self.wrun.as_ref().is_some_and(|w| !w.stream.is_idle()))
+            || (model == NEMOTRON && self.diar.iter().any(Option::is_some))
+            || (model == GRANITE_LM && self.lm_run.is_some())
+    }
+
+    /// `model` has work on the device or queued work that may start now.
+    fn active(&self, model: &str) -> bool {
+        self.queues.get(model).is_some_and(|q| q.iter().any(|i| self.live_req(i.req())))
             || (model == WHISPER && self.wrun.as_ref().is_some_and(|w| !w.stream.is_idle()))
             || (model == NEMOTRON && self.diar.iter().any(Option::is_some))
             || (model == GRANITE_LM && self.lm_run.is_some())
@@ -823,12 +1055,11 @@ impl DeviceState {
         b.max(1)
     }
 
-    fn accept(&mut self, req: u64, job: String, meta: Meta, work: Work, tx: Sender<Reply>, conn_cpu: f64) {
-        if self.paused.contains(&job) { let _ = tx.send(Reply::Fail(Fail::Paused)); return; }
+    /// Put an admitted request on the device (its model is resident).
+    fn accept(&mut self, p: Pending) {
+        let Pending { req, job, meta, work, tx, since, resume, wait, .. } = p;
         let model = work.model().to_string();
-        let queued = self.queues.get(&model).map(VecDeque::len).unwrap_or(0);
-        if queued >= self.cfg.max_queue { let _ = tx.send(Reply::Fail(Fail::Busy { retry_after_s: 5, why: format!("{queued} items queued for {model}") })); return; }
-        if let Err(f) = self.ensure(&model) { let _ = tx.send(Reply::Fail(f)); return; }
+        let orig = work.clone();
         let mut work = work;
         if let Work::Transcribe { prompt: Some(p), decode, .. } = &mut work {
             let Some(Loaded::Whisper(m)) = self.loaded.get(WHISPER) else { unreachable!("parse: prompt is whisper's only") };
@@ -840,7 +1071,10 @@ impl DeviceState {
         let (of, acc_n) = match work {
             Work::Transcribe { audio, windows, lang, decode, .. } => {
                 let n = windows.len();
-                for (index, window) in windows.into_iter().enumerate() { items.push(Item::Window { req, index, window, audio: audio.clone(), lang: lang.clone(), decode: decode.clone() }); }
+                for (index, window) in windows.into_iter().enumerate() {
+                    if resume.windows.contains(&index) { continue; }
+                    items.push(Item::Window { req, index, window, audio: audio.clone(), lang: lang.clone(), decode: decode.clone() });
+                }
                 (n, 0)
             }
             Work::Align { audio, segs, spans, .. } => { items.push(Item::AlignAll { req, audio, segs, spans }); (0, 0) }
@@ -863,7 +1097,8 @@ impl DeviceState {
             }
         };
         let left = items.len();
-        let r = Req { job, meta, decode, clip, tx, cost: Cost { cpu_s: conn_cpu, gpu_s: 0.0 }, left, of, model: model.clone(), bin: vec![Vec::new(); acc_n], extra: Value::Null };
+        let extra = resume.extra.clone();
+        let r = Req { job, meta, since, work: orig, resume: resume.clone(), parts_seen: 0, wait, decode, clip, tx, cost: resume.cost, left, of, model: model.clone(), bin: vec![Vec::new(); acc_n], extra };
         self.reqs.insert(req, r);
         if left == 0 { self.complete(req); return; }
         self.queues.entry(model).or_default().extend(items);
@@ -907,16 +1142,22 @@ impl DeviceState {
     fn part(&mut self, req: u64, cost: Cost, part: Option<Value>) {
         let Some(r) = self.reqs.get_mut(&req) else { return };
         r.cost.add(cost);
-        if let Some(p) = part { let _ = r.tx.send(Reply::Part(p, Vec::new())); }
+        if let Some(p) = part {
+            if let Some(i) = p["index"].as_u64() { r.resume.windows.insert(i as usize); }
+            let _ = r.tx.send(Reply::Part(p, Vec::new()));
+        }
         r.left = r.left.saturating_sub(1);
         if r.left == 0 { self.complete(req); }
     }
 
     fn control(&mut self, m: Msg) {
         match m {
-            Msg::Work { req, job, meta, work, tx, conn_cpu } => self.accept(req, job, meta, work, tx, conn_cpu),
+            Msg::Work { req, job, meta, work, tx, conn_cpu } => {
+                let now = Instant::now();
+                self.pending.push(Pending { req, job, meta, work, tx, since: now, not_before: None, next_try: now, resume: Resume { cost: Cost { cpu_s: conn_cpu, gpu_s: 0.0 }, ..Resume::default() }, wait: Wait::default() });
+            }
             Msg::Cancel { job } => {
-                let reqs: Vec<u64> = self.reqs.iter().filter(|(_, r)| r.job == job).map(|(k, _)| *k).collect();
+                let reqs: Vec<u64> = self.reqs.iter().filter(|(_, r)| r.job == job).map(|(k, _)| *k).chain(self.pending.iter().filter(|p| p.job == job).map(|p| p.req)).collect();
                 for r in reqs { self.fail_req(r, Fail::Cancelled); }
                 self.paused.remove(&job);
                 self.shared.lock().unwrap().paused.remove(&job);
@@ -941,11 +1182,15 @@ impl DeviceState {
         }
     }
 
-    fn live_req(&self, req: u64) -> bool { self.reqs.get(&req).is_some_and(|r| !self.paused.contains(&r.job)) }
+    /// The request's queued work may start now: its job is not paused, and it is not batch work
+    /// deferred under the human's memory pressure (work already on the device drains).
+    fn live_req(&self, req: u64) -> bool { self.reqs.get(&req).is_some_and(|r| may_start(r, &self.paused, self.pressure.is_some())) }
     fn interactive(&self, req: u64) -> bool { self.reqs.get(&req).is_some_and(|r| r.meta.class == Class::Interactive) }
 
     /// What `model` could run now: (any work, interactive work).
     fn work_of(&self, model: &str) -> (bool, bool) {
+        // the gate keeps this model out: its work waits (and hears why) until the next try
+        if self.blocked.get(model).is_some_and(|(_, t)| t.elapsed() < ADMIT_RETRY) { return (false, false); }
         let mut any = false;
         let mut int = false;
         let mut see = |req: u64| if self.live_req(req) { any = true; int |= self.interactive(req); };
@@ -969,11 +1214,16 @@ impl DeviceState {
             let model = MODELS[i];
             // interactive work does not take the batch's turn
             if !int { self.rr = (i + 1) % MODELS.len(); }
-            if let Err(f) = self.ensure(model) {
-                // the model cannot come back now: its waiting requests get the reason
-                let reqs: Vec<u64> = self.queues.get(model).map(|q| q.iter().map(Item::req).collect::<HashSet<_>>().into_iter().collect()).unwrap_or_default();
-                for r in reqs { self.fail_req(r, f.clone()); }
-                return Ok(true);
+            match self.ensure(model) {
+                Ok(()) => { self.blocked.remove(model); }
+                // no room now: its queued work is held, not refused (beat_held tells it why)
+                Err(Fail::Busy { why, .. }) => { self.blocked.insert(model.to_string(), (why, Instant::now())); return Ok(false); }
+                Err(f) => {
+                    // the model cannot come back here: its waiting requests get the reason
+                    let reqs: Vec<u64> = self.queues.get(model).map(|q| q.iter().map(Item::req).collect::<HashSet<_>>().into_iter().collect()).unwrap_or_default();
+                    for r in reqs { self.fail_req(r, f.clone()); }
+                    return Ok(true);
+                }
             }
             self.last_use.insert(model.to_string(), Instant::now());
             match model {
@@ -988,7 +1238,7 @@ impl DeviceState {
     }
 
     /// Position in `model`'s queue of the next runnable item, interactive first.
-    fn next_pos(&self, model: &str) -> Option<usize> { next_pos(self.queues.get(model)?, &self.reqs, &self.paused) }
+    fn next_pos(&self, model: &str) -> Option<usize> { next_pos(self.queues.get(model)?, &self.reqs, &self.paused, self.pressure.is_some()) }
 
     fn take_next(&mut self, model: &str) -> Option<Item> {
         let pos = self.next_pos(model)?;
@@ -1109,7 +1359,7 @@ impl DeviceState {
         // files join free slots at chunk boundaries
         for s in 0..slots {
             if self.diar[s].is_some() { continue; }
-            let Some(pos) = self.queues.get(NEMOTRON).and_then(|q| next_pos(q, &self.reqs, &self.paused)) else { break };
+            let Some(pos) = self.queues.get(NEMOTRON).and_then(|q| next_pos(q, &self.reqs, &self.paused, self.pressure.is_some())) else { break };
             let Some(Item::File { req, audio }) = self.queues.get_mut(NEMOTRON).and_then(|q| q.remove(pos)) else { continue };
             let (c0, g0) = (thread_cpu(), m.gpu_s);
             match m.start(&mut self.dev, &audio) {
@@ -1258,7 +1508,8 @@ impl DeviceState {
             let delta = part_delta(sent, &m.stable_text(run));
             let p = json!({"type": "part", "text": delta, "tokens": &run.tokens[*n..], "channel": "text"});
             *n = run.tokens.len();
-            if let Some(r) = self.reqs.get(req) { let _ = r.tx.send(Reply::Part(p, Vec::new())); }
+            // a run again after a slice overrun holds back the parts the client already has
+            if let Some(r) = self.reqs.get_mut(req) { r.parts_seen += 1; if r.parts_seen > r.resume.parts { let _ = r.tx.send(Reply::Part(p, Vec::new())); } }
         }
         if !run.done { return Ok(()); }
         self.lm_sent = None;
@@ -1288,10 +1539,12 @@ impl DeviceState {
                 }
             }
         }
+        let pressure = psi > self.cfg.psi_limit || avail < self.cfg.reserve_mb;
         for m in models {
-            if self.busy(&m) { continue; }
+            // under pressure only work that runs keeps a model: deferred batch work and paused work
+            // load it again when they can run
+            if if pressure { self.active(&m) } else { self.busy(&m) } { continue; }
             let idle = self.last_use.get(&m).map(|t| now.duration_since(*t)).unwrap_or_default();
-            let pressure = psi > self.cfg.psi_limit || avail < self.cfg.reserve_mb;
             if idle >= Duration::from_secs(self.cfg.idle_s) || pressure { self.unload(&m); }
         }
     }
@@ -1321,7 +1574,7 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
         }
         Err(e) => { eprintln!("spirivia-gpud: probe: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &conns, &last_conn, t0, cfg.exit_s); }
     }
-    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new(), lm_run: None, lm_sent: None };
+    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new(), lm_run: None, lm_sent: None, pending: Vec::new(), pressure: None, pressure_at: None, blocked: HashMap::new(), load_refused: false };
     st.publish();
     let mut last_house = Instant::now();
     loop {
@@ -1335,6 +1588,9 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
             }
         }
         if st.lost { return lost(&mut st); }
+        st.human_pressure();
+        let admitted = st.admit_pending();
+        if st.lost { return lost(&mut st); }
         let ran = match st.unit() {
             Ok(r) => r,
             Err(Error::DeviceLost) => return lost(&mut st),
@@ -1344,9 +1600,9 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
             // slices calibrated at <= 4 ms), so it is the GPU's contention, not the request's input: the
             // requests are told busy and retry after a pause (the client retries by window).
             Err(Error::SliceBudget(m)) => {
+                // They wait SLICE_RETRY_S and run again, held (busy only past their deadline).
                 eprintln!("spirivia-gpud: slice over budget: {m}");
-                let reqs: Vec<u64> = st.reqs.keys().copied().collect();
-                for r in reqs { st.fail_req(r, Fail::Busy { retry_after_s: SLICE_RETRY_S, why: format!("slice over budget: {m}") }); }
+                st.requeue_all();
                 true
             }
             Err(e) => {
@@ -1357,6 +1613,8 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
                 true
             }
         };
+        let ran = ran || admitted;
+        st.beat_held();
         st.publish();
         if last_house.elapsed() >= Duration::from_secs(1) { st.housekeeping(); last_house = Instant::now(); }
         if !ran && !got {
@@ -1365,7 +1623,7 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
                 Ok(m) => st.control(m),
                 Err(RecvTimeoutError::Timeout) => {
                     let since = t0.elapsed().as_secs().saturating_sub(last_conn.load(Ordering::Relaxed));
-                    if st.loaded.is_empty() && st.reqs.is_empty() && conns.load(Ordering::Relaxed) == 0 && since >= st.cfg.exit_s { return 0; }
+                    if st.loaded.is_empty() && st.reqs.is_empty() && st.pending.is_empty() && conns.load(Ordering::Relaxed) == 0 && since >= st.cfg.exit_s { return 0; }
                 }
                 Err(RecvTimeoutError::Disconnected) => return 0,
             }
@@ -1375,7 +1633,7 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
 
 /// The device was lost: every request gets DeviceLost, the process exits non-zero so systemd restarts it.
 fn lost(st: &mut DeviceState) -> i32 {
-    let reqs: Vec<u64> = st.reqs.keys().copied().collect();
+    let reqs: Vec<u64> = st.reqs.keys().copied().chain(st.pending.iter().map(|p| p.req)).collect();
     for r in reqs { st.fail_req(r, Fail::DeviceLost); }
     eprintln!("spirivia-gpud: device lost, exiting for a restart");
     75
@@ -1426,6 +1684,8 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
         write_frame(&mut s, &json!({"type": "error", "kind": "input", "message": format!("protocol version {PROTOCOL} required")}), &[])?;
         return Ok(());
     }
+    // a client that lists `waiting` hears why its request is held; another waits in silence, as before
+    let waiting = hello["frames"].as_array().is_some_and(|a| a.iter().any(|f| f == "waiting"));
     let models = shared.lock().unwrap().models.clone();
     write_frame(&mut s, &json!({"type": "hello", "version": PROTOCOL, "pid": std::process::id(), "capabilities": capabilities(&models)}), &[])?;
     loop {
@@ -1438,7 +1698,7 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
                 let sh = shared.lock().unwrap();
                 write_frame(&mut s, &json!({"type": "status", "resident_mb": sh.resident_mb, "loaded": sh.loaded, "queued": sh.queued,
                     "paused": sh.paused.iter().collect::<Vec<_>>(), "attributed": sh.attributed.json(), "served": sh.served, "pid": std::process::id(),
-                    "probe": sh.probe, "refused": sh.refused}), &[])?;
+                    "probe": sh.probe, "refused": sh.refused, "waiting": sh.waiting, "waiting_reason": sh.waiting_reason}), &[])?;
             }
             "identity" => {
                 // what decides every model's bits before any program is built: the runtime (crate
@@ -1479,6 +1739,8 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
                     };
                     let ok = match r {
                         Reply::Part(p, b) => write_frame(&mut s, &p, &b).map(|_| false),
+                        Reply::Waiting(w) if waiting => write_frame(&mut s, &w, &[]).map(|_| false),
+                        Reply::Waiting(_) => Ok(false),
                         Reply::Done(d, b) => write_frame(&mut s, &d, &b).map(|_| true),
                         Reply::Fail(f) => write_frame(&mut s, &f.json(), &[]).map(|_| true),
                     };
@@ -1508,7 +1770,7 @@ pub fn runnable(m: &ModelPaths, caps: &crate::caps::Caps) -> Vec<String> {
 
 /// The hello's `capabilities`: what a guest may ask of this worker without a protocol bump.
 fn capabilities(models: &[String]) -> Value {
-    json!({"ops": OPS, "models": models, "classes": ["interactive", "batch"], "fields": FIELDS})
+    json!({"ops": OPS, "models": models, "classes": ["interactive", "batch"], "fields": FIELDS, "frames": FRAMES})
 }
 
 /// The opened device as clients see it: `class` is `cpu` for a CPU Vulkan device, else `gpu`.
@@ -1585,11 +1847,17 @@ fn pick_model(rr: usize, work: &[(bool, bool)]) -> Option<(usize, bool)> {
 }
 
 /// Position in a queue of the next runnable item (its job not paused), interactive first.
-fn next_pos(q: &VecDeque<Item>, reqs: &HashMap<u64, Req>, paused: &HashSet<String>) -> Option<usize> {
+fn next_pos(q: &VecDeque<Item>, reqs: &HashMap<u64, Req>, paused: &HashSet<String>, hold_batch: bool) -> Option<usize> {
     first_pos(q.iter().map(|i| match reqs.get(&i.req()) {
-        Some(r) => (!paused.contains(&r.job), r.meta.class == Class::Interactive),
+        Some(r) => (may_start(r, paused, hold_batch), r.meta.class == Class::Interactive),
         None => (false, false),
     }))
+}
+
+/// A request's queued work may start: its job is not paused, and it is not batch work while
+/// `hold_batch` (the human's memory pressure).
+fn may_start(r: &Req, paused: &HashSet<String>, hold_batch: bool) -> bool {
+    !paused.contains(&r.job) && !(hold_batch && r.meta.class == Class::Batch)
 }
 
 /// The first item that can run, interactive first: items are (runnable, interactive).
@@ -1892,12 +2160,86 @@ mod stream_parts {
     }
 }
 
+#[cfg(test)]
+mod admission {
+    use super::*;
+
+    const S: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_held_request_hears_why_at_once_then_every_beat() {
+        let t0 = Instant::now();
+        let mut w = Wait::default();
+        let why = || Some(("memory PSI 23.2 in your apps".to_string(), None));
+        let WaitAct::Beat(f) = wait_step(&mut w, why(), t0, None, t0) else { panic!("no frame at once") };
+        assert_eq!((f["type"].as_str(), f["reason"].as_str(), f.get("estimate_s")), (Some("waiting"), Some("memory PSI 23.2 in your apps"), None));
+        assert_eq!(wait_step(&mut w, why(), t0, None, t0 + S / 2), WaitAct::Nothing, "not before the beat");
+        assert!(matches!(wait_step(&mut w, why(), t0, None, t0 + S), WaitAct::Beat(_)), "a beat each second");
+        // a new reason is told at once, with its estimate
+        let WaitAct::Beat(f) = wait_step(&mut w, Some(("slice".into(), Some(1.26))), t0, None, t0 + S + S / 10) else { panic!("a changed reason is told at once") };
+        assert_eq!((f["reason"].as_str(), f["estimate_s"].as_f64(), f["waited_s"].as_f64()), (Some("slice"), Some(1.3), Some(1.1)));
+        // admitted: the state resets, so the next hold is told at once
+        assert_eq!(wait_step(&mut w, None, t0, None, t0 + 2 * S), WaitAct::Nothing);
+        assert_eq!(w, Wait::default());
+    }
+
+    #[test]
+    fn busy_only_past_the_requests_own_deadline() {
+        let t0 = Instant::now();
+        let why = || Some(("memory PSI 30.0 in your apps".to_string(), None));
+        // no deadline: held for an hour, still only waiting frames
+        let mut w = Wait::default();
+        for k in 0..3600 { assert!(!matches!(wait_step(&mut w, why(), t0, None, t0 + S * k), WaitAct::Busy(_)), "busy without a deadline at {k} s"); }
+        // a deadline of 3 s: waiting before it, busy at it
+        let mut w = Wait::default();
+        assert!(matches!(wait_step(&mut w, why(), t0, Some(3.0), t0 + S * 2), WaitAct::Beat(_)));
+        assert!(matches!(wait_step(&mut w, why(), t0, Some(3.0), t0 + S * 2 + S * 9 / 10), WaitAct::Nothing | WaitAct::Beat(_)));
+        match wait_step(&mut w, why(), t0, Some(3.0), t0 + S * 3) {
+            WaitAct::Busy(Fail::Busy { retry_after_s, why }) => { assert_eq!(retry_after_s, 5); assert!(why.starts_with("memory PSI 30.0 in your apps (held 3.0 s, past deadline_s 3)"), "{why}"); }
+            o => panic!("{o:?}"),
+        }
+        // a request that is not held is never busy, deadline or not
+        let mut w = Wait::default();
+        assert_eq!(wait_step(&mut w, None, t0, Some(1.0), t0 + S * 100), WaitAct::Nothing);
+        // the estimate becomes the retry hint
+        match wait_step(&mut Wait::default(), Some(("slice".into(), Some(1.2))), t0, Some(1.0), t0 + S) { WaitAct::Busy(Fail::Busy { retry_after_s, .. }) => assert_eq!(retry_after_s, 2), o => panic!("{o:?}") }
+    }
+
+    #[test]
+    fn admission_tries_interactive_first_then_arrival() {
+        let t0 = Instant::now();
+        let p = [(false, t0), (true, t0 + S * 2), (false, t0 + S), (true, t0 + S * 3)];
+        assert_eq!(admit_order(&p), vec![1, 3, 0, 2]);
+    }
+
+    #[test]
+    fn batch_is_deferred_under_pressure_interactive_is_not() {
+        let psi = Some("memory PSI 23.2 in your apps");
+        assert_eq!(hold_before_load(false, psi, false, true, 0, 4096, WHISPER).as_deref(), Some("batch work waits while memory PSI 23.2 in your apps"), "batch waits even on a resident model");
+        assert_eq!(hold_before_load(true, psi, false, false, 0, 4096, WHISPER), None, "interactive goes on to the model's own gate");
+        assert_eq!(hold_before_load(false, None, false, true, 0, 4096, WHISPER), None, "no pressure: batch runs");
+        // a batch load does not take the memory an interactive request waits for; a resident model is no load
+        assert!(hold_before_load(false, None, true, false, 0, 4096, WHISPER).is_some());
+        assert_eq!(hold_before_load(false, None, true, true, 0, 4096, WHISPER), None);
+        // a full queue holds every class
+        assert_eq!(hold_before_load(true, None, false, true, 4096, 4096, VAD).as_deref(), Some("4096 items queued for pyannote-segmentation-vad"));
+    }
+
+    #[test]
+    fn hello_lists_the_waiting_frame() {
+        let c: spirivia_infer_client::Capabilities = serde_json::from_value(capabilities(&[])).unwrap();
+        assert_eq!(c.frames, vec!["waiting".to_string()]);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod hangup {
     use super::*;
     use std::os::unix::net::UnixStream;
 
-    fn serve_one(tag: &str) -> (UnixStream, Receiver<Msg>, PathBuf) {
+    fn serve_one(tag: &str) -> (UnixStream, Receiver<Msg>, PathBuf) { serve_hello(tag, json!({"op": "hello", "version": PROTOCOL})) }
+
+    fn serve_hello(tag: &str, hello: Value) -> (UnixStream, Receiver<Msg>, PathBuf) {
         let d = std::env::temp_dir().join(format!("gpud-hangup-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -1907,7 +2249,7 @@ mod hangup {
         let s = l.accept().unwrap();
         let (tx, rx) = channel();
         std::thread::spawn(move || { let _ = handle(s, tx, Arc::new(Mutex::new(Shared::default()))); });
-        write_frame(&mut c, &json!({"op": "hello", "version": PROTOCOL}), &[]).unwrap();
+        write_frame(&mut c, &hello, &[]).unwrap();
         read_frame(&mut c).unwrap();
         (c, rx, d)
     }
@@ -1950,6 +2292,30 @@ mod hangup {
             rtx.send(Reply::Done(json!({"type": "done", "n": 7}), vec![])).unwrap();
             let (r, _) = read_frame(&mut c).unwrap();
             assert_eq!(r["n"], 7, "{}", j["op"]);
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A held request's `waiting` frames reach a client that asked for them, in order before the
+    /// answer; a client that did not ask (one that predates them) gets only the answer.
+    #[test]
+    fn waiting_frames_only_to_a_client_that_asked() {
+        for (i, ask) in [true, false].into_iter().enumerate() {
+            let hello = if ask { json!({"op": "hello", "version": PROTOCOL, "frames": ["waiting"]}) } else { json!({"op": "hello", "version": PROTOCOL}) };
+            let (mut c, rx, d) = serve_hello(&format!("wait{i}"), hello);
+            let (j, bin) = requests()[1].clone();
+            write_frame(&mut c, &j, &bin).unwrap();
+            let (_, rtx) = work(&rx);
+            rtx.send(Reply::Waiting(json!({"type": "waiting", "reason": "memory PSI 23.2 in your apps", "waited_s": 0.0}))).unwrap();
+            rtx.send(Reply::Done(json!({"type": "done", "n": 7}), vec![])).unwrap();
+            let (r, _) = read_frame(&mut c).unwrap();
+            if ask {
+                assert_eq!((r["type"].as_str(), r["reason"].as_str()), (Some("waiting"), Some("memory PSI 23.2 in your apps")));
+                let (r, _) = read_frame(&mut c).unwrap();
+                assert_eq!(r["n"], 7);
+            } else {
+                assert_eq!(r["n"], 7, "no waiting frame to a client that did not ask");
+            }
             let _ = std::fs::remove_dir_all(d);
         }
     }
