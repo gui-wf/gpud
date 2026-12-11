@@ -70,7 +70,7 @@ const MAX_GEN: usize = spirivia_infer_client::GENERATE_MAX_TOKENS as usize;
 /// whisperx's VAD: the pyannote segmentation model (whisperx/assets/pytorch_model.bin) plus its cut.
 pub const VAD: &str = "pyannote-segmentation-vad";
 /// The ops a client may send (the hello's `capabilities.ops`).
-pub const OPS: [&str; 14] = ["transcribe", "align", "diarize", "embed_speakers", "embed_text", "vad", "generate", "warm", "status", "identity", "cancel", "pause", "resume", "hello"];
+pub const OPS: [&str; 15] = ["transcribe", "align", "diarize", "embed_speakers", "embed_text", "vad", "generate", "speak", "warm", "status", "identity", "cancel", "pause", "resume", "hello"];
 /// The optional request fields this worker reads (the hello's `capabilities.fields`).
 pub const FIELDS: [&str; 6] = ["class", "deadline_s", "guest", "prompt", "encode", "schema"];
 /// Frames larger than this are refused (an hour of audio is 230 MB).
@@ -2347,7 +2347,7 @@ mod generate_request {
         for f in ["class", "deadline_s", "guest", "prompt"] { assert!(c.fields.iter().any(|x| x == f), "{f}"); }
         assert!(c.ops.iter().any(|o| o == "warm"));
         // every op the parser takes is listed
-        for op in ["transcribe", "align", "diarize", "embed_speakers", "embed_text", "vad", "generate", "warm"] { assert!(OPS.contains(&op), "{op}"); }
+        for op in ["transcribe", "align", "diarize", "embed_speakers", "embed_text", "vad", "generate", "speak", "warm"] { assert!(OPS.contains(&op), "{op}"); }
     }
 
     #[test]
