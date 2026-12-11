@@ -3,7 +3,7 @@
 """Greedy f32 CPU reference for the gpud Qwen3-TTS port.
 
 usage: oracle.py NAME LANGUAGE TEXT
-writes oracle/NAME.safetensors: prefill [N,1024] f32 (talker input embeddings), trailing [M,1024],
+writes $QWEN_TTS_ORACLE_DIR (default ./oracle)/NAME.safetensors: prefill [N,1024] f32 (talker input embeddings), trailing [M,1024],
 tts_pad [1024], text_ids, codes [T,16] i64 (greedy, rep penalty 1.05 as HF applies it),
 wav [S] f32 (24 kHz, the generated part only), wav_full (ref + generated, uncut).
 """
@@ -16,7 +16,9 @@ torch.set_num_threads(4)
 SNAP = "/home/guibaeta/.cache/huggingface/hub/models--Qwen--Qwen3-TTS-12Hz-0.6B-Base/snapshots/5d83992436eae1d760afd27aff78a71d676296fc"
 name, lang, text = sys.argv[1], sys.argv[2], sys.argv[3]
 maxf = int(sys.argv[4]) if len(sys.argv) > 4 else 400
-P = "/tmp/speak-ref/qwen/p231.prompt.safetensors"
+import os
+P = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "voices", "p231.prompt.safetensors")
+OUT = os.environ.get("QWEN_TTS_ORACLE_DIR", "oracle")
 pr = load_file(P)
 from safetensors import safe_open
 with safe_open(P, "pt") as f:
@@ -50,7 +52,7 @@ wf, _ = orig_dec([{"audio_codes": full}])
 if False: save_file({"prefill": cap["prefill"].contiguous(), "trailing": cap["trailing"].contiguous(), "tts_pad": cap["tts_pad"].contiguous(),
            "text_ids": ids.contiguous(), "codes": gen.contiguous(), "wav": torch.from_numpy(wavs[0]).float().contiguous(),
            "wav_full": torch.from_numpy(wf[0]).float().contiguous()},
-          f"/tmp/speak-ref/qwen/oracle/{name}.safetensors", metadata={"text": text, "language": lang, "sr": str(sr)})
+          f"{OUT}/{name}.safetensors", metadata={"text": text, "language": lang, "sr": str(sr)})
 print(json.dumps({"name": name, "prefill": list(cap["prefill"].shape), "trailing": list(cap["trailing"].shape), "frames": gen.shape[0], "audio_s": len(wavs[0]) / sr}))
 
 codes = gen[:, 0].tolist()
