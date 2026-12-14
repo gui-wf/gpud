@@ -585,6 +585,14 @@ impl From<std::io::Error> for Error { fn from(e: std::io::Error) -> Self { Error
 /// looks like an answer. Each frame also proves the worker alive within a reply timeout.
 pub struct Client { s: LocalStream, caps: Capabilities, on_wait: Option<OnWaiting> }
 
+/// Ends one connection from another thread (`Client::canceller`).
+pub struct Canceller(LocalStream);
+
+impl Canceller {
+    /// Shut both directions of the connection now. Idempotent; a connection already gone is fine.
+    pub fn cancel(&self) { let _ = self.0.shutdown(); }
+}
+
 /// What `Client::on_waiting` keeps.
 type OnWaiting = Box<dyn FnMut(&Waiting) + Send>;
 
@@ -616,6 +624,11 @@ impl Client {
             f(&w);
         }
     }
+
+    /// A handle that ends this connection from another thread. `Canceller::cancel` wakes a call
+    /// blocked here (it fails with an I/O error) and the worker sees the peer gone, so it drops the
+    /// request it holds or runs: closing the connection is how a request is cancelled.
+    pub fn canceller(&self) -> Result<Canceller, Error> { Ok(Canceller(self.s.try_clone()?)) }
 
     /// A read timeout for every reply (None: wait as long as the work takes).
     pub fn set_timeout(&mut self, t: Option<Duration>) -> Result<(), Error> { Ok(self.s.set_read_timeout(t)?) }
