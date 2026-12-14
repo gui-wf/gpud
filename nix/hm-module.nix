@@ -40,8 +40,14 @@ in
     cores = lib.mkOption { type = lib.types.nullOr (lib.types.listOf lib.types.ints.unsigned); default = null; example = [ 0 2 4 6 ]; description = "CPUAffinity for the worker; null leaves placement to the kernel."; };
     slice = lib.mkOption {
       type = lib.types.str;
-      default = "background.slice";
-      description = "The worker's slice. Not app.slice or session.slice: the memory gate reads pressure there as the human's, and the worker must not count its own.";
+      default = "gpud.slice";
+      description = ''
+        The worker's slice. The default, `gpud.slice`, is gpud's own at the normal CPU weight: a
+        dictation must not wait behind other background work for the CPU (systemd's
+        `background.slice` has weight 30). Batch work yields inside gpud, at every unit boundary,
+        not through the scheduler. Not app.slice or session.slice: the memory gate reads pressure
+        there as the human's, and the worker must not count its own.
+      '';
     };
     extraConfig = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; description = "Further keys of the worker's JSON config (`ServeConfig::from_json`), merged last."; };
     models = lib.mkOption {
@@ -78,14 +84,15 @@ in
       Socket = { ListenStream = cfg.socket; SocketMode = "0600"; DirectoryMode = "0700"; };
       Install.WantedBy = [ "sockets.target" ];
     };
+    # Normal CPU and I/O weight: placement no longer makes the worker idle, so interactive requests
+    # keep their latency when the desktop or a build loads every core. Batch work gives way inside
+    # gpud (interactive first at each unit boundary, batch deferred under memory pressure).
+    systemd.user.slices.gpud = lib.mkIf (cfg.slice == "gpud.slice") { Unit.Description = "gpud, local inference"; };
     systemd.user.services.spirivia-gpud = {
       Unit = { Description = "gpud (local inference on Vulkan)"; Requires = [ "spirivia-gpud.socket" ]; };
       Service = {
         ExecStart = "${cfg.package}/bin/spirivia-gpud --config ${gpudConfig}";
         Slice = cfg.slice;
-        Nice = 19;
-        CPUWeight = "idle";
-        IOSchedulingClass = "idle";
         StateDirectory = lib.removePrefix "%S/" cfg.stateDir;
         # 75: device lost; restart. A machine with no usable device keeps the worker up answering
         # `unavailable` and it exits 0, so it never loops; 3 is the older refusal exit, never restarted.
