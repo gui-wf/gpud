@@ -160,6 +160,22 @@ pub struct ServeConfig {
     /// gpud's own cgroup directory (set at serve from /proc/self/cgroup): the memory.max and
     /// memory.high of it and its ancestors bound what a load may take (`cgroup_room_mb`).
     pub cgroup: Option<PathBuf>,
+    /// Test hook: faults raised once each at a unit of the named model (`inject` in the
+    /// config). Empty in every deployed config.
+    pub inject: Inject,
+}
+
+/// Faults a test injects, each once, at a unit of the model it names (`<model>` its first unit,
+/// `<model>@<n>` its n-th): the paths a real fault takes on the device run from there.
+#[derive(Clone, Debug, Default)]
+pub struct Inject {
+    /// The unit fails with an internal error.
+    pub unit_error: Option<String>,
+    /// The unit's first submission reads as over the ceiling (it runs in full; only its reading is
+    /// replaced), as a submission preempted by another context does.
+    pub slice_overrun: Option<String>,
+    /// The unit reports the device lost.
+    pub device_lost: Option<String>,
 }
 
 impl Default for ServeConfig {
@@ -182,6 +198,7 @@ impl Default for ServeConfig {
             meminfo: "/proc/meminfo".into(),
             psi: Vec::new(),
             cgroup: None,
+            inject: Inject::default(),
         }
     }
 }
@@ -240,6 +257,10 @@ impl ServeConfig {
             }
             Some(Value::Null) | None => {}
             Some(_) => return Err(Error::Input("psi: a path or a list of paths".into())),
+        }
+        if let Some(i) = v.get("inject") {
+            let f = |k: &str| i.get(k).and_then(Value::as_str).map(str::to_string);
+            c.inject = Inject { unit_error: f("unit_error"), slice_overrun: f("slice_overrun"), device_lost: f("device_lost") };
         }
         c.models = ModelPaths {
             whisper_dir: mp("whisper_dir"), w2v_checkpoint: mp("w2v_checkpoint"), w2v_vocab: mp("w2v_vocab"), w2v_en_checkpoint: mp("w2v_en_checkpoint"),
@@ -772,6 +793,10 @@ impl Tagged {
 struct DiarRun { req: u64, run: nemotron::FileRun, cost: Cost }
 
 struct DeviceState {
+    /// The model of the unit running now (a failure there is that model's, not the device's).
+    cur: Option<&'static str>,
+    /// Units run per model (`inject` counts them).
+    units: HashMap<&'static str, u64>,
     cfg: ServeConfig,
     dev: Device,
     shared: Arc<Mutex<Shared>>,
@@ -918,15 +943,14 @@ impl DeviceState {
         r
     }
 
-    /// A slice overrun stopped the run: every request on the device goes back to wait SLICE_RETRY_S
-    /// and runs again (to the same bits), keeping what it delivered; `busy` only past its deadline.
-    fn requeue_all(&mut self) {
-        let ids: Vec<u64> = self.reqs.keys().copied().collect();
+    /// Requests go back to wait `after` and run again (to the same bits), keeping what they
+    /// delivered; `busy` only past their deadline.
+    fn requeue(&mut self, ids: Vec<u64>, after: Duration) {
         let now = Instant::now();
         for id in ids {
             let Some(r) = self.drop_req(id) else { continue };
             let resume = Resume { windows: r.resume.windows, parts: r.resume.parts.max(r.parts_seen), extra: r.extra, cost: r.cost };
-            let nb = now + Duration::from_secs(SLICE_RETRY_S);
+            let nb = now + after;
             self.pending.push(Pending { req: id, job: r.job, meta: r.meta, work: r.work, tx: r.tx, since: r.since, not_before: Some(nb), next_try: nb, resume, wait: r.wait });
         }
     }
@@ -1320,17 +1344,42 @@ impl DeviceState {
         if self.blocked.get(model).is_some_and(|(_, t)| t.elapsed() < ADMIT_RETRY) { return (false, false); }
         let mut any = false;
         let mut int = false;
-        let mut see = |req: u64| if self.live_req(req) { any = true; int |= self.interactive(req); };
-        if let Some(q) = self.queues.get(model) { for i in q { see(i.req()); } }
-        match model {
-            WHISPER => if let Some(w) = &self.wrun { for t in w.stream.tags() { if let Some(x) = w.tags.get(&t) { see(x.req); } } },
-            NEMOTRON => for d in self.diar.iter().flatten() { see(d.req); },
-            GRANITE_LM => if let Some((q, _)) = &self.lm_run { see(*q); },
-            _ => {}
-        }
+        for req in self.reqs_in(model) { if self.live_req(req) { any = true; int |= self.interactive(req); } }
         // the stream steps its live windows even when their requests are gone (they leave on the step)
         if model == WHISPER && self.wrun.as_ref().is_some_and(|w| !w.stream.is_idle()) { any = true; }
         (any, int)
+    }
+
+    /// An injected fault for this unit of `model`, once (`ServeConfig::inject`).
+    fn inject_fault(&mut self, model: &'static str) -> Option<Error> {
+        let n = { let c = self.units.entry(model).or_default(); *c += 1; *c };
+        // "<model>" is its first unit, "<model>@<n>" its n-th
+        let due = |spec: &mut Option<String>| {
+            let hit = spec.as_deref().is_some_and(|s| { let (m, k) = s.split_once('@').unwrap_or((s, "1")); m == model && k.parse() == Ok(n) });
+            if hit { eprintln!("spirivia-gpud: injecting {} at unit {n} of {model}", spec.take().unwrap_or_default()); }
+            hit
+        };
+        let f = &mut self.cfg.inject;
+        if due(&mut f.slice_overrun) { self.dev.inject_overrun_for_test(vec![0]); }
+        if due(&mut f.unit_error) { return Some(Error::Vulkan("injected unit error".into())); }
+        if due(&mut f.device_lost) { return Some(Error::DeviceLost); }
+        None
+    }
+
+    /// The requests with work in `model`: queued items, windows in its decoder, its runs, and any
+    /// request addressed to it. A unit of `model` touches these and no others.
+    fn reqs_in(&self, model: &str) -> Vec<u64> {
+        let mut out: Vec<u64> = self.queues.get(model).map(|q| q.iter().map(Item::req).collect()).unwrap_or_default();
+        match model {
+            WHISPER => if let Some(w) = &self.wrun { for t in w.stream.tags() { if let Some(x) = w.tags.get(&t) { out.push(x.req); } } },
+            NEMOTRON => for d in self.diar.iter().flatten() { out.push(d.req); },
+            GRANITE_LM => if let Some((q, _)) = &self.lm_run { out.push(*q); },
+            _ => {}
+        }
+        out.extend(self.reqs.iter().filter(|(_, r)| r.model == model).map(|(k, _)| *k));
+        let mut seen = HashSet::new();
+        out.retain(|r| seen.insert(*r));
+        out
     }
 
     /// Run one unit: of a model with interactive work if there is one, else of the next model with
@@ -1353,6 +1402,8 @@ impl DeviceState {
                 }
             }
             self.last_use.insert(model.to_string(), Instant::now());
+            self.cur = Some(model);
+            if let Some(e) = self.inject_fault(model) { return Err(e); }
             match model {
                 WHISPER => self.unit_whisper()?,
                 NEMOTRON => self.unit_nemotron()?,
@@ -1758,7 +1809,7 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
         }
         Err(e) => { eprintln!("spirivia-gpud: probe: {e}"); shared.locked().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &conns, &last_conn, t0, cfg.exit_s); }
     }
-    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new(), lm_run: None, lm_sent: None, pending: Vec::new(), pressure: None, pressure_at: None, blocked: HashMap::new(), load_refused: false };
+    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new(), lm_run: None, lm_sent: None, pending: Vec::new(), pressure: None, pressure_at: None, blocked: HashMap::new(), load_refused: false, cur: None, units: HashMap::new() };
     st.publish();
     let mut last_house = Instant::now();
     loop {
@@ -1785,16 +1836,20 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
             // <= 4 ms), so it is the GPU's persistent contention, not the request's input: the requests are
             // told busy and retry after a pause (the client retries by window).
             Err(Error::SliceBudget(m)) => {
-                // They wait SLICE_RETRY_S and run again, held (busy only past their deadline).
-                eprintln!("spirivia-gpud: slice over budget: {m}");
-                st.requeue_all();
+                // That model's requests wait SLICE_RETRY_S and run again, held (busy only past their
+                // deadline). Other models' work goes on.
+                let model = st.cur.unwrap_or_default();
+                eprintln!("spirivia-gpud: {model}: slice over budget: {m}");
+                let ids = st.reqs_in(model);
+                st.requeue(ids, Duration::from_secs(SLICE_RETRY_S));
                 true
             }
             Err(e) => {
-                // a unit failed: every request with work in that unit's model is told; the device stays
-                eprintln!("spirivia-gpud: {e}");
-                let reqs: Vec<u64> = st.reqs.keys().copied().collect();
-                for r in reqs { st.fail_req(r, Fail::Internal(e.to_string())); }
+                // a unit failed: the requests with work in that unit's model are told (`internal`, not
+                // their input); other models' requests and the device stay
+                let model = st.cur.unwrap_or_default();
+                eprintln!("spirivia-gpud: {model}: {e}");
+                for r in st.reqs_in(model) { st.fail_req(r, Fail::Internal(format!("{model}: {e}"))); }
                 true
             }
         };
