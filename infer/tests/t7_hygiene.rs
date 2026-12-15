@@ -61,6 +61,64 @@ fn sync_validation_catches_a_missing_barrier() {
     assert!(m.iter().any(|s| s.contains("READ_AFTER_WRITE hazard")), "expected a sync hazard, got {m:?}");
 }
 
+/// A submission refused by the ceiling (a stall: injected, so no real display is stalled) is retried,
+/// not failed: `run` resumes after it with the rest re-split smaller and gives the same bits; under
+/// persistent refusal it ends with a clear SliceBudget error; `calibrate` re-measures past one.
+#[test]
+fn refused_submission_retries_smaller_with_identical_outputs() {
+    let mut dev = open();
+    if dev.caps().ceiling.ms().is_none() { eprintln!("no ceiling on this device: nothing to refuse"); return; }
+    let n4 = 1u32 << 16;
+    let bytes = n4 as u64 * 16;
+    let mut b = Builder::new().aligned_for(&dev);
+    let src = b.tensor("src", Kind::Input, bytes);
+    let mut prev = src;
+    for i in 0..16 {
+        let next = if i == 15 { b.tensor("dst", Kind::Output, bytes) } else { b.tensor(&format!("t{i}"), Kind::Intermediate, bytes) };
+        ops::forced::probe(&mut b, &format!("copy{i}"), ProbeSpec { MODE: 1 }, n4, 4, Some(prev), next, 0).unwrap();
+        prev = next;
+    }
+    let dst = prev;
+    let mut p = b.finish(&mut dev).unwrap();
+    let data: Vec<u32> = (0..n4 * 4).map(|i| i.wrapping_mul(2654435761) ^ 0x5bd1e995).collect();
+    p.write(&mut dev, src, 0, &u32s(&data)).unwrap();
+    // a stall during calibration: the measurement is retaken, no reading over the ceiling survives
+    dev.inject_overrun_for_test(vec![3]);
+    p.calibrate(&mut dev, spirivia_infer::plan::DEFAULT_SLICE_MS).unwrap();
+    assert!(p.measured.as_ref().unwrap().iter().all(|t| dev.caps().ceiling.admits(t * 1e3)));
+    dev.inject_overrun_for_test(vec![]);
+    p.repack_for_test(&mut dev, vec![0..8, 8..16]).unwrap();
+    let clean = p.run(&mut dev).unwrap();
+    assert!(clean.overruns_ms.is_empty() && clean.slices_s.len() == 2);
+    let reference = p.read(&mut dev, dst, 0, bytes).unwrap();
+    assert_eq!(as_u32(&reference), data);
+    // the first slice reads as a stall: refused, the other 8 ops run re-split into smaller submissions
+    p.write(&mut dev, dst, 0, &vec![0u8; bytes as usize]).unwrap();
+    dev.inject_overrun_for_test(vec![0]);
+    let st = p.run(&mut dev).unwrap();
+    eprintln!("refused {:?} ms, then {} submissions, max {:.3} ms", st.overruns_ms, st.slices_s.len(), st.max_slice_ms());
+    assert_eq!(st.overruns_ms.len(), 1);
+    assert!(st.slices_s.len() >= 2, "the remaining 8 ops ran in {} submission(s), not re-split", st.slices_s.len());
+    assert!(dev.caps().ceiling.admits(st.max_slice_ms()));
+    assert_eq!(p.read(&mut dev, dst, 0, bytes).unwrap(), reference, "retried run changed the output");
+    assert_eq!(p.slices, vec![0..8, 8..16], "the program's own packing is untouched");
+    // a refusal inside the re-split remainder halves again and still completes
+    p.write(&mut dev, dst, 0, &vec![0u8; bytes as usize]).unwrap();
+    dev.inject_overrun_for_test(vec![0, 1]);
+    let st = p.run(&mut dev).unwrap();
+    assert_eq!(st.overruns_ms.len(), 2);
+    assert_eq!(p.read(&mut dev, dst, 0, bytes).unwrap(), reference);
+    // persistent contention: every submission refused, the run ends with a clear error
+    dev.inject_overrun_for_test((0..1000).collect());
+    match p.run(&mut dev) {
+        Err(spirivia_infer::Error::SliceBudget(m)) => { assert!(m.contains("persistent contention"), "{m}"); }
+        other => panic!("expected SliceBudget, got {:?}", other.map(|s| s.overruns_ms)),
+    }
+    dev.inject_overrun_for_test(vec![]);
+    p.free(&mut dev);
+    assert_no_validation_messages(&dev);
+}
+
 /// Device-choice constant names per kernel (the //@order and //@tile annotations) and contract names.
 fn kernel_fields() -> (std::collections::BTreeSet<String>, std::collections::BTreeMap<String, std::collections::BTreeSet<String>>) {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");

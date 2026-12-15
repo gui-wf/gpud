@@ -230,6 +230,33 @@ impl LocalListener {
         self.l.accept().map(LocalStream)
     }
 
+    /// Accept without blocking: `accept` then answers `WouldBlock` when nobody waits. The streams it
+    /// returns block as before.
+    pub fn set_nonblocking_accept(&self) -> io::Result<()> {
+        self.l.set_nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept)
+    }
+
+    /// Whether a connection waits to be accepted, waiting up to `timeout` for one (zero: look and
+    /// return). A named pipe cannot tell, so it always says yes.
+    #[cfg(unix)]
+    pub fn pending(&self, timeout: Duration) -> io::Result<bool> {
+        use std::os::fd::{AsFd, AsRawFd};
+        #[allow(unreachable_patterns)]
+        let fd = match &self.l { interprocess::local_socket::Listener::UdSocket(u) => u.as_fd().as_raw_fd(), _ => return Ok(true) };
+        let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: one pollfd, valid for the call; the listener outlives it.
+        match unsafe { libc::poll(&mut p, 1, ms) } {
+            r if r < 0 => { let e = io::Error::last_os_error(); if e.kind() == io::ErrorKind::Interrupted { Ok(false) } else { Err(e) } }
+            r => Ok(r > 0 && p.revents & libc::POLLIN != 0),
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn pending(&self, _timeout: Duration) -> io::Result<bool> {
+        Ok(true)
+    }
+
     pub fn incoming(&self) -> impl Iterator<Item = io::Result<LocalStream>> + '_ {
         std::iter::repeat_with(move || self.accept())
     }

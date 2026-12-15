@@ -48,7 +48,7 @@ use spirivia_ipc::{LocalListener, LocalStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 pub use spirivia_infer_client::{Cost, Fail, PROTOCOL, MAX_FRAME, default_socket, f32_bytes, f32s, read_frame, write_frame};
@@ -160,6 +160,22 @@ pub struct ServeConfig {
     /// gpud's own cgroup directory (set at serve from /proc/self/cgroup): the memory.max and
     /// memory.high of it and its ancestors bound what a load may take (`cgroup_room_mb`).
     pub cgroup: Option<PathBuf>,
+    /// Test hook: faults raised once each at a unit of the named model (`inject` in the
+    /// config). Empty in every deployed config.
+    pub inject: Inject,
+}
+
+/// Faults a test injects, each once, at a unit of the model it names (`<model>` its first unit,
+/// `<model>@<n>` its n-th): the paths a real fault takes on the device run from there.
+#[derive(Clone, Debug, Default)]
+pub struct Inject {
+    /// The unit fails with an internal error.
+    pub unit_error: Option<String>,
+    /// The unit's first submission reads as over the ceiling (it runs in full; only its reading is
+    /// replaced), as a submission preempted by another context does.
+    pub slice_overrun: Option<String>,
+    /// The unit reports the device lost.
+    pub device_lost: Option<String>,
 }
 
 impl Default for ServeConfig {
@@ -182,6 +198,7 @@ impl Default for ServeConfig {
             meminfo: "/proc/meminfo".into(),
             psi: Vec::new(),
             cgroup: None,
+            inject: Inject::default(),
         }
     }
 }
@@ -240,6 +257,10 @@ impl ServeConfig {
             }
             Some(Value::Null) | None => {}
             Some(_) => return Err(Error::Input("psi: a path or a list of paths".into())),
+        }
+        if let Some(i) = v.get("inject") {
+            let f = |k: &str| i.get(k).and_then(Value::as_str).map(str::to_string);
+            c.inject = Inject { unit_error: f("unit_error"), slice_overrun: f("slice_overrun"), device_lost: f("device_lost") };
         }
         c.models = ModelPaths {
             whisper_dir: mp("whisper_dir"), w2v_checkpoint: mp("w2v_checkpoint"), w2v_vocab: mp("w2v_vocab"), w2v_en_checkpoint: mp("w2v_en_checkpoint"),
@@ -772,6 +793,10 @@ impl Tagged {
 struct DiarRun { req: u64, run: nemotron::FileRun, cost: Cost }
 
 struct DeviceState {
+    /// The model of the unit running now (a failure there is that model's, not the device's).
+    cur: Option<&'static str>,
+    /// Units run per model (`inject` counts them).
+    units: HashMap<&'static str, u64>,
     cfg: ServeConfig,
     dev: Device,
     shared: Arc<Mutex<Shared>>,
@@ -918,15 +943,14 @@ impl DeviceState {
         r
     }
 
-    /// A slice overrun stopped the run: every request on the device goes back to wait SLICE_RETRY_S
-    /// and runs again (to the same bits), keeping what it delivered; `busy` only past its deadline.
-    fn requeue_all(&mut self) {
-        let ids: Vec<u64> = self.reqs.keys().copied().collect();
+    /// Requests go back to wait `after` and run again (to the same bits), keeping what they
+    /// delivered; `busy` only past their deadline.
+    fn requeue(&mut self, ids: Vec<u64>, after: Duration) {
         let now = Instant::now();
         for id in ids {
             let Some(r) = self.drop_req(id) else { continue };
             let resume = Resume { windows: r.resume.windows, parts: r.resume.parts.max(r.parts_seen), extra: r.extra, cost: r.cost };
-            let nb = now + Duration::from_secs(SLICE_RETRY_S);
+            let nb = now + after;
             self.pending.push(Pending { req: id, job: r.job, meta: r.meta, work: r.work, tx: r.tx, since: r.since, not_before: Some(nb), next_try: nb, resume, wait: r.wait });
         }
     }
@@ -1031,7 +1055,7 @@ impl DeviceState {
         let budget = self.dev.heap_budget();
         let used: u64 = budget.iter().map(|b| b.1).sum::<u64>() >> 20;
         let queued: usize = self.queues.values().map(VecDeque::len).sum::<usize>() + self.wrun.as_ref().map(|w| w.tags.len()).unwrap_or(0);
-        let mut s = self.shared.lock().unwrap();
+        let mut s = self.shared.locked();
         s.loaded = self.loaded.keys().cloned().collect();
         s.resident_mb = used;
         s.queued = queued;
@@ -1237,7 +1261,7 @@ impl DeviceState {
         let mut bin = Vec::new();
         if !r.bin.is_empty() { for b in &r.bin { bin.extend_from_slice(b); } }
         {
-            let mut s = self.shared.lock().unwrap();
+            let mut s = self.shared.locked();
             s.attributed.add(r.cost);
             s.served += 1;
         }
@@ -1285,13 +1309,13 @@ impl DeviceState {
                 let reqs: Vec<u64> = self.reqs.iter().filter(|(_, r)| r.job == job).map(|(k, _)| *k).chain(self.pending.iter().filter(|p| p.job == job).map(|p| p.req)).collect();
                 for r in reqs { self.fail_req(r, Fail::Cancelled); }
                 self.paused.remove(&job);
-                let mut sh = self.shared.lock().unwrap();
+                let mut sh = self.shared.locked();
                 sh.paused.remove(&job);
                 sh.halt.remove(&job);
             }
             Msg::Pause { job } => {
                 self.paused.insert(job.clone());
-                self.shared.lock().unwrap().paused.insert(job.clone());
+                self.shared.locked().paused.insert(job.clone());
                 // the job's live windows leave the decoder (their slots go to other jobs) and wait, at the
                 // front of the queue, for resume: they decode again from their audio, to the same bits
                 let reqs: HashSet<u64> = self.reqs.iter().filter(|(_, r)| r.job == job).map(|(k, _)| *k).collect();
@@ -1304,7 +1328,7 @@ impl DeviceState {
                     }
                 }
             }
-            Msg::Resume { job } => { self.paused.remove(&job); self.shared.lock().unwrap().paused.remove(&job); }
+            Msg::Resume { job } => { self.paused.remove(&job); self.shared.locked().paused.remove(&job); }
             Msg::Gone { req } => self.fail_req(req, Fail::Cancelled),
         }
     }
@@ -1320,17 +1344,42 @@ impl DeviceState {
         if self.blocked.get(model).is_some_and(|(_, t)| t.elapsed() < ADMIT_RETRY) { return (false, false); }
         let mut any = false;
         let mut int = false;
-        let mut see = |req: u64| if self.live_req(req) { any = true; int |= self.interactive(req); };
-        if let Some(q) = self.queues.get(model) { for i in q { see(i.req()); } }
-        match model {
-            WHISPER => if let Some(w) = &self.wrun { for t in w.stream.tags() { if let Some(x) = w.tags.get(&t) { see(x.req); } } },
-            NEMOTRON => for d in self.diar.iter().flatten() { see(d.req); },
-            GRANITE_LM => if let Some((q, _)) = &self.lm_run { see(*q); },
-            _ => {}
-        }
+        for req in self.reqs_in(model) { if self.live_req(req) { any = true; int |= self.interactive(req); } }
         // the stream steps its live windows even when their requests are gone (they leave on the step)
         if model == WHISPER && self.wrun.as_ref().is_some_and(|w| !w.stream.is_idle()) { any = true; }
         (any, int)
+    }
+
+    /// An injected fault for this unit of `model`, once (`ServeConfig::inject`).
+    fn inject_fault(&mut self, model: &'static str) -> Option<Error> {
+        let n = { let c = self.units.entry(model).or_default(); *c += 1; *c };
+        // "<model>" is its first unit, "<model>@<n>" its n-th
+        let due = |spec: &mut Option<String>| {
+            let hit = spec.as_deref().is_some_and(|s| { let (m, k) = s.split_once('@').unwrap_or((s, "1")); m == model && k.parse() == Ok(n) });
+            if hit { eprintln!("spirivia-gpud: injecting {} at unit {n} of {model}", spec.take().unwrap_or_default()); }
+            hit
+        };
+        let f = &mut self.cfg.inject;
+        if due(&mut f.slice_overrun) { self.dev.inject_overrun_for_test(vec![0]); }
+        if due(&mut f.unit_error) { return Some(Error::Vulkan("injected unit error".into())); }
+        if due(&mut f.device_lost) { return Some(Error::DeviceLost); }
+        None
+    }
+
+    /// The requests with work in `model`: queued items, windows in its decoder, its runs, and any
+    /// request addressed to it. A unit of `model` touches these and no others.
+    fn reqs_in(&self, model: &str) -> Vec<u64> {
+        let mut out: Vec<u64> = self.queues.get(model).map(|q| q.iter().map(Item::req).collect()).unwrap_or_default();
+        match model {
+            WHISPER => if let Some(w) = &self.wrun { for t in w.stream.tags() { if let Some(x) = w.tags.get(&t) { out.push(x.req); } } },
+            NEMOTRON => for d in self.diar.iter().flatten() { out.push(d.req); },
+            GRANITE_LM => if let Some((q, _)) = &self.lm_run { out.push(*q); },
+            _ => {}
+        }
+        out.extend(self.reqs.iter().filter(|(_, r)| r.model == model).map(|(k, _)| *k));
+        let mut seen = HashSet::new();
+        out.retain(|r| seen.insert(*r));
+        out
     }
 
     /// Run one unit: of a model with interactive work if there is one, else of the next model with
@@ -1353,6 +1402,8 @@ impl DeviceState {
                 }
             }
             self.last_use.insert(model.to_string(), Instant::now());
+            self.cur = Some(model);
+            if let Some(e) = self.inject_fault(model) { return Err(e); }
             match model {
                 WHISPER => self.unit_whisper()?,
                 NEMOTRON => self.unit_nemotron()?,
@@ -1669,7 +1720,7 @@ impl DeviceState {
             let _ = r.tx.send(Reply::Part(p, format.encode(w)));
         };
         // a cancel or pause of the job stops the batch at the next frame, not after its last sentence
-        let halted = || { let g = shared.lock().unwrap(); g.halt.contains(&job) || g.paused.contains(&job) };
+        let halted = || { let g = shared.locked(); g.halt.contains(&job) || g.paused.contains(&job) };
         let mut sent = 0;
         // samples of chunk `sent` handed over so far (it streams in parts)
         let mut partial = skip;
@@ -1692,7 +1743,7 @@ impl DeviceState {
         if sent < chunks.len() {
             // halted: a cancel drops the request when the control loop reads it; a pause puts the
             // sentences not yet sent back at the front, on their own seeds
-            let cancelled = self.shared.lock().unwrap().halt.contains(&job);
+            let cancelled = self.shared.locked().halt.contains(&job);
             if !cancelled && self.reqs.contains_key(&req) {
                 let it = Item::Speak { req, index0: index0 + sent, chunks: chunks[sent..].to_vec(), seeds: seeds[sent..].to_vec(), voice, lang, format, skip: partial };
                 self.queues.entry(QWEN_TTS.to_string()).or_default().push_front(it);
@@ -1736,14 +1787,14 @@ impl DeviceState {
 
 fn lang_name(reqs: &HashMap<u64, Req>, r: u64) -> String { reqs.get(&r).map(|x| x.model.clone()).unwrap_or_default() }
 
-fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>, conns: Arc<AtomicUsize>, last_conn: Arc<AtomicU64>, t0: Instant) -> i32 {
+fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>, door: Arc<Door>) -> i32 {
     let mut dev = match Device::open(DeviceOptions { validation: cfg.validation, cache_dir: cfg.cache_dir.clone() }) {
         Ok(d) => d,
-        Err(e) => { eprintln!("spirivia-gpud: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &conns, &last_conn, t0, cfg.exit_s); }
+        Err(e) => { eprintln!("spirivia-gpud: {e}"); shared.locked().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &door, cfg.exit_s); }
     };
     // graft 3: the behaviour battery; a changed probe under an unchanged Backend refuses to serve
     {
-        let mut sh = shared.lock().unwrap();
+        let mut sh = shared.locked();
         sh.device = Some(device_json(&dev));
         sh.models = runnable(&cfg.models, dev.caps());
     }
@@ -1751,14 +1802,14 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
         Ok(rep) => {
             let gate = cfg.probe_dir.as_ref().map(|d| probe::gate(d, &rep));
             match gate {
-                Some(Err(e)) => { eprintln!("spirivia-gpud: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &conns, &last_conn, t0, cfg.exit_s); }
-                Some(Ok(g)) => { eprintln!("spirivia-gpud: probe {:?} ({})", g, rep.backend.stamp()); shared.lock().unwrap().probe = Some(rep.backend.stamp()); }
-                None => { shared.lock().unwrap().probe = Some(rep.backend.stamp()); }
+                Some(Err(e)) => { eprintln!("spirivia-gpud: {e}"); shared.locked().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &door, cfg.exit_s); }
+                Some(Ok(g)) => { eprintln!("spirivia-gpud: probe {:?} ({})", g, rep.backend.stamp()); shared.locked().probe = Some(rep.backend.stamp()); }
+                None => { shared.locked().probe = Some(rep.backend.stamp()); }
             }
         }
-        Err(e) => { eprintln!("spirivia-gpud: probe: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &conns, &last_conn, t0, cfg.exit_s); }
+        Err(e) => { eprintln!("spirivia-gpud: probe: {e}"); shared.locked().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &door, cfg.exit_s); }
     }
-    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new(), lm_run: None, lm_sent: None, pending: Vec::new(), pressure: None, pressure_at: None, blocked: HashMap::new(), load_refused: false };
+    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new(), lm_run: None, lm_sent: None, pending: Vec::new(), pressure: None, pressure_at: None, blocked: HashMap::new(), load_refused: false, cur: None, units: HashMap::new() };
     st.publish();
     let mut last_house = Instant::now();
     loop {
@@ -1778,22 +1829,27 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
         let ran = match st.unit() {
             Ok(r) => r,
             Err(Error::DeviceLost) => return lost(&mut st),
-            // A submission measured over the 50 ms ceiling: the run stopped at that slice (no larger
-            // slice is ever submitted). On this shared APU the timestamps include time the queue was
-            // preempted by other contexts and clock dips (verdict run: 3 of 26 lab jobs hit 56-60 ms on
-            // slices calibrated at <= 4 ms), so it is the GPU's contention, not the request's input: the
-            // requests are told busy and retry after a pause (the client retries by window).
+            // Submissions measured over the 50 ms ceiling MAX_OVERRUNS times in one run: `Program::run`
+            // already absorbed the earlier ones (stop at the refused slice, pause, resume re-split at half
+            // the budget). On this shared APU the timestamps include time the queue was preempted by other
+            // contexts and clock dips (verdict run: 3 of 26 lab jobs hit 56-60 ms on slices calibrated at
+            // <= 4 ms), so it is the GPU's persistent contention, not the request's input: the requests are
+            // told busy and retry after a pause (the client retries by window).
             Err(Error::SliceBudget(m)) => {
-                // They wait SLICE_RETRY_S and run again, held (busy only past their deadline).
-                eprintln!("spirivia-gpud: slice over budget: {m}");
-                st.requeue_all();
+                // That model's requests wait SLICE_RETRY_S and run again, held (busy only past their
+                // deadline). Other models' work goes on.
+                let model = st.cur.unwrap_or_default();
+                eprintln!("spirivia-gpud: {model}: slice over budget: {m}");
+                let ids = st.reqs_in(model);
+                st.requeue(ids, Duration::from_secs(SLICE_RETRY_S));
                 true
             }
             Err(e) => {
-                // a unit failed: every request with work in that unit's model is told; the device stays
-                eprintln!("spirivia-gpud: {e}");
-                let reqs: Vec<u64> = st.reqs.keys().copied().collect();
-                for r in reqs { st.fail_req(r, Fail::Internal(e.to_string())); }
+                // a unit failed: the requests with work in that unit's model are told (`internal`, not
+                // their input); other models' requests and the device stay
+                let model = st.cur.unwrap_or_default();
+                eprintln!("spirivia-gpud: {model}: {e}");
+                for r in st.reqs_in(model) { st.fail_req(r, Fail::Internal(format!("{model}: {e}"))); }
                 true
             }
         };
@@ -1806,8 +1862,7 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(m) => st.control(m),
                 Err(RecvTimeoutError::Timeout) => {
-                    let since = t0.elapsed().as_secs().saturating_sub(last_conn.load(Ordering::Relaxed));
-                    if st.loaded.is_empty() && st.reqs.is_empty() && st.pending.is_empty() && conns.load(Ordering::Relaxed) == 0 && since >= st.cfg.exit_s { return 0; }
+                    if st.loaded.is_empty() && st.reqs.is_empty() && st.pending.is_empty() && door.close_if_idle(st.cfg.exit_s) { return 0; }
                 }
                 Err(RecvTimeoutError::Disconnected) => return 0,
             }
@@ -1827,15 +1882,14 @@ fn lost(st: &mut DeviceState) -> i32 {
 /// `unavailable` with the reason, at once, and exit 0 like the serving path once nobody has
 /// connected for `exit_s`. Exiting non-zero here made systemd restart the worker every few seconds
 /// on a machine without a GPU; exit 0 leaves the restart to the next connection.
-fn serve_refusal(rx: &Receiver<Msg>, shared: &Arc<Mutex<Shared>>, conns: &AtomicUsize, last_conn: &AtomicU64, t0: Instant, exit_s: u64) -> i32 {
-    let why = shared.lock().unwrap_or_else(|p| p.into_inner()).refused.clone().unwrap_or_default();
+fn serve_refusal(rx: &Receiver<Msg>, shared: &Arc<Mutex<Shared>>, door: &Door, exit_s: u64) -> i32 {
+    let why = shared.locked().refused.clone().unwrap_or_default();
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(Msg::Work { tx, .. }) => { let _ = tx.send(Reply::Fail(Fail::Unavailable(format!("the worker cannot serve on this machine: {why}")))); }
             Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => {
-                let since = t0.elapsed().as_secs().saturating_sub(last_conn.load(Ordering::Relaxed));
-                if conns.load(Ordering::Relaxed) == 0 && since >= exit_s { return 0; }
+                if door.close_if_idle(exit_s) { return 0; }
             }
             Err(RecvTimeoutError::Disconnected) => return 0,
         }
@@ -1843,6 +1897,14 @@ fn serve_refusal(rx: &Receiver<Msg>, shared: &Arc<Mutex<Shared>>, conns: &Atomic
 }
 
 // -------------------------------------------------------------------------------------- connections
+
+/// A lock taken whether or not another thread panicked while holding it. Every value behind these
+/// locks stays valid between statements (sets, counters, snapshots for `status`), so a panicking
+/// connection thread must not take `status` and every later connection down with it.
+trait Locked<T> { fn locked(&self) -> MutexGuard<'_, T>; }
+impl<T> Locked<T> for Mutex<T> {
+    fn locked(&self) -> MutexGuard<'_, T> { self.lock().unwrap_or_else(PoisonError::into_inner) }
+}
 
 static REQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1870,7 +1932,7 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
     }
     // a client that lists `waiting` hears why its request is held; another waits in silence, as before
     let waiting = hello["frames"].as_array().is_some_and(|a| a.iter().any(|f| f == "waiting"));
-    let models = shared.lock().unwrap().models.clone();
+    let models = shared.locked().models.clone();
     write_frame(&mut s, &json!({"type": "hello", "version": PROTOCOL, "pid": std::process::id(), "capabilities": capabilities(&models)}), &[])?;
     loop {
         let (j, bin) = match read_frame(&mut s) { Ok(x) => x, Err(_) => return Ok(()) };
@@ -1879,7 +1941,7 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
         let job = j["job"].as_str().unwrap_or("").to_string();
         match op.as_str() {
             "status" => {
-                let sh = shared.lock().unwrap();
+                let sh = shared.locked();
                 write_frame(&mut s, &json!({"type": "status", "resident_mb": sh.resident_mb, "loaded": sh.loaded, "queued": sh.queued,
                     "paused": sh.paused.iter().collect::<Vec<_>>(), "attributed": sh.attributed.json(), "served": sh.served, "pid": std::process::id(),
                     "probe": sh.probe, "refused": sh.refused, "waiting": sh.waiting, "waiting_reason": sh.waiting_reason}), &[])?;
@@ -1890,7 +1952,7 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
                 // and driver as the behaviour battery saw them (its Backend includes the pipeline
                 // binaries, the GPU ISA), and each model's one plan. The lab keys stages by this;
                 // the full per-request Backend is recorded beside the result.
-                let sh = shared.lock().unwrap();
+                let sh = shared.locked();
                 write_frame(&mut s, &json!({"type": "identity", "runtime": format!("spirivia-vk/{}+{}", env!("CARGO_PKG_VERSION"), crate::backend::GIT_REV),
                     "src_hash": crate::backend::SRC_HASH, "probe": sh.probe, "refused": sh.refused, "plans": plans(),
                     "device": sh.device, "models": sh.models}), &[])?;
@@ -1898,8 +1960,8 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
             "cancel" | "pause" | "resume" => {
                 if job.is_empty() { write_frame(&mut s, &Fail::Input(format!("{op}: job")).json(), &[])?; continue; }
                 // a cancel is visible to a running unit at once (the device thread reads it between units)
-                if op == "cancel" { shared.lock().unwrap().halt.insert(job.clone()); }
-                if op == "pause" { shared.lock().unwrap().paused.insert(job.clone()); }
+                if op == "cancel" { shared.locked().halt.insert(job.clone()); }
+                if op == "pause" { shared.locked().paused.insert(job.clone()); }
                 let m = match op.as_str() { "cancel" => Msg::Cancel { job }, "pause" => Msg::Pause { job }, _ => Msg::Resume { job } };
                 let _ = tx.send(m);
                 write_frame(&mut s, &json!({"type": "ok"}), &[])?;
@@ -1986,27 +2048,80 @@ pub fn serve(mut cfg: ServeConfig) -> Result<i32, Error> {
     let listener = LocalListener::activated_or_bind(&cfg.socket)?;
     let shared = Arc::new(Mutex::new(Shared::default()));
     let (tx, rx) = channel();
-    let conns = Arc::new(AtomicUsize::new(0));
-    let t0 = Instant::now();
-    let last_conn = Arc::new(AtomicU64::new(0));
+    listener.set_nonblocking_accept()?;
+    let door = Arc::new(Door { l: listener, closing: Mutex::new(false), conns: AtomicUsize::new(0), last_conn: AtomicU64::new(0), t0: Instant::now() });
     {
-        let (shared, conns, last_conn) = (shared.clone(), conns.clone(), last_conn.clone());
-        std::thread::Builder::new().name("accept".into()).spawn(move || {
-            for s in listener.incoming() {
-                let Ok(s) = s else { continue };
-                let (tx, shared, conns2, last) = (tx.clone(), shared.clone(), conns.clone(), last_conn.clone());
-                conns2.fetch_add(1, Ordering::Relaxed);
-                last.store(t0.elapsed().as_secs(), Ordering::Relaxed);
-                let _ = std::thread::Builder::new().name("conn".into()).spawn(move || {
-                    let _ = handle(s, tx, shared);
-                    conns2.fetch_sub(1, Ordering::Relaxed);
-                    last.store(t0.elapsed().as_secs(), Ordering::Relaxed);
-                });
-            }
-        })?;
+        let (door, shared) = (door.clone(), shared.clone());
+        std::thread::Builder::new().name("accept".into()).spawn(move || accept_loop(&door, &tx, &shared))?;
     }
-    let code = device_thread(cfg, shared, rx, conns, last_conn, t0);
+    let code = device_thread(cfg, shared, rx, door);
     Ok(code)
+}
+
+/// The way in: the listener, the connections it let in, and whether it closed for the idle exit.
+struct Door {
+    l: LocalListener,
+    /// Set once, by the idle exit; the accept loop takes no connection after it.
+    closing: Mutex<bool>,
+    conns: AtomicUsize,
+    /// Seconds from `t0` at the last connect or hang-up.
+    last_conn: AtomicU64,
+    t0: Instant,
+}
+
+impl Door {
+    /// No connection for `exit_s` and none waiting to be accepted: close, and true. It runs under
+    /// the lock the accept loop holds from `accept` until the connection is counted, so no
+    /// connection is accepted and then left unserved. One that arrives after waits in the socket's
+    /// queue, which systemd hands to the next worker (a socket this process bound goes with it).
+    fn close_if_idle(&self, exit_s: u64) -> bool {
+        let mut closing = self.closing.locked();
+        if *closing { return true; }
+        let since = self.t0.elapsed().as_secs().saturating_sub(self.last_conn.load(Ordering::SeqCst));
+        if self.conns.load(Ordering::SeqCst) == 0 && since >= exit_s && !self.l.pending(Duration::ZERO).unwrap_or(true) { *closing = true; }
+        *closing
+    }
+
+    fn touch(&self) { self.last_conn.store(self.t0.elapsed().as_secs(), Ordering::SeqCst); }
+}
+
+/// Accept connections until the door closes, one thread each. A failing accept (out of file
+/// descriptors, say) or thread spawn backs off from 10 ms to 1 s instead of spinning on the error.
+fn accept_loop(door: &Arc<Door>, tx: &Sender<Msg>, shared: &Arc<Mutex<Shared>>) {
+    let mut backoff = Duration::ZERO;
+    let back_off = |b: &mut Duration, what: &str, e: &dyn std::fmt::Display| {
+        *b = (*b * 2).clamp(Duration::from_millis(10), Duration::from_secs(1));
+        eprintln!("spirivia-gpud: {what}: {e}; again in {} ms", b.as_millis());
+        std::thread::sleep(*b);
+    };
+    loop {
+        match door.l.pending(Duration::from_millis(250)) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(e) => { back_off(&mut backoff, "accept", &e); continue; }
+        }
+        let closing = door.closing.locked();
+        if *closing { return; }
+        let s = match door.l.accept() {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => { drop(closing); back_off(&mut backoff, "accept", &e); continue; }
+        };
+        door.conns.fetch_add(1, Ordering::SeqCst);
+        door.touch();
+        drop(closing);
+        let (tx, shared, d) = (tx.clone(), shared.clone(), door.clone());
+        let spawned = std::thread::Builder::new().name("conn".into()).spawn(move || {
+            let _ = handle(s, tx, shared);
+            d.conns.fetch_sub(1, Ordering::SeqCst);
+            d.touch();
+        });
+        match spawned {
+            Ok(_) => backoff = Duration::ZERO,
+            // the stream went with the closure: the client sees it closed and connects again
+            Err(e) => { door.conns.fetch_sub(1, Ordering::SeqCst); back_off(&mut backoff, "connection thread", &e); }
+        }
+    }
 }
 
 /// How an interactive Whisper window gets a decoder slot when batch windows hold them all.
@@ -2550,5 +2665,45 @@ mod hangup {
             }
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// Clients killed mid-frame (in the header, in the JSON, in the binary part) and a connection
+    /// thread that panicked holding the shared lock leave `status` answering every later client.
+    #[test]
+    fn a_killed_connection_mid_frame_leaves_status_working() {
+        let d = std::env::temp_dir().join(format!("gpud-hangup-killed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("s.sock");
+        let l = LocalListener::bind(&p).unwrap();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        // a thread panics while it holds the lock: the mutex is poisoned
+        let sh = shared.clone();
+        let _ = std::thread::spawn(move || { let _g = sh.lock().unwrap(); panic!("a connection thread panics holding the lock"); }).join();
+        assert!(shared.is_poisoned());
+        let (tx, _rx) = channel();
+        let serve = |l: &LocalListener| { let s = l.accept().unwrap(); let (tx, sh) = (tx.clone(), shared.clone()); std::thread::spawn(move || { let _ = handle(s, tx, sh); }) };
+        let hello = || { let mut b = Vec::new(); write_frame(&mut b, &json!({"op": "hello", "version": PROTOCOL}), &[]).unwrap(); b };
+        let mut req = Vec::new();
+        write_frame(&mut req, &json!({"op": "vad", "model": VAD, "job": "t"}), &[7u8; 4096]).unwrap();
+        // cut points: in a hello's header, in its JSON; after a hello, in a request's header, JSON, binary
+        let cuts: Vec<Vec<u8>> = vec![hello()[..5].to_vec(), hello()[..12].to_vec(),
+            [hello(), req[..3].to_vec()].concat(), [hello(), req[..20].to_vec()].concat(), [hello(), req[..req.len() - 100].to_vec()].concat()];
+        for cut in cuts {
+            let mut c = UnixStream::connect(&p).unwrap();
+            let t = serve(&l);
+            use std::io::Write;
+            c.write_all(&cut).unwrap();
+            drop(c);
+            t.join().expect("the connection thread ends cleanly");
+        }
+        let mut c = UnixStream::connect(&p).unwrap();
+        let _t = serve(&l);
+        write_frame(&mut c, &json!({"op": "hello", "version": PROTOCOL}), &[]).unwrap();
+        assert_eq!(read_frame(&mut c).unwrap().0["type"], "hello");
+        write_frame(&mut c, &json!({"op": "status"}), &[]).unwrap();
+        let (r, _) = read_frame(&mut c).unwrap();
+        assert_eq!((r["type"].as_str(), r["pid"].as_u64()), (Some("status"), Some(std::process::id() as u64)), "{r}");
+        let _ = std::fs::remove_dir_all(d);
     }
 }

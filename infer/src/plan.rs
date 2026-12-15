@@ -14,7 +14,12 @@
 //! splits large GEMMs by rows, which changes no row's bits). `calibrate` then runs every op in its own
 //! submission, reads the timestamps, and packs consecutive ops into slices of at most `slice_ms` of
 //! measured GPU time. A measured slice above the device's `Ceiling` (`HARD_SLICE_MS` on a device that
-//! can drive a display, none on a CPU device) is an error, never a retry.
+//! can drive a display, none on a CPU device) is refused: no further submission follows it. On this
+//! shared APU a slice calibrated at 4 ms can read 57 ms when another context preempts the queue, so the
+//! refusal is contention, not the plan: `run` pauses and resumes after the refused slice (its work did
+//! complete) with the remaining ops re-split at half the slice budget, each refusal halving again;
+//! `calibrate` re-measures from the start. Both give up with `Error::SliceBudget` after
+//! `MAX_OVERRUNS` refusals, so a job under persistent contention still ends with a clear error.
 
 use crate::Error;
 use crate::vk::{BufRef, Buffer, Device, Kernel, Pipeline, PushT, Recording, Residence, SpecT, Step};
@@ -25,6 +30,10 @@ pub const HARD_SLICE_MS: f64 = 50.0;
 /// Default slice budget: one 60 Hz frame. No compositor frame-pacing probe can run headless here, so
 /// this is a stated choice (ESTIMATED), not a measurement; it is a parameter of `calibrate`.
 pub const DEFAULT_SLICE_MS: f64 = 16.0;
+/// Refused submissions (measured over the ceiling) one `run` or `calibrate` absorbs before it fails.
+pub const MAX_OVERRUNS: usize = 4;
+/// Pause after a refused submission before the next one, so a transient preemption can clear.
+pub const OVERRUN_PAUSE_MS: u64 = 50;
 /// Pre-flight refusal threshold for one op's estimated time at the pessimistic rates below (ops split
 /// themselves at half of it). 25 ms let single wav2vec2 ops MEASURE 12-17 ms, and on the shared GPU a
 /// packed slice then read up to 56 ms; 12 ms keeps every op near 6 ms.
@@ -411,7 +420,7 @@ impl Builder {
         }
         let mut prog = Program {
             ops: self.ops, pipes, resolved, dummy, arena, owned, owned_index, view_off, ext: refs, slices: (0..n_ops).map(|i| i..i + 1).collect(),
-            recording: None, arena_bytes, measured: None, omit_barriers: self.omit_barriers_for_test, barriers: 0,
+            recording: None, arena_bytes, measured: None, slice_ms: None, omit_barriers: self.omit_barriers_for_test, barriers: 0,
         };
         prog.record(dev)?;
         Ok(prog)
@@ -435,12 +444,16 @@ pub struct Program {
     pub arena_bytes: u64,
     /// per-op GPU seconds from `calibrate`
     pub measured: Option<Vec<f64>>,
+    /// the budget `calibrate` packed to
+    slice_ms: Option<f64>,
     omit_barriers: bool,
     pub barriers: usize,
 }
 
+/// `slices_s`: every submission admitted by the ceiling, in order; `overruns_ms`: the refused ones (each
+/// ran in full, then the rest of the run was re-split smaller). `gpu_s` counts both.
 #[derive(Clone, Debug)]
-pub struct RunStats { pub gpu_s: f64, pub slices_s: Vec<f64> }
+pub struct RunStats { pub gpu_s: f64, pub slices_s: Vec<f64>, pub overruns_ms: Vec<f64> }
 
 impl RunStats { pub fn max_slice_ms(&self) -> f64 { self.slices_s.iter().cloned().fold(0.0, f64::max) * 1e3 } }
 
@@ -449,13 +462,22 @@ fn overlap(a: &(BufRef, u64, u64), b: &(BufRef, u64, u64)) -> bool { a.0.id == b
 impl Program {
     fn record(&mut self, dev: &mut Device) -> Result<(), Error> {
         if let Some(r) = self.recording.take() { dev.free_recording(r); }
+        let (rec, barriers) = self.build_recording(dev, &self.slices)?;
+        self.barriers = barriers;
+        self.recording = Some(rec);
+        Ok(())
+    }
+
+    /// Record `slices` (contiguous op ranges; the first need not start at op 0: each submission is waited
+    /// for, so a recording may begin at any slice boundary). Returns it and its barrier count.
+    fn build_recording(&self, dev: &mut Device, slices: &[std::ops::Range<usize>]) -> Result<(Recording, usize), Error> {
         let mut steps = Vec::new();
         let mut pend_w: Vec<(BufRef, u64, u64)> = Vec::new();
         let mut pend_r: Vec<(BufRef, u64, u64)> = Vec::new();
         let mut barriers = 0;
         let dummy = Device::handle(&self.dummy);
         let mut next_dummy = 0u64;
-        for (si, sl) in self.slices.iter().enumerate() {
+        for (si, sl) in slices.iter().enumerate() {
             if si > 0 { steps.push(Step::Slice); pend_w.clear(); pend_r.clear(); }
             for i in sl.clone() {
                 let binds = &self.resolved[i];
@@ -484,9 +506,35 @@ impl Program {
                 steps.push(Step::Dispatch { pipeline: self.pipes[i].clone(), buffers: bufs, push: op.push.clone(), groups: op.groups });
             }
         }
-        self.barriers = barriers;
-        self.recording = Some(dev.record(&steps)?);
-        Ok(())
+        Ok((dev.record(&steps)?, barriers))
+    }
+
+    /// Pack ops `from..n` into slices of at most `budget_ms` calibrated time (one op per slice without
+    /// calibration, or where one op alone exceeds the budget).
+    fn split_from(&self, from: usize, budget_ms: f64) -> Vec<std::ops::Range<usize>> {
+        let n = self.ops.len();
+        let Some(m) = &self.measured else { return (from..n).map(|i| i..i + 1).collect() };
+        let mut out = Vec::new();
+        let (mut start, mut acc) = (from, 0.0);
+        for (i, t) in m.iter().enumerate().take(n).skip(from) {
+            let ms = t * 1e3;
+            if acc > 0.0 && acc + ms > budget_ms { out.push(start..i); start = i; acc = 0.0; }
+            acc += ms;
+        }
+        if start < n { out.push(start..n); }
+        out
+    }
+
+    /// Calibrated time of the largest slice: the budget the current packing actually uses.
+    fn packed_ms(&self) -> f64 {
+        let Some(m) = &self.measured else { return 0.0 };
+        let largest = self.slices.iter().map(|s| m[s.clone()].iter().sum::<f64>() * 1e3).fold(0.0, f64::max);
+        self.slice_ms.map_or(largest, |b| b.min(largest))
+    }
+
+    fn refused(&self, slices: &[std::ops::Range<usize>], si: usize, ms: f64, dev: &Device) -> String {
+        let ops: Vec<String> = slices[si].clone().map(|i| match &self.measured { Some(m) => format!("{} (calibrated {:.2} ms)", self.ops[i].label, m[i] * 1e3), None => self.ops[i].label.clone() }).collect();
+        format!("a submission took {ms:.2} ms of GPU time (ceiling {:?}): ops {ops:?}", dev.caps().ceiling)
     }
 
     /// Run every op in its own submission, read the timestamps, and pack ops into slices of at most
@@ -501,8 +549,20 @@ impl Program {
         // include that (100-200 ms for one gemv): warm up once, so the measured times are execution
         let cpu = dev.caps().vendor == crate::caps::Vendor::Cpu;
         if cpu { self.run_unchecked(dev)?; }
-        let st = self.run(dev)?;
-        let per = st.slices_s.clone();
+        // every op alone: a refused op means its reading (and maybe others') is a stall, so the whole
+        // measurement is retaken after a pause, at most MAX_OVERRUNS times
+        let mut refusals = Vec::new();
+        let per = loop {
+            let rec = self.recording.as_ref().ok_or_else(|| Error::Plan("not recorded".into()))?;
+            let (s, over) = dev.run_slices_until(rec, 0)?;
+            if !over { break s; }
+            let m = self.refused(&self.slices, s.len() - 1, s[s.len() - 1] * 1e3, dev);
+            eprintln!("spirivia-infer calibrate: refused ({} of {MAX_OVERRUNS}): {m}; re-measuring", refusals.len() + 1);
+            refusals.push(m);
+            if refusals.len() >= MAX_OVERRUNS { return Err(Error::SliceBudget(format!("calibrate: {MAX_OVERRUNS} measurements refused by the ceiling (persistent contention, or an op over it alone): {refusals:?}"))); }
+            std::thread::sleep(std::time::Duration::from_millis(OVERRUN_PAUSE_MS));
+        };
+        let st = RunStats { gpu_s: per.iter().sum(), slices_s: per.clone(), overruns_ms: Vec::new() };
         let mut slices = Vec::new();
         let mut start = 0;
         let mut acc = 0.0;
@@ -516,6 +576,7 @@ impl Program {
         if start < n { slices.push(start..n); }
         self.slices = slices;
         self.measured = Some(per);
+        self.slice_ms = Some(slice_ms);
         self.record(dev)?;
         Ok(st)
     }
@@ -530,27 +591,51 @@ impl Program {
         self.record(dev)
     }
 
-    /// Submit each slice and wait. Errors (after the fact) if any slice measured over the ceiling: the
-    /// caller must stop GPU work, not retry.
+    /// Submit each slice and wait. A slice measured over the ceiling is refused: nothing more is
+    /// submitted at this packing. Its work did complete (a submission is waited for in full), so after
+    /// `OVERRUN_PAUSE_MS` the run resumes at the next op with the remaining ops re-split at half the
+    /// budget (halving again on each refusal, down to one op per submission), in a recording made for
+    /// that remainder; the program's own packing is untouched. The op sequence is the same, so the
+    /// outputs are the same bits. After `MAX_OVERRUNS` refusals in one run it fails with
+    /// `Error::SliceBudget`.
     pub fn run(&self, dev: &mut Device) -> Result<RunStats, Error> {
         let rec = self.recording.as_ref().ok_or_else(|| Error::Plan("not recorded".into()))?;
-        let s = dev.run_slices(rec)?;
-        let st = RunStats { gpu_s: s.iter().sum(), slices_s: s };
-        let ceiling = dev.caps().ceiling;
-        if !ceiling.admits(st.max_slice_ms()) {
-            let (si, _) = st.slices_s.iter().enumerate().fold((0, 0.0), |b, (i, &t)| if t > b.1 { (i, t) } else { b });
-            let sl = self.slices[si].clone();
-            let ops: Vec<String> = sl.clone().map(|i| match &self.measured { Some(m) => format!("{} (calibrated {:.2} ms)", self.ops[i].label, m[i] * 1e3), None => self.ops[i].label.clone() }).collect();
-            return Err(Error::SliceBudget(format!("a submission took {:.2} ms of GPU time (ceiling {ceiling:?}): slice {si} of {}, ops {ops:?}", st.max_slice_ms(), self.slices.len())));
+        let n = self.ops.len();
+        let (mut s, mut over) = dev.run_slices_until(rec, 0)?;
+        let mut st = RunStats { gpu_s: 0.0, slices_s: Vec::new(), overruns_ms: Vec::new() };
+        let mut cur: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut refusals = Vec::new();
+        let mut budget = self.packed_ms();
+        loop {
+            st.gpu_s += s.iter().sum::<f64>();
+            if !over { st.slices_s.extend(s); return Ok(st); }
+            let last = s.pop().unwrap();
+            st.slices_s.extend(s.iter().copied());
+            st.overruns_ms.push(last * 1e3);
+            let si = s.len();
+            let next = if cur.is_empty() { self.slices[si].end } else { cur[si].end };
+            let m = self.refused(if cur.is_empty() { &self.slices } else { &cur }, si, last * 1e3, dev);
+            refusals.push(m);
+            if refusals.len() >= MAX_OVERRUNS {
+                return Err(Error::SliceBudget(format!("{MAX_OVERRUNS} submissions in one run refused by the ceiling, the last at op {next} of {n} after re-splitting down to {budget:.2} ms (persistent contention): {refusals:?}")));
+            }
+            if next == n { eprintln!("spirivia-infer run: refused the last slice ({}); its work completed", refusals.last().unwrap()); return Ok(st); }
+            budget /= 2.0;
+            cur = self.split_from(next, budget);
+            eprintln!("spirivia-infer run: refused ({} of {MAX_OVERRUNS}): {}; resuming at op {next} of {n} in {} slices of at most {budget:.2} ms", refusals.len(), refusals.last().unwrap(), cur.len());
+            std::thread::sleep(std::time::Duration::from_millis(OVERRUN_PAUSE_MS));
+            let (r, _) = self.build_recording(dev, &cur)?;
+            let res = dev.run_slices_until(&r, 0);
+            dev.free_recording(r);
+            (s, over) = res?;
         }
-        Ok(st)
     }
 
     /// `run` without the after-the-fact ceiling check (diagnostics: which slice overran).
     pub fn run_unchecked(&self, dev: &mut Device) -> Result<RunStats, Error> {
         let rec = self.recording.as_ref().ok_or_else(|| Error::Plan("not recorded".into()))?;
         let s = dev.run_slices(rec)?;
-        Ok(RunStats { gpu_s: s.iter().sum(), slices_s: s })
+        Ok(RunStats { gpu_s: s.iter().sum(), slices_s: s, overruns_ms: Vec::new() })
     }
 
     fn buffer_of(&self, t: T) -> Result<(&Buffer, u64), Error> {
