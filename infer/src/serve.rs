@@ -1787,10 +1787,10 @@ impl DeviceState {
 
 fn lang_name(reqs: &HashMap<u64, Req>, r: u64) -> String { reqs.get(&r).map(|x| x.model.clone()).unwrap_or_default() }
 
-fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>, conns: Arc<AtomicUsize>, last_conn: Arc<AtomicU64>, t0: Instant) -> i32 {
+fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>, door: Arc<Door>) -> i32 {
     let mut dev = match Device::open(DeviceOptions { validation: cfg.validation, cache_dir: cfg.cache_dir.clone() }) {
         Ok(d) => d,
-        Err(e) => { eprintln!("spirivia-gpud: {e}"); shared.locked().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &conns, &last_conn, t0, cfg.exit_s); }
+        Err(e) => { eprintln!("spirivia-gpud: {e}"); shared.locked().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &door, cfg.exit_s); }
     };
     // graft 3: the behaviour battery; a changed probe under an unchanged Backend refuses to serve
     {
@@ -1802,12 +1802,12 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
         Ok(rep) => {
             let gate = cfg.probe_dir.as_ref().map(|d| probe::gate(d, &rep));
             match gate {
-                Some(Err(e)) => { eprintln!("spirivia-gpud: {e}"); shared.locked().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &conns, &last_conn, t0, cfg.exit_s); }
+                Some(Err(e)) => { eprintln!("spirivia-gpud: {e}"); shared.locked().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &door, cfg.exit_s); }
                 Some(Ok(g)) => { eprintln!("spirivia-gpud: probe {:?} ({})", g, rep.backend.stamp()); shared.locked().probe = Some(rep.backend.stamp()); }
                 None => { shared.locked().probe = Some(rep.backend.stamp()); }
             }
         }
-        Err(e) => { eprintln!("spirivia-gpud: probe: {e}"); shared.locked().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &conns, &last_conn, t0, cfg.exit_s); }
+        Err(e) => { eprintln!("spirivia-gpud: probe: {e}"); shared.locked().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &door, cfg.exit_s); }
     }
     let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new(), lm_run: None, lm_sent: None, pending: Vec::new(), pressure: None, pressure_at: None, blocked: HashMap::new(), load_refused: false, cur: None, units: HashMap::new() };
     st.publish();
@@ -1862,8 +1862,7 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(m) => st.control(m),
                 Err(RecvTimeoutError::Timeout) => {
-                    let since = t0.elapsed().as_secs().saturating_sub(last_conn.load(Ordering::Relaxed));
-                    if st.loaded.is_empty() && st.reqs.is_empty() && st.pending.is_empty() && conns.load(Ordering::Relaxed) == 0 && since >= st.cfg.exit_s { return 0; }
+                    if st.loaded.is_empty() && st.reqs.is_empty() && st.pending.is_empty() && door.close_if_idle(st.cfg.exit_s) { return 0; }
                 }
                 Err(RecvTimeoutError::Disconnected) => return 0,
             }
@@ -1883,15 +1882,14 @@ fn lost(st: &mut DeviceState) -> i32 {
 /// `unavailable` with the reason, at once, and exit 0 like the serving path once nobody has
 /// connected for `exit_s`. Exiting non-zero here made systemd restart the worker every few seconds
 /// on a machine without a GPU; exit 0 leaves the restart to the next connection.
-fn serve_refusal(rx: &Receiver<Msg>, shared: &Arc<Mutex<Shared>>, conns: &AtomicUsize, last_conn: &AtomicU64, t0: Instant, exit_s: u64) -> i32 {
+fn serve_refusal(rx: &Receiver<Msg>, shared: &Arc<Mutex<Shared>>, door: &Door, exit_s: u64) -> i32 {
     let why = shared.locked().refused.clone().unwrap_or_default();
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(Msg::Work { tx, .. }) => { let _ = tx.send(Reply::Fail(Fail::Unavailable(format!("the worker cannot serve on this machine: {why}")))); }
             Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => {
-                let since = t0.elapsed().as_secs().saturating_sub(last_conn.load(Ordering::Relaxed));
-                if conns.load(Ordering::Relaxed) == 0 && since >= exit_s { return 0; }
+                if door.close_if_idle(exit_s) { return 0; }
             }
             Err(RecvTimeoutError::Disconnected) => return 0,
         }
@@ -2050,27 +2048,80 @@ pub fn serve(mut cfg: ServeConfig) -> Result<i32, Error> {
     let listener = LocalListener::activated_or_bind(&cfg.socket)?;
     let shared = Arc::new(Mutex::new(Shared::default()));
     let (tx, rx) = channel();
-    let conns = Arc::new(AtomicUsize::new(0));
-    let t0 = Instant::now();
-    let last_conn = Arc::new(AtomicU64::new(0));
+    listener.set_nonblocking_accept()?;
+    let door = Arc::new(Door { l: listener, closing: Mutex::new(false), conns: AtomicUsize::new(0), last_conn: AtomicU64::new(0), t0: Instant::now() });
     {
-        let (shared, conns, last_conn) = (shared.clone(), conns.clone(), last_conn.clone());
-        std::thread::Builder::new().name("accept".into()).spawn(move || {
-            for s in listener.incoming() {
-                let Ok(s) = s else { continue };
-                let (tx, shared, conns2, last) = (tx.clone(), shared.clone(), conns.clone(), last_conn.clone());
-                conns2.fetch_add(1, Ordering::Relaxed);
-                last.store(t0.elapsed().as_secs(), Ordering::Relaxed);
-                let _ = std::thread::Builder::new().name("conn".into()).spawn(move || {
-                    let _ = handle(s, tx, shared);
-                    conns2.fetch_sub(1, Ordering::Relaxed);
-                    last.store(t0.elapsed().as_secs(), Ordering::Relaxed);
-                });
-            }
-        })?;
+        let (door, shared) = (door.clone(), shared.clone());
+        std::thread::Builder::new().name("accept".into()).spawn(move || accept_loop(&door, &tx, &shared))?;
     }
-    let code = device_thread(cfg, shared, rx, conns, last_conn, t0);
+    let code = device_thread(cfg, shared, rx, door);
     Ok(code)
+}
+
+/// The way in: the listener, the connections it let in, and whether it closed for the idle exit.
+struct Door {
+    l: LocalListener,
+    /// Set once, by the idle exit; the accept loop takes no connection after it.
+    closing: Mutex<bool>,
+    conns: AtomicUsize,
+    /// Seconds from `t0` at the last connect or hang-up.
+    last_conn: AtomicU64,
+    t0: Instant,
+}
+
+impl Door {
+    /// No connection for `exit_s` and none waiting to be accepted: close, and true. It runs under
+    /// the lock the accept loop holds from `accept` until the connection is counted, so no
+    /// connection is accepted and then left unserved. One that arrives after waits in the socket's
+    /// queue, which systemd hands to the next worker (a socket this process bound goes with it).
+    fn close_if_idle(&self, exit_s: u64) -> bool {
+        let mut closing = self.closing.locked();
+        if *closing { return true; }
+        let since = self.t0.elapsed().as_secs().saturating_sub(self.last_conn.load(Ordering::SeqCst));
+        if self.conns.load(Ordering::SeqCst) == 0 && since >= exit_s && !self.l.pending(Duration::ZERO).unwrap_or(true) { *closing = true; }
+        *closing
+    }
+
+    fn touch(&self) { self.last_conn.store(self.t0.elapsed().as_secs(), Ordering::SeqCst); }
+}
+
+/// Accept connections until the door closes, one thread each. A failing accept (out of file
+/// descriptors, say) or thread spawn backs off from 10 ms to 1 s instead of spinning on the error.
+fn accept_loop(door: &Arc<Door>, tx: &Sender<Msg>, shared: &Arc<Mutex<Shared>>) {
+    let mut backoff = Duration::ZERO;
+    let back_off = |b: &mut Duration, what: &str, e: &dyn std::fmt::Display| {
+        *b = (*b * 2).clamp(Duration::from_millis(10), Duration::from_secs(1));
+        eprintln!("spirivia-gpud: {what}: {e}; again in {} ms", b.as_millis());
+        std::thread::sleep(*b);
+    };
+    loop {
+        match door.l.pending(Duration::from_millis(250)) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(e) => { back_off(&mut backoff, "accept", &e); continue; }
+        }
+        let closing = door.closing.locked();
+        if *closing { return; }
+        let s = match door.l.accept() {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => { drop(closing); back_off(&mut backoff, "accept", &e); continue; }
+        };
+        door.conns.fetch_add(1, Ordering::SeqCst);
+        door.touch();
+        drop(closing);
+        let (tx, shared, d) = (tx.clone(), shared.clone(), door.clone());
+        let spawned = std::thread::Builder::new().name("conn".into()).spawn(move || {
+            let _ = handle(s, tx, shared);
+            d.conns.fetch_sub(1, Ordering::SeqCst);
+            d.touch();
+        });
+        match spawned {
+            Ok(_) => backoff = Duration::ZERO,
+            // the stream went with the closure: the client sees it closed and connects again
+            Err(e) => { door.conns.fetch_sub(1, Ordering::SeqCst); back_off(&mut backoff, "connection thread", &e); }
+        }
+    }
 }
 
 /// How an interactive Whisper window gets a decoder slot when batch windows hold them all.
