@@ -154,7 +154,7 @@ unsafe extern "system" fn debug_cb(
     if sev.intersects(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
         let sink = unsafe { &*(user as *const Mutex<Vec<String>>) };
         let msg = unsafe { (*data).p_message.as_ref().map(|p| CStr::from_ptr(p).to_string_lossy().into_owned()) }.unwrap_or_default();
-        sink.lock().unwrap().push(format!("{sev:?}: {msg}"));
+        sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(format!("{sev:?}: {msg}"));
     }
     vk::FALSE
 }
@@ -413,7 +413,7 @@ impl Device {
     pub fn rates(&self) -> crate::plan::Rates { self.schedules.rates }
 
     /// Validation messages (warnings and errors) collected since open or the last take.
-    pub fn take_messages(&self) -> Vec<String> { std::mem::take(&mut *self.messages.lock().unwrap()) }
+    pub fn take_messages(&self) -> Vec<String> { std::mem::take(&mut *self.messages.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) }
 
     /// (budget, usage) per heap from VK_EXT_memory_budget.
     pub fn heap_budget(&self) -> Vec<(u64, u64)> {
