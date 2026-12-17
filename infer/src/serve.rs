@@ -64,7 +64,7 @@ pub const GRANITE: &str = "granite-embedding-107m";
 /// The text model of `generate` (session descriptions, and any caller that needs local text generation).
 pub const GRANITE_LM: &str = "granite-4.2-3b";
 /// Qwen3-4B-Instruct-2507 on the same engine (granite_lm::QWEN3_4B): the squire's local model.
-pub const QWEN_LM: &str = "qwen3-4b-instruct-2507";
+pub const QWEN_LM: &str = spirivia_infer_client::QWEN_LM;
 /// The `generate` models, one generation at a time across them.
 pub const LMS: [&str; 2] = [GRANITE_LM, QWEN_LM];
 fn lm_arch(model: &str) -> &'static granite_lm::Arch { if model == QWEN_LM { &granite_lm::QWEN3_4B } else { &granite_lm::GRANITE } }
@@ -2375,6 +2375,7 @@ mod generate_request {
         let with = |k: &str, v: Value| { let mut j = base.clone(); j[k] = v; parse(j) };
         assert!(parse(json!({"op": "generate", "prompt": "x"})).is_err(), "model is required");
         assert!(with("model", json!("other")).is_err());
+        assert!(matches!(with("model", json!(QWEN_LM)), Ok(Work::Generate { model: QWEN_LM, .. })), "the Qwen model is a generate model");
         assert!(with("messages", json!([{"role": "user", "content": "x"}])).is_err(), "both messages and prompt");
         assert!(parse(json!({"op": "generate", "model": GRANITE_LM})).is_err(), "neither");
         assert!(with("prompt", json!("")).is_err());
