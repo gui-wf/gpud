@@ -644,9 +644,9 @@ pub fn render(messages: &[(String, String)]) -> Result<String, Error> { render_f
 /// block (a non-thinking model; its template opens the assistant turn bare).
 pub fn render_for(a: &Arch, messages: &[(String, String)]) -> Result<String, Error> {
     let mut s = String::new();
-    let (sys, rest) = match messages.first() { Some((r, c)) if r == "system" => (c.as_str(), &messages[1..]), _ => ("", messages) };
-    // Qwen's template emits no system turn when none is given; granite's always does
-    if a.think_stub || !sys.is_empty() {
+    let (has_sys, sys, rest) = match messages.first() { Some((r, c)) if r == "system" => (true, c.as_str(), &messages[1..]), _ => (false, "", messages) };
+    // Qwen's template emits a system turn only when one is given (even empty); granite's always does
+    if a.think_stub || has_sys {
         s += "<|im_start|>system\n";
         s += sys;
         s += "<|im_end|>\n";
@@ -942,6 +942,13 @@ impl GraniteLm {
 #[cfg(test)]
 mod sampling {
     use super::*;
+
+    #[test]
+    fn qwen_empty_system_kept() {
+        let m = |r: &str, c: &str| (r.to_string(), c.to_string());
+        assert_eq!(render_for(&QWEN3_4B, &[m("system", ""), m("user", "hi")]).unwrap(), "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
+        assert_eq!(render_for(&QWEN3_4B, &[m("user", "hi")]).unwrap(), "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
+    }
 
     #[test]
     fn greedy_and_sampled_decoding() {

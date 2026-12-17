@@ -1333,6 +1333,8 @@ impl DeviceState {
     fn work_of(&self, model: &str) -> (bool, bool) {
         // the gate keeps this model out: its work waits (and hears why) until the next try
         if self.blocked.get(model).is_some_and(|(_, t)| t.elapsed() < ADMIT_RETRY) { return (false, false); }
+        // one LM run at a time: a waiting LM has no work while the other owns the run, so the owner is picked
+        if lm_waits(model, self.lm_run.is_some(), self.lm_model) { return (false, false); }
         let mut any = false;
         let mut int = false;
         let mut see = |req: u64| if self.live_req(req) { any = true; int |= self.interactive(req); };
@@ -2114,8 +2116,13 @@ fn admit_pick(a: Admit) -> Option<(usize, bool)> {
     a.next_batch.filter(|_| a.free > keep).map(|i| (i, false))
 }
 
+/// An LM waits (shows no work) while the other LM owns the single run: otherwise an interactive
+/// waiter is picked every pass, its unit does nothing, and the owner's run never steps again.
+fn lm_waits(model: &str, run_live: bool, owner: &str) -> bool { LMS.contains(&model) && run_live && owner != model }
+
 #[cfg(test)]
 mod interactive_first {
+    use super::{lm_waits, GRANITE_LM, QWEN_LM, WHISPER};
     use super::{admit_pick, first_pos, pick_model, Admit, ServeConfig, SlotPolicy};
     use crate::models::whisper::MAX_WINDOWS;
 
@@ -2136,6 +2143,18 @@ mod interactive_first {
         assert_eq!(pick_model(1, &two), Some((2, true)));
         assert_eq!(pick_model(0, &two), Some((0, true)));
         assert_eq!(pick_model(0, &[(false, false); 3]), None);
+    }
+
+    #[test]
+    fn waiting_lm_does_not_starve_owner() {
+        // granite owns a batch run, an interactive qwen request waits: qwen shows no work, so granite is picked
+        assert!(lm_waits(QWEN_LM, true, GRANITE_LM));
+        assert!(!lm_waits(GRANITE_LM, true, GRANITE_LM));
+        assert!(!lm_waits(QWEN_LM, false, GRANITE_LM));
+        assert!(!lm_waits(WHISPER, true, GRANITE_LM));
+        // work as work_of reports it: [granite (batch run), qwen (interactive, masked)]
+        let w = [(true, false), (!lm_waits(QWEN_LM, true, GRANITE_LM), false)];
+        assert_eq!(pick_model(1, &w), Some((0, false)));
     }
 
     #[test]
