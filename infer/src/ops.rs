@@ -497,15 +497,16 @@ pub fn gemm_i8(b: &mut Builder, label: &str, c: GemmI8Contract, p: GemmI8Push, a
 }
 
 /// Shared memory of K18 with G query heads per KV head (kernels/attn_flash.comp).
-fn flash_shared_bytes(g: u64) -> u64 { 2 * 32 * 72 * 2 + g * 16 * (36 * 4 + 72 * 2 + 64 * 4 + 40 * 2 + 3 * 4) + 16 * 4 }
+/// K18's shared memory at G heads of D: sK + sV, then per head sS, sQ, sO, sP and m / l / corr, and sN.
+fn flash_shared_bytes(g: u64, d: u64) -> u64 { 2 * 32 * (d + 8) * 2 + g * 16 * (36 * 4 + (d + 8) * 2 + d * 4 + 40 * 2 + 3 * 4) + 16 * 4 }
 
 /// Candidates for attn_flash (K18): one subgroup of 32 per query head (its lanes map to 16 rows x two
 /// 16-key halves), so the only schedule is a workgroup of 32 * G at a required subgroup of 32, offered
 /// when the device has the K1 matrix shape at that size and the shared memory.
 pub fn attn_flash_candidates(caps: &Caps, k: &Key, _rows: u32, fixed: Option<&(Kernel, Vec<(u32, u32)>)>) -> Vec<Schedule> {
     let (c, _) = key_parts(k);
-    let g = cv(&c, 2);
-    if !caps.has_k1() || !k1_sgs(caps).contains(&32) || 32 * g > caps.max_invocations || flash_shared_bytes(g as u64) > caps.shared_bytes || !keeps(fixed, Kernel::AttnFlash, &[]) { return vec![]; }
+    let (g, d) = (cv(&c, 2), cv(&c, 4).max(64));
+    if !caps.has_k1() || !k1_sgs(caps).contains(&32) || 32 * g > caps.max_invocations || flash_shared_bytes(g as u64, d as u64) > caps.shared_bytes || !keeps(fixed, Kernel::AttnFlash, &[]) { return vec![]; }
     vec![schedule(Kernel::AttnFlash, vec![], vec![(0, 32 * g), (1, 32)])]
 }
 
@@ -1902,30 +1903,44 @@ fn flash_flops(rt: &crate::plan::Rates) -> f64 { rt.gemm_flops }
 /// under half the pre-flight cap, at K15's rate on the whole cache (a row's bits depend only on its keys).
 #[allow(clippy::too_many_arguments)]
 pub fn attn_flash(b: &mut Builder, label: &str, s: AttnFlashSpec, p: AttnFlashPush, heads: u32, q: T, kc: T, vc: T, o: T, rowlen: T) -> Result<(), Error> {
-    if s.WG_X != s.SG * s.G || p.HKV * s.G != heads { return Err(Error::Plan(format!("{label}: WG_X = SG * G and heads = HKV * G"))); }
+    let gh = if s.GH == 0 { s.G } else { s.GH };
+    if s.WG_X != s.SG * s.G || p.HKV * gh != heads || gh % s.G != 0 { return Err(Error::Plan(format!("{label}: WG_X = SG * G, heads = HKV * GH and G divides GH"))); }
+    if s.D != 64 && s.D != 128 { return Err(Error::Plan(format!("{label}: heads of 64 or 128"))); }
     if p.R == 0 || p.R % 16 != 0 { return Err(Error::Plan(format!("{label}: rows {} not a multiple of 16", p.R))); }
-    let (r, h, hk, ctx) = (p.R as u64, heads as u64, p.HKV as u64, p.CTX as u64);
-    need(b, label, q, extent(&[(r, p.q_st as u64), (h, 64)], 64) * 2)?;
-    need(b, label, kc, ctx * hk * 64 * 2)?;
-    need(b, label, vc, ctx * hk * 64 * 2)?;
-    need(b, label, o, extent(&[(r, p.o_st as u64), (h, 64)], 64) * e(s.OUT_F32))?;
+    let (r, h, hk, ctx, dd) = (p.R as u64, heads as u64, p.HKV as u64, p.CTX as u64, s.D as u64);
+    need(b, label, q, extent(&[(r, p.q_st as u64), (h, dd)], dd) * 2)?;
+    need(b, label, kc, ctx * hk * dd * 2)?;
+    need(b, label, vc, ctx * hk * dd * 2)?;
+    need(b, label, o, extent(&[(r, p.o_st as u64), (h, dd)], dd) * e(s.OUT_F32))?;
     need(b, label, rowlen, r * 4)?;
     let rt = b.rates;
-    let t_of = |n: u64| (n * h * ctx * 64 * 4) as f64 / flash_flops(&rt) + (n.div_ceil(16) * hk * ctx * 64 * 4) as f64 / rt.bytes_per_s;
+    // a KV head's keys are staged once per workgroup: GH / G times per tile
+    let t_of = |n: u64| (n * h * ctx * dd * 4) as f64 / flash_flops(&rt) + (n.div_ceil(16) * hk * (gh / s.G) as u64 * ctx * dd * 4) as f64 / rt.bytes_per_s;
     let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
     let mut per = r;
     while per > 16 && t_of(per) > cap { per = (per / 2).div_ceil(16) * 16; }
     let per = b.aligned_chunk(per, r, 16, &[p.q_st as u64 * 2, p.o_st as u64 * e(s.OUT_F32), 4]);
+    // a tile still over the cap (heads of 128) splits by whole KV heads: the bindings of q, o, kc and
+    // vc start at the part's first head, so the kernel's head indices stay part-relative and no bit moves
+    let mut kv_per = hk;
+    while kv_per > 1 && t_of(per) * kv_per as f64 / hk as f64 > cap { kv_per = kv_per.div_ceil(2); }
     let (eo, mut r0, mut part) = (e(s.OUT_F32), 0u64, 0);
     while r0 < r {
         let n = per.min(r - r0);
         let mut pp = p;
         pp.R = n as u32;
-        let binds = [Bind::r(0, q).at(r0 * p.q_st as u64 * 2, 0), Bind::r(1, kc), Bind::r(2, vc), Bind::w(3, o).at(r0 * p.o_st as u64 * eo, 0), Bind::r(4, rowlen).at(r0 * 4, n * 4)];
-        let lab = if per < r { format!("{label}#{part}") } else { label.to_string() };
-        b.op(&lab, &s, &pp, [(n / 16) as u32, p.HKV, 1], &binds, t_of(n))?;
+        let mut k0 = 0u64;
+        while k0 < hk {
+            let kn = kv_per.min(hk - k0);
+            let h0 = k0 * gh as u64;
+            let binds = [Bind::r(0, q).at((r0 * p.q_st as u64 + h0 * dd) * 2, 0), Bind::r(1, kc).at(k0 * dd * 2, 0), Bind::r(2, vc).at(k0 * dd * 2, 0),
+                Bind::w(3, o).at((r0 * p.o_st as u64 + h0 * dd) * eo, 0), Bind::r(4, rowlen).at(r0 * 4, n * 4)];
+            let lab = if per < r || kv_per < hk { format!("{label}#{part}") } else { label.to_string() };
+            b.op(&lab, &s, &pp, [(n / 16) as u32, (kn * gh as u64 / s.G as u64) as u32, 1], &binds, t_of(n) * kn as f64 / hk as f64)?;
+            k0 += kn;
+            part += 1;
+        }
         r0 += n;
-        part += 1;
     }
     Ok(())
 }

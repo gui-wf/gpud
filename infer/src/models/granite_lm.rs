@@ -93,6 +93,44 @@ pub const PRECISION: &str = "granite-lm-i8rows-f16act-f32res-v1";
 /// Pack options: they enter the blob's content address.
 pub const PACK_OPTIONS: &str = "granite-4.2-3b i8rows+f16embed+f32norm v1";
 
+/// A dense decoder this engine runs: the shape, the attention and RoPE constants and the checkpoint's
+/// conventions. granite-4.2-3b and Qwen3-4B-Instruct-2507 differ in head width (64 against 128), in
+/// Qwen3's per-head RMSNorm on q and k before RoPE (K21 QKN_ROPE instead of K20 ROPE_KV) and in the
+/// tied lm_head (packed from the embedding table).
+#[derive(Debug)]
+pub struct Arch {
+    pub name: &'static str,
+    pub d: usize, pub heads: usize, pub hkv: usize, pub hd: usize, pub ff: usize, pub layers: usize, pub vocab: usize,
+    pub ctx: usize, pub theta: f64, pub eps: f32, pub attn_scale: f32,
+    pub stop: &'static [u32],
+    /// Qwen3: q_norm / k_norm per head before RoPE.
+    pub qk_norm: bool,
+    /// The lm_head is the embedding table (tie_word_embeddings).
+    pub tied: bool,
+    /// The generation prompt carries an empty think block (granite's `--reasoning off`).
+    pub think_stub: bool,
+    pub precision: &'static str,
+    pub pack_options: &'static str,
+}
+impl Arch {
+    pub fn qw(&self) -> usize { self.heads * self.hd }
+    pub fn kw(&self) -> usize { self.hkv * self.hd }
+    pub fn qkv(&self) -> usize { self.qw() + 2 * self.kw() }
+    /// Cache bytes of one sequence row: k and v of every layer.
+    pub fn row_bytes(&self) -> u64 { (self.layers * 2 * self.kw() * 2) as u64 }
+}
+
+pub static GRANITE: Arch = Arch { name: "granite-4.2-3b", d: D, heads: HEADS, hkv: HKV, hd: HD, ff: FF, layers: LAYERS, vocab: VOCAB, ctx: CTX, theta: ROPE_THETA, eps: EPS,
+    attn_scale: ATTN_SCALE, stop: &STOP, qk_norm: false, tied: false, think_stub: true, precision: PRECISION, pack_options: PACK_OPTIONS };
+
+/// Qwen/Qwen3-4B-Instruct-2507 (config.json, `Qwen3ForCausalLM`): 36 layers, width 2560, 32 query heads
+/// and 8 KV heads of 128, SwiGLU FFN 9728, RMSNorm eps 1e-6, q/k RMSNorm per head, RoPE theta 5e6 on all
+/// 128 dims, scale 128^-0.5, no biases, tied embeddings, vocabulary 151936. A non-thinking model: no
+/// think block. Stops at `<|im_end|>` (eos 151645) and `<|endoftext|>` (151643).
+pub static QWEN3_4B: Arch = Arch { name: "qwen3-4b-instruct-2507", d: 2560, heads: 32, hkv: 8, hd: 128, ff: 9728, layers: 36, vocab: 151936, ctx: 4096, theta: 5e6, eps: 1e-6,
+    attn_scale: 0.088388346, stop: &[151645, 151643], qk_norm: true, tied: true, think_stub: false,
+    precision: "qwen3-lm-i8rows-f16act-f32res-v1", pack_options: "qwen3-4b-instruct-2507 i8rows+f16embed+f32norm+tiedhead v1" };
+
 fn cpu_now() -> f64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
@@ -113,29 +151,34 @@ pub fn shards(model_dir: &Path) -> Result<Vec<PathBuf>, Error> {
 }
 
 /// (blob name, shape, sources concatenated along dim 0, format).
-fn pack_specs() -> Vec<(String, Vec<u64>, Vec<String>, Format)> {
-    let (d, f) = (D as u64, FF as u64);
+fn pack_specs(a: &Arch) -> Vec<(String, Vec<u64>, Vec<String>, Format)> {
+    let (d, f) = (a.d as u64, a.ff as u64);
     let m = |s: &str| format!("model.{s}");
-    let mut v = vec![("embed".to_string(), vec![VOCAB as u64, d], vec![m("embed_tokens.weight")], Format::F16Rows)];
-    for l in 0..LAYERS {
+    let mut v = vec![("embed".to_string(), vec![a.vocab as u64, d], vec![m("embed_tokens.weight")], Format::F16Rows)];
+    for l in 0..a.layers {
         let p = |s: &str| m(&format!("layers.{l}.{s}"));
-        v.push((format!("l{l}.qkv"), vec![QKV as u64, d], vec![p("self_attn.q_proj.weight"), p("self_attn.k_proj.weight"), p("self_attn.v_proj.weight")], Format::I8Rows));
-        v.push((format!("l{l}.o"), vec![d, QW as u64], vec![p("self_attn.o_proj.weight")], Format::I8Rows));
+        v.push((format!("l{l}.qkv"), vec![a.qkv() as u64, d], vec![p("self_attn.q_proj.weight"), p("self_attn.k_proj.weight"), p("self_attn.v_proj.weight")], Format::I8Rows));
+        v.push((format!("l{l}.o"), vec![d, a.qw() as u64], vec![p("self_attn.o_proj.weight")], Format::I8Rows));
         v.push((format!("l{l}.gu"), vec![2 * f, d], vec![p("mlp.gate_proj.weight"), p("mlp.up_proj.weight")], Format::I8Rows));
         v.push((format!("l{l}.down"), vec![d, f], vec![p("mlp.down_proj.weight")], Format::I8Rows));
         v.push((format!("l{l}.n1"), vec![d], vec![p("input_layernorm.weight")], Format::F32));
         v.push((format!("l{l}.n2"), vec![d], vec![p("post_attention_layernorm.weight")], Format::F32));
+        if a.qk_norm { v.push((format!("l{l}.qkn"), vec![2 * a.hd as u64], vec![p("self_attn.q_norm.weight"), p("self_attn.k_norm.weight")], Format::F32)); }
     }
     v.push(("norm".into(), vec![d], vec![m("norm.weight")], Format::F32));
-    v.push(("head".into(), vec![VOCAB as u64, d], vec!["lm_head.weight".into()], Format::I8Rows));
+    let head = if a.tied { m("embed_tokens.weight") } else { "lm_head.weight".into() };
+    v.push(("head".into(), vec![a.vocab as u64, d], vec![head], Format::I8Rows));
     v
 }
 
 /// Pack the bf16 checkpoint (its shards) into the blob at `out`, one tensor at a time.
-pub fn pack(shards: &[PathBuf], out: &Path) -> Result<(), Error> {
+pub fn pack(shards: &[PathBuf], out: &Path) -> Result<(), Error> { pack_arch(&GRANITE, shards, out) }
+
+/// `pack` for any architecture.
+pub fn pack_arch(a: &Arch, shards: &[PathBuf], out: &Path) -> Result<(), Error> {
     let maps: Vec<memmap2::Mmap> = shards.iter().map(|p| { let f = std::fs::File::open(p)?; Ok(unsafe { memmap2::Mmap::map(&f)? }) }).collect::<Result<_, Error>>()?;
     let sts: Vec<safetensors::SafeTensors> = maps.iter().map(|m| safetensors::SafeTensors::deserialize(m).map_err(|e| Error::Blob(format!("safetensors: {e}")))).collect::<Result<_, _>>()?;
-    let specs = pack_specs();
+    let specs = pack_specs(a);
     let names: Vec<(String, Vec<u64>)> = specs.iter().map(|(n, s, _, _)| (n.clone(), s.clone())).collect();
     let fmt: HashMap<String, Format> = specs.iter().map(|(n, _, _, f)| (n.clone(), *f)).collect();
     blob::write_with(out, &names, |i| {
@@ -152,6 +195,7 @@ pub fn pack(shards: &[PathBuf], out: &Path) -> Result<(), Error> {
 // ------------------------------------------------------------------------------------------- weights
 
 pub struct Weights {
+    pub a: &'static Arch,
     pub address: [u8; 32],
     blob: Blob,
     /// name -> (buffer, int8 scale offset)
@@ -159,14 +203,14 @@ pub struct Weights {
 }
 
 impl Weights {
-    pub fn load(dev: &mut Device, blob_path: &Path) -> Result<Weights, Error> {
+    pub fn load(dev: &mut Device, a: &'static Arch, blob_path: &Path) -> Result<Weights, Error> {
         let b = Blob::open(blob_path)?;
         let mut bufs = HashMap::new();
         for (name, e) in &b.entries {
             if name == "embed" { continue; }
             bufs.insert(name.clone(), (b.upload(dev, name, Residence::Gtt)?, e.scale_offset));
         }
-        Ok(Weights { address: b.index_hash, blob: b, bufs })
+        Ok(Weights { a, address: b.index_hash, blob: b, bufs })
     }
     fn get(&self, name: &str) -> Result<(BufRef, u64), Error> {
         self.bufs.get(name).map(|(b, s)| (Device::handle(b), *s)).ok_or_else(|| Error::Blob(format!("no weight {name}")))
@@ -174,10 +218,11 @@ impl Weights {
     /// The f32 embedding of each token (host lookup of the f16 table).
     pub fn embed(&self, ids: &[u32]) -> Result<Vec<f32>, Error> {
         let t = self.blob.bytes("embed")?;
-        let mut v = Vec::with_capacity(ids.len() * D);
+        let d = self.a.d;
+        let mut v = Vec::with_capacity(ids.len() * d);
         for &id in ids {
-            if id as usize >= VOCAB { return Err(Error::Input(format!("token {id} outside the vocabulary"))); }
-            let row = &t[id as usize * D * 2..(id as usize + 1) * D * 2];
+            if id as usize >= self.a.vocab { return Err(Error::Input(format!("token {id} outside the vocabulary"))); }
+            let row = &t[id as usize * d * 2..(id as usize + 1) * d * 2];
             v.extend(row.chunks_exact(2).map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32()));
         }
         Ok(v)
@@ -190,35 +235,38 @@ pub struct Cache { k: Vec<Buffer>, v: Vec<Buffer>, table: Buffer }
 
 /// HF's default RoPE: inv_freq[j] = 1 / theta^(2j / 64) in f32, angle = f32(pos) * inv_freq (one f32
 /// product, as the f32 matmul of positions by inv_freq), cos and sin of the f32 angle rounded to f32.
-pub fn rope_table() -> Vec<f32> {
-    let inv: Vec<f32> = (0..HD / 2).map(|j| { let p = (ROPE_THETA as f32 as f64).powf((2 * j) as f32 as f64 / HD as f64) as f32; 1.0f32 / p }).collect();
-    let mut t = vec![0f32; CTX * HD];
-    for pos in 0..CTX {
-        for j in 0..HD / 2 {
+pub fn rope_table() -> Vec<f32> { rope_table_for(ROPE_THETA, HD, CTX) }
+
+/// `rope_table` for heads of `hd` over `ctx` positions: cos in [0, hd/2), sin in [hd/2, hd).
+pub fn rope_table_for(theta: f64, hd: usize, ctx: usize) -> Vec<f32> {
+    let inv: Vec<f32> = (0..hd / 2).map(|j| { let p = (theta as f32 as f64).powf((2 * j) as f32 as f64 / hd as f64) as f32; 1.0f32 / p }).collect();
+    let mut t = vec![0f32; ctx * hd];
+    for pos in 0..ctx {
+        for j in 0..hd / 2 {
             let a = (pos as f32 * inv[j]) as f64;
-            t[pos * HD + j] = a.cos() as f32;
-            t[pos * HD + HD / 2 + j] = a.sin() as f32;
+            t[pos * hd + j] = a.cos() as f32;
+            t[pos * hd + hd / 2 + j] = a.sin() as f32;
         }
     }
     t
 }
 
 impl Cache {
-    pub fn new(dev: &mut Device) -> Result<Cache, Error> {
-        let bytes = (CTX * KW * 2) as u64;
+    pub fn new(dev: &mut Device, a: &Arch) -> Result<Cache, Error> {
+        let bytes = (a.ctx * a.kw() * 2) as u64;
         let mut k = Vec::new();
         let mut v = Vec::new();
         // zeroed: calibration reads the whole cache (finite values, the same work every time)
         let zero = vec![0u8; bytes as usize];
-        for _ in 0..LAYERS {
+        for _ in 0..a.layers {
             let (kb, vb) = (dev.alloc(Residence::Gtt, bytes)?, dev.alloc(Residence::Gtt, bytes)?);
             dev.upload(&kb, 0, &zero)?;
             dev.upload(&vb, 0, &zero)?;
             k.push(kb);
             v.push(vb);
         }
-        let table = dev.alloc(Residence::Gtt, (CTX * HD * 4) as u64)?;
-        dev.upload(&table, 0, &f32b(&rope_table()))?;
+        let table = dev.alloc(Residence::Gtt, (a.ctx * a.hd * 4) as u64)?;
+        dev.upload(&table, 0, &f32b(&rope_table_for(a.theta, a.hd, a.ctx)))?;
         Ok(Cache { k, v, table })
     }
     pub fn free(self, dev: &mut Device) {
@@ -276,8 +324,9 @@ impl<'a> Ctx<'a> {
     fn inter(&mut self, name: &str, bytes: usize) -> T { self.b.tensor(name, Kind::Intermediate, bytes as u64) }
     fn norm(&mut self, label: &str, x: T, g: &str, out32: bool) -> Result<T, Error> {
         let gt = self.ext(g)?;
-        let y = self.inter(&format!("{label}.y"), self.rows * D * if out32 { 4 } else { 2 });
-        ops::rmsnorm(&mut self.b, label, out32, LmGluePush { rows: self.rows as u32, W: D as u32, ldi: D as u32, ldo: D as u32, QW: 0, KW: 0, eps: EPS }, x, y, gt)?;
+        let (d, eps) = (self.w.a.d, self.w.a.eps);
+        let y = self.inter(&format!("{label}.y"), self.rows * d * if out32 { 4 } else { 2 });
+        ops::rmsnorm(&mut self.b, label, out32, LmGluePush { rows: self.rows as u32, W: d as u32, ldi: d as u32, ldo: d as u32, QW: 0, KW: 0, eps }, x, y, gt)?;
         Ok(y)
     }
     /// y = x . W^T * scale (+ res): K15 for chunks, K3 or K15 for the decode row.
@@ -299,79 +348,97 @@ impl<'a> Ctx<'a> {
 pub struct LmProg {
     pub prog: Program,
     pub rows: u32,
+    a: &'static Arch,
     x: T, pos: T, len: T,
     logits: Option<T>,
 }
 
 pub fn build(dev: &mut Device, w: &Weights, cache: &Cache, rows: u32, dec: Option<DecKernel>) -> Result<LmProg, Error> {
+    let a = w.a;
+    let (d, qw, kw, qkvw, ff, ctx, hd) = (a.d, a.qw(), a.kw(), a.qkv(), a.ff, a.ctx, a.hd);
     let r = rows as usize;
     let flash = flash(dev);
+    // K18's shared memory: G = 2 query heads per workgroup at heads of 128 (see attn_flash.comp)
+    let (fg, fgh) = if hd == 64 { ((a.heads / a.hkv) as u32, 0) } else { (2, (a.heads / a.hkv) as u32) };
     let mut c = Ctx { b: Builder::for_device(dev), w, ext: HashMap::new(), rows: r };
-    let x0 = c.b.tensor("x", Kind::Input, (r * D * 4) as u64);
-    let pos = c.b.tensor("pos", Kind::Input, (r * 4) as u64);
+    let x0 = c.b.tensor("x", Kind::Input, (r * d * 4) as u64);
+    // K21 QKN_ROPE reads the RoPE position at pos[r] and the cache row at pos[rows + r]
+    let pos = c.b.tensor("pos", Kind::Input, (r * 4 * if a.qk_norm { 2 } else { 1 }) as u64);
     let len = c.b.tensor("len", Kind::Input, (r * 4) as u64);
     let table = c.b.external("rope", Kind::Weight, Device::handle(&cache.table));
     let mut x = x0;
-    for l in 0..LAYERS {
+    for l in 0..a.layers {
         let p = format!("l{l}");
         let kc = c.b.external(&format!("kc{l}"), Kind::Cache, Device::handle(&cache.k[l]));
         let vc = c.b.external(&format!("vc{l}"), Kind::Cache, Device::handle(&cache.v[l]));
         let h = c.norm(&format!("{p}.n1"), x, &format!("{p}.n1"), false)?;
-        let qkv = c.lin(&format!("{p}.qkv"), h, D, &format!("{p}.qkv"), QKV, None, dec, None)?;
-        let q = c.inter(&format!("{p}.q"), r * QW * 2);
-        ops::rope_kv(&mut c.b, &format!("{p}.rope"), LmGluePush { rows, W: 0, ldi: QKV as u32, ldo: QW as u32, QW: QW as u32, KW: KW as u32, eps: 0.0 }, CTX as u32, qkv, q, table, pos, kc, vc)?;
-        if dec.is_none() && l == LAYERS - 1 { break; }
-        let att = c.inter(&format!("{p}.att"), r * QW * 2);
-        if dec.is_none() && flash {
-            ops::attn_flash(&mut c.b, &format!("{p}.attn"), AttnFlashContract { G: (HEADS / HKV) as u32, OUT_F32: false },
-                AttnFlashPush { R: rows, HKV: HKV as u32, CTX: CTX as u32, q_st: QW as u32, o_st: QW as u32, scale: ATTN_SCALE }, HEADS as u32, q, kc, vc, att, len)?;
+        let qkv = c.lin(&format!("{p}.qkv"), h, d, &format!("{p}.qkv"), qkvw, None, dec, None)?;
+        let q = c.inter(&format!("{p}.q"), r * qw * 2);
+        if a.qk_norm {
+            let g = c.ext(&format!("{p}.qkn"))?;
+            ops::tts_qkn(&mut c.b, &format!("{p}.qkn"), TtsPush { rows, HQ: a.heads as u32, HKV: a.hkv as u32, ldi: qkvw as u32, ldo: qw as u32, eps: a.eps, ..Default::default() },
+                hd as u32, false, ctx as u64, ctx as u64, qkv, q, g, pos, kc, vc, table)?;
         } else {
-        ops::attn_gqa(&mut c.b, &format!("{p}.attn"), AttnGqaContract { D: HD as u32, MAXCH: (CTX as u32).div_ceil(32), OUT_F32: false, G: (HEADS / HKV) as u32, SLOTTED: false, IN_F32: false },
-            AttnGqaPush { HKV: HKV as u32, CTX: CTX as u32, q_st: QW as u32, o_st: QW as u32, scale: ATTN_SCALE }, rows, HEADS as u32, q, kc, vc, att, len)?;
+            ops::rope_kv(&mut c.b, &format!("{p}.rope"), LmGluePush { rows, W: 0, ldi: qkvw as u32, ldo: qw as u32, QW: qw as u32, KW: kw as u32, eps: 0.0 }, ctx as u32, qkv, q, table, pos, kc, vc)?;
         }
-        let x2 = c.lin(&format!("{p}.o"), att, QW, &format!("{p}.o"), D, Some(x), dec, None)?;
+        if dec.is_none() && l == a.layers - 1 { break; }
+        let att = c.inter(&format!("{p}.att"), r * qw * 2);
+        if dec.is_none() && flash {
+            ops::attn_flash(&mut c.b, &format!("{p}.attn"), AttnFlashContract { G: fg, OUT_F32: false, D: hd as u32, GH: fgh },
+                AttnFlashPush { R: rows, HKV: a.hkv as u32, CTX: ctx as u32, q_st: qw as u32, o_st: qw as u32, scale: a.attn_scale }, a.heads as u32, q, kc, vc, att, len)?;
+        } else {
+            // K19 keeps MAXCH * (D + 2) f32 in LDS: chunks of 64 keys keep heads of 128 under 64 KB at 4096
+            let maxch = (ctx as u32).div_ceil(if hd > 64 { 64 } else { 32 });
+            ops::attn_gqa(&mut c.b, &format!("{p}.attn"), AttnGqaContract { D: hd as u32, MAXCH: maxch, OUT_F32: false, G: (a.heads / a.hkv) as u32, SLOTTED: false, IN_F32: false },
+                AttnGqaPush { HKV: a.hkv as u32, CTX: ctx as u32, q_st: qw as u32, o_st: qw as u32, scale: a.attn_scale }, rows, a.heads as u32, q, kc, vc, att, len)?;
+        }
+        let x2 = c.lin(&format!("{p}.o"), att, qw, &format!("{p}.o"), d, Some(x), dec, None)?;
         let h2 = c.norm(&format!("{p}.n2"), x2, &format!("{p}.n2"), false)?;
-        let gu = c.lin(&format!("{p}.gu"), h2, D, &format!("{p}.gu"), 2 * FF, None, dec, None)?;
-        let a = c.inter(&format!("{p}.act"), r * FF * 2);
-        ops::swiglu(&mut c.b, &format!("{p}.swiglu"), LmGluePush { rows, W: FF as u32, ldi: (2 * FF) as u32, ldo: FF as u32, QW: 0, KW: 0, eps: 0.0 }, gu, a)?;
-        x = c.lin(&format!("{p}.down"), a, FF, &format!("{p}.down"), D, Some(x2), dec, None)?;
+        let gu = c.lin(&format!("{p}.gu"), h2, d, &format!("{p}.gu"), 2 * ff, None, dec, None)?;
+        let act = c.inter(&format!("{p}.act"), r * ff * 2);
+        ops::swiglu(&mut c.b, &format!("{p}.swiglu"), LmGluePush { rows, W: ff as u32, ldi: (2 * ff) as u32, ldo: ff as u32, QW: 0, KW: 0, eps: 0.0 }, gu, act)?;
+        x = c.lin(&format!("{p}.down"), act, ff, &format!("{p}.down"), d, Some(x2), dec, None)?;
     }
     let mut logits = None;
     if dec.is_some() {
         let hf = c.norm("norm", x, "norm", false)?;
-        let lg = c.b.tensor("logits", Kind::Output, (r * VOCAB * 4) as u64);
-        c.lin("head", hf, D, "head", VOCAB, None, dec, Some(lg))?;
+        let lg = c.b.tensor("logits", Kind::Output, (r * a.vocab * 4) as u64);
+        c.lin("head", hf, d, "head", a.vocab, None, dec, Some(lg))?;
         logits = Some(lg);
     }
     let prog = c.b.finish(dev)?;
-    let p = LmProg { prog, rows, x: x0, pos, len, logits };
+    let p = LmProg { prog, rows, a, x: x0, pos, len, logits };
     p.write_worst(dev)?;
     Ok(p)
 }
 
 impl LmProg {
+    /// The position buffer: one u32 per row, or (qk_norm, K21) the positions then the cache rows.
+    fn pos_words(&self, pos: &[u32]) -> Vec<u32> {
+        if self.a.qk_norm { pos.iter().chain(pos).copied().collect() } else { pos.to_vec() }
+    }
     /// The inputs `calibrate` measures (GPU SAFETY): every row at the scratch position (never live, so a
     /// sequence's cache is untouched) attending the whole cache, CTX - 1 keys, the most any run reads.
     /// Calibrated on padding rows (one key each) attention measured nearly free, and slices packed on
     /// that would overrun on a long prompt.
     pub fn write_worst(&self, dev: &mut Device) -> Result<(), Error> {
-        let r = self.rows as usize;
-        self.prog.write(dev, self.x, 0, &f32b(&vec![0f32; r * D]))?;
-        self.prog.write(dev, self.pos, 0, &u32b(&vec![(CTX - 1) as u32; r]))?;
-        self.prog.write(dev, self.len, 0, &u32b(&vec![(CTX - 1) as u32; r]))?;
+        let (r, ctx) = (self.rows as usize, self.a.ctx);
+        self.prog.write(dev, self.x, 0, &f32b(&vec![0f32; r * self.a.d]))?;
+        self.prog.write(dev, self.pos, 0, &u32b(&self.pos_words(&vec![(ctx - 1) as u32; r])))?;
+        self.prog.write(dev, self.len, 0, &u32b(&vec![(ctx - 1) as u32; r]))?;
         Ok(())
     }
     /// Rows 0..n: embeddings `x` at positions p0.. ; padding rows at the scratch position CTX - 1.
     fn write(&self, dev: &mut Device, x: &[f32], p0: usize, _ids: &[u32]) -> Result<(), Error> {
-        let r = self.rows as usize;
-        let n = x.len() / D;
-        if n > r || (n > 0 && p0 + n > CTX - 1) { return Err(Error::Input(format!("{n} rows at {p0} (bucket {r}, context {CTX})"))); }
-        let mut xs = vec![0f32; r * D];
+        let (r, ctx, d) = (self.rows as usize, self.a.ctx, self.a.d);
+        let n = x.len() / d;
+        if n > r || (n > 0 && p0 + n > ctx - 1) { return Err(Error::Input(format!("{n} rows at {p0} (bucket {r}, context {ctx})"))); }
+        let mut xs = vec![0f32; r * d];
         xs[..x.len()].copy_from_slice(x);
-        let pos: Vec<u32> = (0..r).map(|i| if i < n { (p0 + i) as u32 } else { (CTX - 1) as u32 }).collect();
+        let pos: Vec<u32> = (0..r).map(|i| if i < n { (p0 + i) as u32 } else { (ctx - 1) as u32 }).collect();
         let len: Vec<u32> = (0..r).map(|i| if i < n { (p0 + i + 1) as u32 } else { 1 }).collect();
         self.prog.write(dev, self.x, 0, &f32b(&xs))?;
-        self.prog.write(dev, self.pos, 0, &u32b(&pos))?;
+        self.prog.write(dev, self.pos, 0, &u32b(&self.pos_words(&pos)))?;
         self.prog.write(dev, self.len, 0, &u32b(&len))?;
         Ok(())
     }
@@ -381,7 +448,7 @@ impl LmProg {
     }
     pub fn logits(&self, dev: &mut Device) -> Result<Vec<f32>, Error> {
         let t = self.logits.ok_or_else(|| Error::Plan("a prefill program has no logits".into()))?;
-        Ok(self.prog.read(dev, t, 0, (VOCAB * 4) as u64)?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        Ok(self.prog.read(dev, t, 0, (self.a.vocab * 4) as u64)?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
     pub fn free(self, dev: &mut Device) { self.prog.free(dev); }
 }
@@ -510,6 +577,9 @@ pub struct Run {
     /// Teacher forcing: feed these tokens instead of the argmax (equivalence tests).
     pub forced: Option<Vec<u32>>,
     pub keep_steps: bool,
+    /// Keep every decode step's full logits (the HF oracle compares them whole).
+    pub keep_logits: bool,
+    pub logits: Vec<Vec<f32>>,
     plan: Vec<(u32, usize)>,
     next_chunk: usize,
     pos: usize,
@@ -568,24 +638,35 @@ pub fn tokenizer(model_dir: &Path) -> Result<tokenizers::Tokenizer, Error> {
 /// The describe stage's prompt as llama-server renders it with the checkpoint's chat template and
 /// `--reasoning off` (enable_thinking false): system and user turns, then the generation prompt with
 /// an empty think block. Only plain system/user/assistant turns are accepted.
-pub fn render(messages: &[(String, String)]) -> Result<String, Error> {
+pub fn render(messages: &[(String, String)]) -> Result<String, Error> { render_for(&GRANITE, messages) }
+
+/// `render` for an architecture: Qwen3-Instruct-2507's template is the same ChatML without the think
+/// block (a non-thinking model; its template opens the assistant turn bare).
+pub fn render_for(a: &Arch, messages: &[(String, String)]) -> Result<String, Error> {
     let mut s = String::new();
     let (sys, rest) = match messages.first() { Some((r, c)) if r == "system" => (c.as_str(), &messages[1..]), _ => ("", messages) };
-    s += "<|im_start|>system\n";
-    s += sys;
-    s += "<|im_end|>\n";
+    // Qwen's template emits no system turn when none is given; granite's always does
+    if a.think_stub || !sys.is_empty() {
+        s += "<|im_start|>system\n";
+        s += sys;
+        s += "<|im_end|>\n";
+    }
     for (role, content) in rest {
         if role != "user" && role != "assistant" { return Err(Error::Input(format!("role {role}: only system, user and assistant turns"))); }
         s += &format!("<|im_start|>{role}\n{content}<|im_end|>\n");
     }
-    s += "<|im_start|>assistant\n<think></think>";
+    s += if a.think_stub { "<|im_start|>assistant\n<think></think>" } else { "<|im_start|>assistant\n" };
     Ok(s)
 }
 
 impl GraniteLm {
     pub fn load(dev: &mut Device, model_dir: &Path, blob_path: &Path, dec: DecKernel, slice_ms: f64) -> Result<GraniteLm, Error> {
-        let weights = Weights::load(dev, blob_path)?;
-        let cache = Cache::new(dev)?;
+        Self::load_arch(dev, &GRANITE, model_dir, blob_path, dec, slice_ms)
+    }
+
+    pub fn load_arch(dev: &mut Device, a: &'static Arch, model_dir: &Path, blob_path: &Path, dec: DecKernel, slice_ms: f64) -> Result<GraniteLm, Error> {
+        let weights = Weights::load(dev, a, blob_path)?;
+        let cache = Cache::new(dev, a)?;
         let mut prefill = BTreeMap::new();
         for c in chunk_buckets() {
             let mut p = build(dev, &weights, &cache, c, None)?;
@@ -597,11 +678,14 @@ impl GraniteLm {
         decode.prog.calibrate(dev, slice_ms)?;
         profile("decode", &decode.prog);
         let tokenizer = tokenizer(model_dir)?;
-        let vocab = Vocab::from_tokenizer(&tokenizer, &STOP).map_err(Error::Input)?;
+        let vocab = Vocab::from_tokenizer(&tokenizer, a.stop).map_err(Error::Input)?;
         Ok(GraniteLm { weights, cache, prefill, decode, dec, tokenizer, gpu_s: 0.0, max_slice_ms: 0.0, busy: false, prefix: Vec::new(),
             prefix_reuse: std::env::var("GRANITE_LM_PREFIX").map(|v| v != "0").unwrap_or(true), snaps: Vec::new(), snap_budget: 0, tick: 0, snap_stats: SnapStats::default(),
             vocab, mask_s: 0.0, max_mask_ms: 0.0 })
     }
+
+    pub fn arch(&self) -> &'static Arch { self.weights.a }
+    pub fn render(&self, messages: &[(String, String)]) -> Result<String, Error> { render_for(self.weights.a, messages) }
 
     pub fn encode(&self, prompt: &str) -> Result<Vec<u32>, Error> {
         Ok(self.tokenizer.encode(prompt, false).map_err(|e| Error::Input(e.to_string()))?.get_ids().to_vec())
@@ -635,9 +719,10 @@ impl GraniteLm {
     /// The copies of rows 0..rows between the cache and a snapshot laid out with `stride` rows per
     /// (layer, k|v) (`out`: cache to snapshot).
     fn regions(&self, snap: &Buffer, stride: usize, rows: usize, out: bool) -> Vec<(BufRef, u64, BufRef, u64, u64)> {
-        let (n, st) = (rows as u64 * (KW * 2) as u64, stride as u64 * (KW * 2) as u64);
+        let kw = self.weights.a.kw();
+        let (n, st) = (rows as u64 * (kw * 2) as u64, stride as u64 * (kw * 2) as u64);
         let mut v = Vec::new();
-        for l in 0..LAYERS {
+        for l in 0..self.weights.a.layers {
             for (j, c) in [&self.cache.k[l], &self.cache.v[l]].into_iter().enumerate() {
                 let (cache, sb, off) = (Device::handle(c), Device::handle(snap), (2 * l + j) as u64 * st);
                 v.push(if out { (cache, 0, sb, off, n) } else { (sb, off, cache, 0, n) });
@@ -672,7 +757,7 @@ impl GraniteLm {
         while i < self.snaps.len() {
             if tokens.starts_with(&self.snaps[i].tokens) { dev.free(self.snaps.swap_remove(i).buf); } else { i += 1; }
         }
-        let bytes = rows as u64 * ROW_BYTES;
+        let bytes = rows as u64 * self.weights.a.row_bytes();
         if !self.evict_to(dev, bytes) { return Ok(0.0); }
         let buf = match dev.alloc(Residence::Gtt, bytes) { Ok(b) => b, Err(Error::Memory { .. }) => return Ok(0.0), Err(e) => return Err(e) };
         let regions = self.regions(&buf, rows, rows, true);
@@ -714,7 +799,8 @@ impl GraniteLm {
         if buckets.is_empty() || buckets.iter().any(|b| !self.prefill.contains_key(b)) { return Err(Error::Input(format!("buckets {buckets:?} not built"))); }
         if prompt.is_empty() { return Err(Error::Input("empty prompt".into())); }
         let max_new = forced.as_ref().map(|f| f.len()).unwrap_or(max_new);
-        if prompt.len() + max_new > CTX - 1 { return Err(Error::Input(format!("{} prompt tokens + {max_new} exceed the context of {}", prompt.len(), CTX - 1))); }
+        let ctx = self.weights.a.ctx;
+        if prompt.len() + max_new > ctx - 1 { return Err(Error::Input(format!("{} prompt tokens + {max_new} exceed the context of {}", prompt.len(), ctx - 1))); }
         if self.busy { return Err(Error::Input("granite-lm: one sequence at a time".into())); }
         let fill = prompt.len() - 1;
         let (reused, copy_s) = match self.reuse_for(dev, &prompt[..fill]) { Ok(x) => x, Err(e) => { self.prefix.clear(); return Err(e); } };
@@ -722,7 +808,7 @@ impl GraniteLm {
         self.busy = true;
         let plan = chunk_plan(fill - reused, buckets);
         let feed = *prompt.last().unwrap();
-        Ok(Run { prompt, max_new, forced, keep_steps, plan, next_chunk: 0, pos: reused, reused, tokens: Vec::new(), steps: Vec::new(), done: max_new == 0, cost: Cost { cpu_s: 0.0, gpu_s: copy_s }, sampling: Sampling::default(), finish: Finish::Length, feed, matcher: None })
+        Ok(Run { prompt, max_new, forced, keep_steps, keep_logits: false, logits: Vec::new(), plan, next_chunk: 0, pos: reused, reused, tokens: Vec::new(), steps: Vec::new(), done: max_new == 0, cost: Cost { cpu_s: 0.0, gpu_s: copy_s }, sampling: Sampling::default(), finish: Finish::Length, feed, matcher: None })
     }
 
     /// Advance a run by one unit. The run is done when `run.done`.
@@ -762,11 +848,12 @@ impl GraniteLm {
                 }
             };
             if run.keep_steps { run.steps.push(s); }
+            if run.keep_logits { run.logits.push(lg); }
             run.tokens.push(tok);
             run.feed = tok;
             // a schema decides the end: a closed value needs no end token
             let closed = run.matcher.as_ref().is_some_and(Matcher::closed);
-            if run.forced.is_none() && (STOP.contains(&tok) || closed || self.stop_at(run).is_some()) { run.done = true; run.finish = Finish::Stop; }
+            if run.forced.is_none() && (self.weights.a.stop.contains(&tok) || closed || self.stop_at(run).is_some()) { run.done = true; run.finish = Finish::Stop; }
             else if run.tokens.len() >= run.max_new { run.done = true; }
             st
         };
@@ -805,7 +892,7 @@ impl GraniteLm {
     /// The generated text: tokens before a stop token, special tokens skipped, cut before the first
     /// stop string.
     pub fn text(&self, run: &Run) -> String {
-        let end = run.tokens.iter().position(|t| STOP.contains(t)).unwrap_or(run.tokens.len());
+        let end = run.tokens.iter().position(|t| self.weights.a.stop.contains(t)).unwrap_or(run.tokens.len());
         let t = self.decode_text(&run.tokens[..end]);
         match self.stop_at_text(&t, &run.sampling.stop) { Some(k) => t[..k].to_string(), None => t }
     }
@@ -838,7 +925,7 @@ impl GraniteLm {
     pub fn backend(&self, dev: &Device) -> Backend {
         let mut pipes: Vec<&Pipeline> = self.prefill.values().flat_map(|p| p.prog.pipelines()).collect();
         pipes.extend(self.decode.prog.pipelines());
-        Backend::derive(&self.weights.address, PRECISION, &format!("greedy dec={}", self.dec.name()), &pipes, dev.facts())
+        Backend::derive(&self.weights.address, self.weights.a.precision, &format!("greedy dec={}", self.dec.name()), &pipes, dev.facts())
     }
 
     pub fn prefill_buckets(&self) -> Vec<u32> { self.prefill.keys().copied().collect() }

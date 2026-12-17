@@ -1,7 +1,8 @@
 //! granite-4.2-3b (models/granite_lm.rs). T0: K15 int8 GEMM (staged and DIRECT_C), K19 causal GQA
 //! attention and K20 RMSNORM / ROPE_KV / SWIGLU against f64 oracles with derived bounds, plus mutation
-//! controls the bounds must catch. T4 (`--ignored`, needs GRANITE_LM_BLOB and GRANITE_LM_DIR): a
-//! prompt's logits are bit-identical however its prefill is chunked.
+//! controls the bounds must catch. T4 (`--ignored`, needs GRANITE_LM_BLOB and GRANITE_LM_DIR, and
+//! GRANITE_LM_ARCH for a model other than granite): a prompt's logits are bit-identical however its
+//! prefill is chunked.
 mod common;
 use common::*;
 use spirivia_infer::ops;
@@ -175,33 +176,41 @@ fn t0_attn_gqa_causal() {
     assert_no_validation_messages(&dev);
 }
 
-fn flash(dev: &mut Device, rows: usize, q: &[f32], kc: &[f32], vc: &[f32], lens: &[u32], heads: usize, hkv: usize, ctx: usize, scale: f32) -> Vec<f32> {
+/// K18 with heads of `hd` and `g` query heads per workgroup (of heads / hkv per KV head).
+#[allow(clippy::too_many_arguments)]
+fn flash(dev: &mut Device, rows: usize, q: &[f32], kc: &[f32], vc: &[f32], lens: &[u32], heads: usize, hkv: usize, ctx: usize, scale: f32, hd: usize, g: u32) -> Vec<f32> {
     let mut b = Builder::for_device(&dev);
     let (tq, tk, tv) = (b.tensor("q", Kind::Input, (q.len() * 2) as u64), b.tensor("k", Kind::Input, (kc.len() * 2) as u64), b.tensor("v", Kind::Input, (vc.len() * 2) as u64));
-    let (to, tl) = (b.tensor("o", Kind::Output, (rows * heads * 64 * 4) as u64), b.tensor("l", Kind::Input, (rows * 4) as u64));
-    let g = (heads / hkv) as u32;
-    ops::forced::attn_flash(&mut b, "f", AttnFlashSpec { WG_X: 32 * g, SG: 32, G: g, OUT_F32: true }, AttnFlashPush { R: rows as u32, HKV: hkv as u32, CTX: ctx as u32, q_st: (heads * 64) as u32, o_st: (heads * 64) as u32, scale }, heads as u32, tq, tk, tv, to, tl).unwrap();
+    let (to, tl) = (b.tensor("o", Kind::Output, (rows * heads * hd * 4) as u64), b.tensor("l", Kind::Input, (rows * 4) as u64));
+    let gh = (heads / hkv) as u32;
+    ops::forced::attn_flash(&mut b, "f", AttnFlashSpec { WG_X: 32 * g, SG: 32, G: g, OUT_F32: true, D: hd as u32, GH: if g == gh { 0 } else { gh } }, AttnFlashPush { R: rows as u32, HKV: hkv as u32, CTX: ctx as u32, q_st: (heads * hd) as u32, o_st: (heads * hd) as u32, scale }, heads as u32, tq, tk, tv, to, tl).unwrap();
     let (p, _) = build_run(dev, b, |d, p| { p.write(d, tq, 0, &f16s(q)).unwrap(); p.write(d, tk, 0, &f16s(kc)).unwrap(); p.write(d, tv, 0, &f16s(vc)).unwrap(); p.write(d, tl, 0, &u32s(lens)).unwrap(); });
-    let o = as_f32(&p.read(dev, to, 0, (rows * heads * 64 * 4) as u64).unwrap());
+    let o = as_f32(&p.read(dev, to, 0, (rows * heads * hd * 4) as u64).unwrap());
     p.free(dev);
     o
 }
 
 #[test]
-fn t0_attn_flash_oracle_and_invariance() {
+fn t0_attn_flash_oracle_and_invariance() { flash_case(64, 10, 5, 0.125); }
+
+/// Qwen3-4B's shape: heads of 128, 4 query heads per KV head, 2 per workgroup.
+#[test]
+fn t0_attn_flash_d128_oracle_and_invariance() { flash_case(128, 8, 2, 0.088388346); }
+
+fn flash_case(hd: usize, heads: usize, g: u32, scale: f32) {
     let mut dev = open();
     let mut r = Rng(18);
-    let (rows, heads, hkv, ctx, hd) = (32usize, 10usize, 2usize, 256usize, 64usize);
+    let (rows, hkv, ctx) = (32usize, 2usize, 256usize);
+    let gh = heads / hkv;
     let q = rf16(&rnd(&mut r, rows * heads * hd, 1.0));
     let kc = rf16(&rnd(&mut r, ctx * hkv * hd, 1.0));
     let vc = rf16(&rnd(&mut r, ctx * hkv * hd, 1.0));
     // a prefill chunk at positions 150..182 (causal), with rows 20.. of a short second tile
     let lens: Vec<u32> = (0..rows as u32).map(|i| if i < 3 { i + 1 } else { 150 + i }).collect();
-    let scale = 0.125f32;
-    let o = flash(&mut dev, rows, &q, &kc, &vc, &lens, heads, hkv, ctx, scale);
+    let o = flash(&mut dev, rows, &q, &kc, &vc, &lens, heads, hkv, ctx, scale, hd, g);
     let mut caught = false;
     for i in 0..rows { for h in 0..heads {
-        let kh = h / 5;
+        let kh = h / gh;
         let att = |n: usize| -> Vec<f64> {
             let s: Vec<f64> = (0..n).map(|j| (0..hd).map(|d| q[(i * heads + h) * hd + d] as f64 * kc[(j * hkv + kh) * hd + d] as f64).sum::<f64>() * scale as f64).collect();
             let mx = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -218,13 +227,13 @@ fn t0_attn_flash_oracle_and_invariance() {
     assert!(caught, "mutation control (one extra key) not caught");
     // invariance: the second tile alone (16 rows) gives the same bits as beside the first
     let half = heads * hd * 16;
-    let o2 = flash(&mut dev, 16, &q[half..], &kc, &vc, &lens[16..], heads, hkv, ctx, scale);
+    let o2 = flash(&mut dev, 16, &q[half..], &kc, &vc, &lens[16..], heads, hkv, ctx, scale, hd, g);
     assert_eq!(o[half..].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), o2.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "a tile's bits depend on its neighbour");
     // keys at or past every row's length never reach a result: garbage there changes no bit
     let nmax = *lens.iter().max().unwrap() as usize;
     let (mut kg, mut vg) = (kc.clone(), vc.clone());
     for j in nmax..ctx { for x in 0..hkv * hd { kg[j * hkv * hd + x] = rf16(&[r.sym(60.0) as f32])[0]; vg[j * hkv * hd + x] = rf16(&[r.sym(60.0) as f32])[0]; } }
-    let og = flash(&mut dev, rows, &q, &kg, &vg, &lens, heads, hkv, ctx, scale);
+    let og = flash(&mut dev, rows, &q, &kg, &vg, &lens, heads, hkv, ctx, scale, hd, g);
     let diff = o.iter().zip(&og).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
     let where_: Vec<(usize, usize, usize, f32, f32)> = o.iter().zip(&og).enumerate().filter(|(_, (a, b))| a.to_bits() != b.to_bits()).map(|(i, (a, b))| (i / (heads * hd), (i / hd) % heads, i % hd, *a, *b)).take(20).collect();
     assert_eq!(diff, 0, "{diff} outputs depend on keys past the rows' lengths (row, head, dim, a, b): {where_:?} lens {lens:?}");
@@ -232,6 +241,12 @@ fn t0_attn_flash_oracle_and_invariance() {
     // 1 ulp with the V of keys whose p was 0 (MEASURED), so they are not; tiles are fixed at rows
     // 16t .. 16t + 15 of the sequence in every chunking instead (T4).
     assert_no_validation_messages(&dev);
+}
+
+/// The T4 model: GRANITE_LM_ARCH names it (granite-4.2-3b by default, or qwen3-4b-instruct-2507).
+fn lm_arch() -> &'static spirivia_infer::models::granite_lm::Arch {
+    use spirivia_infer::models::granite_lm::{GRANITE, QWEN3_4B};
+    match std::env::var("GRANITE_LM_ARCH").as_deref() { Ok(n) if n == QWEN3_4B.name => &QWEN3_4B, Ok(n) if n != GRANITE.name => panic!("GRANITE_LM_ARCH {n}"), _ => &GRANITE }
 }
 
 /// T4: the logits of a prompt's continuation are bit-identical whichever buckets chunk its prefill.
@@ -242,7 +257,7 @@ fn t4_chunking_changes_no_bit() {
     let blob = std::env::var("GRANITE_LM_BLOB").expect("GRANITE_LM_BLOB");
     let dir = std::env::var("GRANITE_LM_DIR").expect("GRANITE_LM_DIR");
     let mut dev = open();
-    let mut g = GraniteLm::load(&mut dev, std::path::Path::new(&dir), std::path::Path::new(&blob), granite_lm::DEFAULT_DEC, granite_lm::SLICE_MS).unwrap();
+    let mut g = GraniteLm::load_arch(&mut dev, lm_arch(), std::path::Path::new(&dir), std::path::Path::new(&blob), granite_lm::DEFAULT_DEC, granite_lm::SLICE_MS).unwrap();
     let mut r = Rng(4);
     let prompt: Vec<u32> = (0..700).map(|_| (r.next() % 100000) as u32).collect();
     let forced: Vec<u32> = (0..6).map(|_| (r.next() % 100000) as u32).collect();
@@ -267,7 +282,7 @@ fn t4_prefix_reuse_changes_no_bit() {
     let blob = std::env::var("GRANITE_LM_BLOB").expect("GRANITE_LM_BLOB");
     let dir = std::env::var("GRANITE_LM_DIR").expect("GRANITE_LM_DIR");
     let mut dev = open();
-    let mut g = GraniteLm::load(&mut dev, std::path::Path::new(&dir), std::path::Path::new(&blob), granite_lm::DEFAULT_DEC, granite_lm::SLICE_MS).unwrap();
+    let mut g = GraniteLm::load_arch(&mut dev, lm_arch(), std::path::Path::new(&dir), std::path::Path::new(&blob), granite_lm::DEFAULT_DEC, granite_lm::SLICE_MS).unwrap();
     assert!(g.prefix_reuse, "prefix reuse is on by default");
     let mut r = Rng(5);
     let mut tok = |n: usize| -> Vec<u32> { (0..n).map(|_| (r.next() % 100000) as u32).collect() };
@@ -292,7 +307,7 @@ fn t4_prefix_reuse_changes_no_bit() {
     for (i, (w, c)) in warm.iter().zip(&cold).enumerate() { assert_eq!(w.0, c.0, "prompt {i}: reused prefix changed the logits"); }
     // snapshots: d overwrites a's rows after a copy of them is saved; a again restores them (and b
     // restores its shared tiles), bit-identical to the cold runs
-    g.set_snapshot_budget(&mut dev, 4 * 4096 * granite_lm::ROW_BYTES);
+    g.set_snapshot_budget(&mut dev, 4 * 4096 * g.arch().row_bytes());
     g.forget_prefix();
     let mut snap = Vec::new();
     for p in [&a, &d, &a, &b, &d, &c] { snap.push(go(&mut g, &mut dev, p)); }

@@ -653,11 +653,17 @@ fn pack_granite_lm(args: &[String]) -> Result<(), Error> {
     let (Some(dir), Some(out)) = (args.get(2), args.get(3)) else { return Err(Error::Input("pack-granite-lm <model dir> <out.blob>".into())) };
     let t0 = std::time::Instant::now();
     let sh = granite_lm::shards(std::path::Path::new(dir))?;
-    granite_lm::pack(&sh, std::path::Path::new(out))?;
+    granite_lm::pack_arch(lm_arch(args)?, &sh, std::path::Path::new(out))?;
     let b = blob::Blob::open(std::path::Path::new(out))?;
     b.verify()?;
     println!("{}", serde_json::json!({"entries": b.entries.len(), "wall_s": t0.elapsed().as_secs_f64(), "cpu_s": cpu_s()}));
     Ok(())
+}
+
+/// --arch granite-4.2-3b (default) | qwen3-4b-instruct-2507
+fn lm_arch(args: &[String]) -> Result<&'static spirivia_infer::models::granite_lm::Arch, Error> {
+    use spirivia_infer::models::granite_lm::{GRANITE, QWEN3_4B};
+    match arg(args, "--arch").as_deref() { None => Ok(&GRANITE), Some(a) if a == GRANITE.name => Ok(&GRANITE), Some(a) if a == QWEN3_4B.name => Ok(&QWEN3_4B), Some(o) => Err(Error::Input(format!("--arch {o}"))) }
 }
 
 fn granite_lm(args: &[String]) -> Result<(), Error> {
@@ -671,7 +677,9 @@ fn granite_lm(args: &[String]) -> Result<(), Error> {
     let lines: Vec<serde_json::Value> = std::fs::read_to_string(need("--in")?)?.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).map_err(|e| Error::Input(e.to_string()))).collect::<Result<_, _>>()?;
     let mut dev = Device::open(DeviceOptions { validation: args.iter().any(|a| a == "--validate"), cache_dir: arg(args, "--cache").map(PathBuf::from) })?;
     let md = PathBuf::from(need("--model-dir")?);
-    let mut g = GraniteLm::load(&mut dev, &md, std::path::Path::new(&need("--blob")?), dec, granite_lm::SLICE_MS)?;
+    let mut g = GraniteLm::load_arch(&mut dev, lm_arch(args)?, &md, std::path::Path::new(&need("--blob")?), dec, granite_lm::SLICE_MS)?;
+    // --logits FILE: every decode step's full f32 logits, little-endian, rows of the vocabulary
+    let mut dump = match arg(args, "--logits") { Some(p) => Some(std::io::BufWriter::new(std::fs::File::create(p)?)), None => None };
     let c_load = cpu_s();
     let gpu_load = g.gpu_s;
     let wall_load = t0.elapsed().as_secs_f64();
@@ -682,7 +690,7 @@ fn granite_lm(args: &[String]) -> Result<(), Error> {
         let ids: Vec<u32> = if let Some(a) = l["ids"].as_array() { a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect() } else {
             let msgs: Vec<(String, String)> = l["messages"].as_array().ok_or_else(|| Error::Input("a line needs messages or ids".into()))?.iter()
                 .map(|m| (m[0].as_str().unwrap_or_default().to_string(), m[1].as_str().unwrap_or_default().to_string())).collect();
-            g.encode(&granite_lm::render(&msgs)?)?
+            g.encode(&g.render(&msgs)?)?
         };
         let forced: Option<Vec<u32>> = l["forced"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect());
         // decode options per line, as `generate` takes them (temperature, top_k, top_p, seed, schema)
@@ -693,7 +701,11 @@ fn granite_lm(args: &[String]) -> Result<(), Error> {
         let sampling = granite_lm::Sampling { temperature: l["temperature"].as_f64().unwrap_or(0.0) as f32, top_k: l["top_k"].as_u64().unwrap_or(0) as usize,
             top_p: l["top_p"].as_f64().unwrap_or(1.0) as f32, seed: l["seed"].as_u64().unwrap_or(0), stop: Vec::new(), schema };
         let (a, tw) = (cpu_s(), std::time::Instant::now());
-        let run = g.generate_with(&mut dev, ids.clone(), max_new, forced, keep, sampling)?;
+        let mut run = g.start(&mut dev, ids.clone(), max_new, forced, keep)?;
+        run.sampling = sampling;
+        run.keep_logits = dump.is_some();
+        while !run.done { if let Err(e) = g.step(&mut dev, &mut run) { g.abandon(run); return Err(e); } }
+        if let Some(d) = dump.as_mut() { for lg in &run.logits { for x in lg { d.write_all(&x.to_le_bytes())?; } } d.flush()?; }
         let (cpu, wall) = (cpu_s() - a, tw.elapsed().as_secs_f64());
         cw += cpu; gw += run.cost.gpu_s; ww += wall; ptok += ids.len(); ntok += run.tokens.len();
         let steps: Vec<serde_json::Value> = run.steps.iter().map(|s| serde_json::json!({"top": s.top.iter().map(|(i, v)| serde_json::json!([i, v])).collect::<Vec<_>>(), "lse": s.lse})).collect();
