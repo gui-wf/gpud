@@ -15,7 +15,7 @@ Updated: 2026-11-30
 | `src/vk/` | Device layer: compute-only queue at LOW global priority, memory residence, pipelines and pipeline binaries, recording, timestamp queries |
 | `src/plan.rs` | Static recorded programs over the kernel library: arena, byte-range barriers, slices bounded by measured GPU time, buckets |
 | `kernels/` | GLSL compute kernels (GEMM by WMMA and FMA, GEMV, attention variants, conv, norm, LSTM cell and sequence, SincNet glue, TDT, features), compiled by `build.rs` |
-| `src/models/` | One program per model: `pyannote` (whisperx's VAD), `whisper` (large-v3-turbo), `wav2vec2` plus `align`, `resnet293`, `nemotron`, `parakeet`, `granite` (granite-107m embeddings), `granite_lm` (granite-4.2-3b, session descriptions) |
+| `src/models/` | One program per model: `pyannote` (whisperx's VAD), `whisper` (large-v3-turbo), `wav2vec2` plus `align`, `resnet293`, `nemotron`, `parakeet`, `granite` (granite-107m embeddings), `granite_lm` (granite-4.2-3b, session descriptions; Qwen3-4B-Instruct-2507 on the same engine) |
 | `src/torchzip.rs` | Reader of `torch.save` zip checkpoints (an inert pickle VM; the VAD's weights) |
 | `src/backend.rs` | `Backend`: the identity of everything that decides a result's bits |
 | `src/blob.rs` | Packed, tile-arranged weight format |
@@ -57,7 +57,7 @@ The contract between `spirivia-gpud` and its clients. Its frames, its shared typ
 
 | request field | default | meaning |
 |---|---|---|
-| `model` | required | the text model: `granite-4.2-3b` |
+| `model` | required | the text model: `granite-4.2-3b` or `qwen3-4b-instruct-2507` |
 | `messages` | | chat turns `[{role, content}]` (system, user, assistant), rendered with the model's chat template (reasoning off) |
 | `prompt` | | raw text, tokenized as is; exactly one of `messages` and `prompt` |
 | `max_tokens` | 256 | 1 to 4095; prompt plus output must fit the 4096-position context |
@@ -135,6 +135,16 @@ T8 (MEASURED, 4 interleaved rounds over the same records through the lab's Descr
 A model load costs 4 to 5 CPU-s, and the first load ever packs the blob (53 CPU-s). llama.cpp's Vulkan build was not benched: with one graph node per submission its warm-up graph still put 159 ms into one submission (MEASURED with its perf logger), over `HARD_SLICE_MS`.
 
 Quality, blind Ministral-3-14B judge, scores 1 to 5: GPU 4.13, fp32 transformers 4.17, Q4_K_M 4.40. GPU minus fp32 is -0.03 (95% CI -0.17 to 0.07), and 19 of 30 GPU texts equal fp32's.
+
+### Qwen3-4B-Instruct-2507 (`qwen3-4b-instruct-2507`, config key `qwen_lm_dir`)
+
+The same engine under another `Arch` (`granite_lm::QWEN3_4B`): 36 layers, width 2560, 32 query and 8 KV heads of 128, FFN 9728, RoPE theta 5e6, eps 1e-6, tied embeddings. Chosen over Qwen3.5-4B because it is a dense Qwen3 decoder (every kernel existed); Qwen3.5 mixes Gated DeltaNet layers with gated attention and needs new kernels.
+
+- Qwen3's per-head q/k RMSNorm runs in K21 QKN_ROPE (the TTS talker's kernel: f32 q|k|v from K15 in, f16 q and cache rows out) in place of K20 ROPE_KV. The head is the int8 pack of the embedding table. The prompt is ChatML without a think block (2507 is non-thinking; no system turn unless one is given), equal to the checkpoint's template for plain turns.
+- K18 at heads of 128: shared memory grows with D per head (G = 4 heads per workgroup is about 82 KB, over the 860M's 64 KB), so a workgroup takes G = 2 of a KV head's 4 query heads (about 50 KB; `GH` the heads per KV head). A 16-row tile over the whole cache estimates over the pre-flight cap, so the op also splits by whole KV heads (bindings offset to the part's first head; no bit moves). T0 checks D = 128, G = 2 against the f64 oracle, tile invariance and stale keys. MEASURED A/B against K19 on three prompts (20, 144, 688 tokens, 32 tokens out): GPU-s 0.83 / 2.71 / 6.40 on K18 against 0.69 / 3.76 / 11.63 on K19, identical tokens. K19 at heads of 128 takes 64-key chunks (MAXCH * (D + 2) f32 must stay under 64 KB).
+- Oracle: an f32 reference of HF's Qwen3 forward (layers streamed from the safetensors), teacher-forced on the device's own 72 greedy tokens over the three prompts: cosine of the full logits min 0.9954, mean 0.9993; top-1 72 of 72. The 0.995 bar is uncalibrated (no granite logits fixture exists to calibrate it against).
+- T4 (`GRANITE_LM_ARCH=qwen3-4b-instruct-2507`): chunking and prefix reuse change no bit, snapshots restore bit-identical, every submission under `HARD_SLICE_MS`.
+- Speed on the 860M (MEASURED, `spirivia-infer granite-lm` on the same two records, GPU-s): prefill of about 1940 tokens 18.7 s for Qwen (about 104 tokens/s; through the worker the same) against 8.9 s for granite (about 218 tokens/s); decode 66 ms per token for Qwen (256 tokens in 17.0 s, about 15 tokens/s) against 58 ms for granite (14.8 s). The longest submission 10.2 ms (granite 7.7 ms). Prefill trails granite mostly in K18: at G = 2 each KV head's keys are staged twice per tile. Load 27 s with the blob packed (pack 66 s).
 
 ## VAD
 

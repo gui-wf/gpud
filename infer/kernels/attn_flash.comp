@@ -1,9 +1,11 @@
 #version 460
 // K18 attn_flash: causal grouped-query attention of a prefill chunk over one sequence's KV cache
-// [CTX, HKV, 64] (f16) on the matrix units. One workgroup per (16-row tile, KV head); its G subgroups
-// each own one of the KV head's query heads (h = kvh * G + subgroup), so a block of keys and values is
-// staged in shared memory once for all of them. Row r attends keys 0..len[r]-1.
-// Per block of 32 keys, in key order from key 0: S = q . k (16x16x16 MMAs over the 64 dims, a fresh
+// [CTX, HKV, D] (f16, D 64 or 128) on the matrix units. One workgroup per (16-row tile, G query heads):
+// its G subgroups each own one query head (h = group * G + subgroup) of the same KV head (GH query heads
+// per KV head, a multiple of G; 0 means G), so a block of keys and values is staged in shared memory
+// once for all of them. Heads of 128 take G = 2: shared memory grows with D per head (G = 4 at D = 128
+// is about 82 KB, past the 64 KB of the 860M; G = 2 is about 50 KB). Row r attends keys 0..len[r]-1.
+// Per block of 32 keys, in key order from key 0: S = q . k (16x16x16 MMAs over the D dims, a fresh
 // accumulator), s = S * scale; m' = max(m, s over the row's valid keys), corr = exp(m - m'),
 // p = exp(s - m') rounded to f16 (0 for keys at or past len[r]), l = l * corr + sum(p) (the f16 p
 // values, so numerator and denominator see the same weights), PV = p . v (a fresh accumulator),
@@ -26,6 +28,8 @@ layout(local_size_x_id = 0) in;               // = SG * G //@tile
 layout(constant_id = 1) const uint SG = 32; //@tile
 layout(constant_id = 2) const uint G = 5;
 layout(constant_id = 3) const bool OUT_F32 = false;
+layout(constant_id = 4) const uint D = 64;
+layout(constant_id = 5) const uint GH = 0;
 
 layout(std430, binding = 0) readonly buffer BufQ { float16_t q[]; };
 layout(std430, binding = 1) readonly buffer BufK { float16_t kc[]; };
@@ -36,7 +40,6 @@ layout(std430, binding = 4) readonly buffer BufLen { uint rowlen[]; };
 
 layout(push_constant) uniform Push { uint R; uint HKV; uint CTX; uint q_st; uint o_st; float scale; } p;
 
-const uint D = 64u;
 const uint KB = 32u;          // keys per block
 const uint KP = D + 8u;       // padded row stride of the K/V block (elements)
 const uint SP = KB + 4u;      // f32 scratch row stride (S 16 x 32, then one 16 x 16 PV tile)
@@ -62,8 +65,8 @@ void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint WG = gl_WorkGroupSize.x;
     const uint r0 = gl_WorkGroupID.x * 16u;
-    const uint kvh = gl_WorkGroupID.y;
-    const uint h = kvh * G + sg;
+    const uint h = gl_WorkGroupID.y * G + sg;
+    const uint kvh = h / (GH == 0u ? G : GH);
     const uint sb = sg * 16u;
 
     if (tid < 16u) sN[tid] = min(rowlen[r0 + tid], p.CTX);
@@ -76,8 +79,8 @@ void main() {
     for (uint e = lane; e < 16u * D; e += SG) { const uint rr = e / D, d = e % D; sQ[(sb + rr) * QP + d] = q[(r0 + rr) * p.q_st + h * D + d]; }
     subgroupMemoryBarrierShared();
     subgroupBarrier();
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mq[4];
-    [[unroll]] for (uint ks = 0u; ks < 4u; ++ks) coopMatLoad(mq[ks], sQ, sb * QP + ks * 16u, QP, gl_CooperativeMatrixLayoutRowMajor);
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mq[8];
+    [[unroll]] for (uint ks = 0u; ks < D / 16u; ++ks) coopMatLoad(mq[ks], sQ, sb * QP + ks * 16u, QP, gl_CooperativeMatrixLayoutRowMajor);
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
@@ -101,7 +104,7 @@ void main() {
         // S = q . k for keys k0 .. k0 + 31
         [[unroll]] for (uint t = 0u; t < 2u; ++t) {
             acc = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-            [[unroll]] for (uint ks = 0u; ks < 4u; ++ks) {
+            [[unroll]] for (uint ks = 0u; ks < D / 16u; ++ks) {
                 coopMatLoad(mb, sK, (t * 16u) * KP + ks * 16u, KP, gl_CooperativeMatrixLayoutColumnMajor);
                 acc = coopMatMulAdd(mq[ks], mb, acc);
             }
@@ -140,7 +143,7 @@ void main() {
             sC[sb + row] = corr;
         }
         // PV = p . v, one fresh accumulator per 16 output dims, each folded into O as it is done
-        [[unroll]] for (uint ct = 0u; ct < 4u; ++ct) {
+        [[unroll]] for (uint ct = 0u; ct < D / 16u; ++ct) {
             acc = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
             [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
                 coopMatLoad(ma, sP, sb * PP + kk * 16u, PP, gl_CooperativeMatrixLayoutRowMajor);

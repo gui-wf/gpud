@@ -190,7 +190,7 @@ fn build(caps: &crate::caps::Caps) -> Result<Bat, Error> {
     if coopmat && caps.can_require(32) {
         let tl = s.inp("flash.rowlen", u32b(&(0..16).map(|i| 9 + i).collect::<Vec<u32>>()));
         let to = s.out("attn_flash", (16 * g5 * hd * 4) as u64);
-        ops::forced::attn_flash(&mut s.b, "k18", AttnFlashSpec { WG_X: 32 * g5, SG: 32, G: g5, OUT_F32: true },
+        ops::forced::attn_flash(&mut s.b, "k18", AttnFlashSpec { WG_X: 32 * g5, SG: 32, G: g5, OUT_F32: true, D: 64, GH: 0 },
             AttnFlashPush { R: 16, HKV: 1, CTX: ctx, q_st: g5 * hd, o_st: g5 * hd, scale: 0.125 }, g5, tq5, tk, tv, to, tl)?;
     }
     let tl = s.inp("gqa.rowlen", u32b(&[24, 9]));

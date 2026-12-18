@@ -63,6 +63,11 @@ pub const NEMOTRON: &str = "nemotron-3-diarization";
 pub const GRANITE: &str = "granite-embedding-107m";
 /// The text model of `generate` (session descriptions, and any caller that needs local text generation).
 pub const GRANITE_LM: &str = "granite-4.2-3b";
+/// Qwen3-4B-Instruct-2507 on the same engine (granite_lm::QWEN3_4B): the squire's local model.
+pub const QWEN_LM: &str = spirivia_infer_client::QWEN_LM;
+/// The `generate` models, one generation at a time across them.
+pub const LMS: [&str; 2] = [GRANITE_LM, QWEN_LM];
+fn lm_arch(model: &str) -> &'static granite_lm::Arch { if model == QWEN_LM { &granite_lm::QWEN3_4B } else { &granite_lm::GRANITE } }
 /// Qwen3-TTS-12Hz-0.6B-Base, the `speak` model (voices p231 and porto-u; "auto" picks by language).
 pub const QWEN_TTS: &str = "qwen3-tts-0.6b";
 #[cfg(test)]
@@ -109,6 +114,8 @@ pub struct ModelPaths {
     pub granite_dir: Option<PathBuf>,
     /// granite-4.2-3b: the HF snapshot dir (safetensors shards, index, tokenizer.json).
     pub granite_lm_dir: Option<PathBuf>,
+    /// Qwen3-4B-Instruct-2507: the HF snapshot dir (safetensors shards, index, tokenizer.json).
+    pub qwen_lm_dir: Option<PathBuf>,
     /// whisperx's VAD checkpoint (whisperx/assets/pytorch_model.bin, a torch.save zip).
     pub vad_checkpoint: Option<PathBuf>,
     /// Qwen3-TTS-12Hz-0.6B-Base: the HF snapshot dir (model.safetensors, vocab.json, merges.txt,
@@ -117,7 +124,7 @@ pub struct ModelPaths {
 }
 
 /// The config keys of `ModelPaths`, in its order.
-pub const MODEL_KEYS: [&str; 12] = ["whisper_dir", "w2v_checkpoint", "w2v_vocab", "w2v_en_checkpoint", "resnet_onnx", "nemotron_checkpoint", "parakeet_checkpoint", "parakeet_tokenizer", "granite_dir", "vad_checkpoint", "granite_lm_dir", "qwen_tts_dir"];
+pub const MODEL_KEYS: [&str; 13] = ["whisper_dir", "w2v_checkpoint", "w2v_vocab", "w2v_en_checkpoint", "resnet_onnx", "nemotron_checkpoint", "parakeet_checkpoint", "parakeet_tokenizer", "granite_dir", "vad_checkpoint", "granite_lm_dir", "qwen_tts_dir", "qwen_lm_dir"];
 
 #[derive(Clone, Debug)]
 pub struct ServeConfig {
@@ -245,7 +252,7 @@ impl ServeConfig {
             whisper_dir: mp("whisper_dir"), w2v_checkpoint: mp("w2v_checkpoint"), w2v_vocab: mp("w2v_vocab"), w2v_en_checkpoint: mp("w2v_en_checkpoint"),
             resnet_onnx: mp("resnet_onnx"), nemotron_checkpoint: mp("nemotron_checkpoint"), parakeet_checkpoint: mp("parakeet_checkpoint"),
             parakeet_tokenizer: mp("parakeet_tokenizer"), granite_dir: mp("granite_dir"), vad_checkpoint: mp("vad_checkpoint"),
-            granite_lm_dir: mp("granite_lm_dir"), qwen_tts_dir: mp("qwen_tts_dir"),
+            granite_lm_dir: mp("granite_lm_dir"), qwen_tts_dir: mp("qwen_tts_dir"), qwen_lm_dir: mp("qwen_lm_dir"),
         };
         Ok(c)
     }
@@ -417,7 +424,7 @@ enum Work {
     EmbedSpeakers { audio: Arc<Vec<f32>>, spans: Vec<(usize, usize)> },
     EmbedText { texts: Vec<String> },
     Vad { audio: Arc<Vec<f32>> },
-    Generate { input: GenInput, max_new: usize, sampling: granite_lm::Sampling, stream: bool },
+    Generate { model: &'static str, input: GenInput, max_new: usize, sampling: granite_lm::Sampling, stream: bool },
     Speak { chunks: Vec<qwen_speak::Chunk>, voice: String, lang: Option<u32>, format: crate::client::AudioFormat, seed: u64 },
     /// Load the model now; answered once it is resident (no work, no bits).
     Warm { model: String },
@@ -425,7 +432,7 @@ enum Work {
 
 impl Work {
     fn model(&self) -> &str {
-        match self { Work::Transcribe { model, .. } => model, Work::Align { model, .. } => model, Work::Diarize { .. } => NEMOTRON, Work::EmbedSpeakers { .. } => RESNET, Work::EmbedText { .. } => GRANITE, Work::Vad { .. } => VAD, Work::Generate { .. } => GRANITE_LM, Work::Speak { .. } => QWEN_TTS, Work::Warm { model } => model }
+        match self { Work::Transcribe { model, .. } => model, Work::Align { model, .. } => model, Work::Diarize { .. } => NEMOTRON, Work::EmbedSpeakers { .. } => RESNET, Work::EmbedText { .. } => GRANITE, Work::Vad { .. } => VAD, Work::Generate { model, .. } => model, Work::Speak { .. } => QWEN_TTS, Work::Warm { model } => model }
     }
 }
 
@@ -526,7 +533,7 @@ fn parse_work(j: &Value, bin: &[u8]) -> Result<Work, String> {
         "generate" => {
             let g: GenerateRequest = serde_json::from_value(j.clone()).map_err(|e| format!("generate: {e}"))?;
             g.validate()?;
-            if g.model != GRANITE_LM { return Err(format!("generate: unknown model {} ({GRANITE_LM})", g.model)); }
+            let Some(model) = LMS.iter().copied().find(|m| *m == g.model) else { return Err(format!("generate: unknown model {} ({})", g.model, LMS.join(", "))) };
             let input = match (g.messages, g.prompt) {
                 (Some(ms), None) => GenInput::Messages(ms.into_iter().map(|m| (m.role, m.content)).collect()),
                 (None, Some(p)) => GenInput::Prompt(p),
@@ -535,7 +542,7 @@ fn parse_work(j: &Value, bin: &[u8]) -> Result<Work, String> {
             // compiled here, on the connection thread: a refused keyword is an `input` error before queueing
             let schema = g.schema.as_ref().map(|s| crate::json_schema::Grammar::compile(s).map(Arc::new)).transpose().map_err(|e| format!("schema: {e}"))?;
             let sampling = granite_lm::Sampling { temperature: g.temperature, top_k: g.top_k as usize, top_p: g.top_p, seed: g.seed, stop: g.stop, schema };
-            Ok(Work::Generate { input, max_new: g.max_tokens as usize, sampling, stream: g.stream })
+            Ok(Work::Generate { model, input, max_new: g.max_tokens as usize, sampling, stream: g.stream })
         }
         "speak" => {
             let r: crate::client::SpeakRequest = serde_json::from_value(j.clone()).map_err(|e| format!("speak: {e}"))?;
@@ -790,6 +797,8 @@ struct DeviceState {
     lm_run: Option<(u64, granite_lm::Run)>,
     /// The running generation streams: the text and token count its parts have carried so far.
     lm_sent: Option<(String, usize)>,
+    /// The model of `lm_run`.
+    lm_model: &'static str,
     /// Requests not admitted yet (held, not refused).
     pending: Vec<Pending>,
     /// The human's memory pressure as last read (batch work is deferred while it lasts), and when.
@@ -801,7 +810,7 @@ struct DeviceState {
     load_refused: bool,
 }
 
-const MODELS: [&str; 10] = [WHISPER, W2V, W2V_EN, NEMOTRON, RESNET, PARAKEET, GRANITE, VAD, GRANITE_LM, QWEN_TTS];
+const MODELS: [&str; 11] = [WHISPER, W2V, W2V_EN, NEMOTRON, RESNET, PARAKEET, GRANITE, VAD, GRANITE_LM, QWEN_TTS, QWEN_LM];
 
 /// ESTIMATED resident MiB of a model (weights blob + its programs' arenas at the default buckets),
 /// used to decide whether a load fits before it is attempted; the real figure comes from the memory
@@ -831,6 +840,9 @@ fn load_estimate_mb(cfg: &ServeConfig, model: &str) -> u64 {
         // blob 3.74 GiB (int8 matrices; the f16 embedding table stays on the host), KV cache 320 MiB,
         // prefill arenas (512 rows: about 60 MiB) and the decode program (MEASURED by Program::arena_bytes)
         GRANITE_LM => 3740 + 320 + 200,
+        // int8 matrices 3.45 GiB and the int8 tied head 0.36 GiB (the f16 table stays on the host), KV
+        // cache 576 MiB (36 layers, heads of 128), arenas (ESTIMATED from granite's)
+        QWEN_LM => 3840 + 576 + 250,
         // blobs 1.31 GiB on the device (the 0.6 GiB text table and its projection stay on the host) and
         // 0.45 GiB (codec, f32); f32 caches 0.59 GiB; codec arenas (160-frame bucket) about 0.6 GiB
         // (ESTIMATED from the tensor sizes)
@@ -863,6 +875,7 @@ fn source(model: &str, m: &ModelPaths) -> Result<(&'static str, Vec<PathBuf>, &'
         GRANITE => ("granite", vec![need(&m.granite_dir, "granite_dir")?.join("model.onnx")], granite::PACK_OPTIONS),
         VAD => ("pyannote-vad", vec![need(&m.vad_checkpoint, "vad_checkpoint")?], pyannote::PACK_OPTIONS),
         GRANITE_LM => ("granite-lm", granite_lm::shards(&need(&m.granite_lm_dir, "granite_lm_dir")?)?, granite_lm::PACK_OPTIONS),
+        QWEN_LM => ("qwen-lm", granite_lm::shards(&need(&m.qwen_lm_dir, "qwen_lm_dir")?)?, granite_lm::QWEN3_4B.pack_options),
         QWEN_TTS => ("qwen-tts", qwen_tts::sources(&need(&m.qwen_tts_dir, "qwen_tts_dir")?), qwen_tts::SERVE_QUANT.pack_options()),
         other => return Err(Error::Input(format!("unknown model {other}"))),
     })
@@ -883,6 +896,7 @@ pub fn model_blob(cfg: &ServeConfig, model: &str) -> Result<PathBuf, Error> {
         GRANITE => granite::pack_onnx(&s, out).map(drop),
         VAD => pyannote::pack(&s, out).map(drop),
         GRANITE_LM => granite_lm::pack(&src, out),
+        QWEN_LM => granite_lm::pack_arch(&granite_lm::QWEN3_4B, &src, out),
         QWEN_TTS => qwen_tts::pack(s.parent().unwrap_or(Path::new(".")), out, qwen_tts::SERVE_QUANT),
         _ => unreachable!(),
     })
@@ -913,7 +927,7 @@ impl DeviceState {
         if self.lm_run.as_ref().is_some_and(|(r, _)| *r == req) {
             self.lm_sent = None;
             let (_, run) = self.lm_run.take().unwrap();
-            if let Some(Loaded::GraniteLm(m)) = self.loaded.get_mut(GRANITE_LM) { m.abandon(run); }
+            if let Some(Loaded::GraniteLm(m)) = self.loaded.get_mut(self.lm_model) { m.abandon(run); }
         }
         r
     }
@@ -1081,7 +1095,7 @@ impl DeviceState {
         self.queues.get(model).is_some_and(|q| !q.is_empty())
             || (model == WHISPER && self.wrun.as_ref().is_some_and(|w| !w.stream.is_idle()))
             || (model == NEMOTRON && self.diar.iter().any(Option::is_some))
-            || (model == GRANITE_LM && self.lm_run.is_some())
+            || (model == self.lm_model && self.lm_run.is_some())
     }
 
     /// The codec's blob (the speech tokenizer's decoder), packed on first use.
@@ -1097,14 +1111,14 @@ impl DeviceState {
         self.queues.get(model).is_some_and(|q| q.iter().any(|i| self.live_req(i.req())))
             || (model == WHISPER && self.wrun.as_ref().is_some_and(|w| !w.stream.is_idle()))
             || (model == NEMOTRON && self.diar.iter().any(Option::is_some))
-            || (model == GRANITE_LM && self.lm_run.is_some())
+            || (model == self.lm_model && self.lm_run.is_some())
     }
 
     fn unload(&mut self, model: &str) {
         if let Some(l) = self.loaded.remove(model) {
             if model == WHISPER { self.wrun = None; }
             if model == NEMOTRON { self.diar.clear(); }
-            if model == GRANITE_LM { self.lm_run = None; }
+            if model == self.lm_model { self.lm_run = None; }
             l.free(&mut self.dev);
             eprintln!("spirivia-gpud: evicted {model}");
         }
@@ -1147,6 +1161,7 @@ impl DeviceState {
             }
             VAD => { let b = blob::Blob::open(&bp)?; Loaded::Vad(Box::new(pyannote::Vad::load(dev, &b)?)) }
             GRANITE_LM => Loaded::GraniteLm(Box::new(granite_lm::GraniteLm::load(dev, &need(&m.granite_lm_dir, "granite_lm_dir")?, &bp, granite_lm::DEFAULT_DEC, granite_lm::SLICE_MS)?)),
+            QWEN_LM => Loaded::GraniteLm(Box::new(granite_lm::GraniteLm::load_arch(dev, &granite_lm::QWEN3_4B, &need(&m.qwen_lm_dir, "qwen_lm_dir")?, &bp, granite_lm::DEFAULT_DEC, granite_lm::SLICE_MS)?)),
             QWEN_TTS => {
                 let cb = self.codec_blob()?;
                 Loaded::Speak(Box::new(qwen_speak::Speaker::load(&mut self.dev, &need(&m.qwen_tts_dir, "qwen_tts_dir")?, &bp, &cb, crate::plan::DEFAULT_SLICE_MS)?))
@@ -1197,7 +1212,7 @@ impl DeviceState {
                 (0, n)
             }
             Work::EmbedText { texts } => { items.push(Item::Texts { req, texts }); (0, 0) }
-            Work::Generate { input, max_new, sampling, stream } => { items.push(Item::Gen { req, input, max_new, sampling, stream }); (0, 0) }
+            Work::Generate { input, max_new, sampling, stream, .. } => { items.push(Item::Gen { req, input, max_new, sampling, stream }); (0, 0) }
             Work::Speak { chunks, voice, lang, format, seed } => {
                 let n = chunks.len();
                 let mut i = 0;
@@ -1318,6 +1333,8 @@ impl DeviceState {
     fn work_of(&self, model: &str) -> (bool, bool) {
         // the gate keeps this model out: its work waits (and hears why) until the next try
         if self.blocked.get(model).is_some_and(|(_, t)| t.elapsed() < ADMIT_RETRY) { return (false, false); }
+        // one LM run at a time: a waiting LM has no work while the other owns the run, so the owner is picked
+        if lm_waits(model, self.lm_run.is_some(), self.lm_model) { return (false, false); }
         let mut any = false;
         let mut int = false;
         let mut see = |req: u64| if self.live_req(req) { any = true; int |= self.interactive(req); };
@@ -1325,7 +1342,7 @@ impl DeviceState {
         match model {
             WHISPER => if let Some(w) = &self.wrun { for t in w.stream.tags() { if let Some(x) = w.tags.get(&t) { see(x.req); } } },
             NEMOTRON => for d in self.diar.iter().flatten() { see(d.req); },
-            GRANITE_LM => if let Some((q, _)) = &self.lm_run { see(*q); },
+            m if m == self.lm_model => if let Some((q, _)) = &self.lm_run { see(*q); },
             _ => {}
         }
         // the stream steps its live windows even when their requests are gone (they leave on the step)
@@ -1356,7 +1373,7 @@ impl DeviceState {
             match model {
                 WHISPER => self.unit_whisper()?,
                 NEMOTRON => self.unit_nemotron()?,
-                GRANITE_LM => self.unit_lm()?,
+                GRANITE_LM | QWEN_LM => self.unit_lm(model)?,
                 QWEN_TTS => self.unit_speak()?,
                 _ => self.unit_simple(model)?,
             }
@@ -1603,13 +1620,16 @@ impl DeviceState {
 
     /// One unit of the generation on the device (a prefill chunk or a decode step); a new one starts
     /// from the queue when none runs. A paused job's run waits in place (it holds the cache).
-    fn unit_lm(&mut self) -> Result<(), Error> {
+    fn unit_lm(&mut self, model: &'static str) -> Result<(), Error> {
+        // one generation at a time: another model's run finishes first
+        if self.lm_run.is_some() && self.lm_model != model { return Ok(()); }
         if self.lm_run.is_none() {
-            let Some(Item::Gen { req, input, max_new, sampling, stream }) = self.take_next(GRANITE_LM) else { return Ok(()) };
+            let Some(Item::Gen { req, input, max_new, sampling, stream }) = self.take_next(model) else { return Ok(()) };
             self.lm_sent = stream.then(|| (String::new(), 0));
-            let Some(Loaded::GraniteLm(m)) = self.loaded.get_mut(GRANITE_LM) else { return Ok(()) };
+            self.lm_model = model;
+            let Some(Loaded::GraniteLm(m)) = self.loaded.get_mut(model) else { return Ok(()) };
             let c0 = thread_cpu();
-            let ids = match &input { GenInput::Messages(ms) => granite_lm::render(ms), GenInput::Prompt(p) => Ok(p.clone()) }.and_then(|p| m.encode(&p));
+            let ids = match &input { GenInput::Messages(ms) => m.render(ms), GenInput::Prompt(p) => Ok(p.clone()) }.and_then(|p| m.encode(&p));
             // prefix snapshots: half of what they hold plus the headroom measured now (host memory after
             // the reserve, and the roomiest device heap's budget left: GTT on an APU), so they settle at
             // half of the headroom without them
@@ -1624,7 +1644,7 @@ impl DeviceState {
         }
         let Some((req, run)) = self.lm_run.as_mut() else { return Ok(()) };
         if self.reqs.get(req).is_some_and(|r| self.paused.contains(&r.job)) { return Ok(()); }
-        let Some(Loaded::GraniteLm(m)) = self.loaded.get_mut(GRANITE_LM) else { return Ok(()) };
+        let Some(Loaded::GraniteLm(m)) = self.loaded.get_mut(model) else { return Ok(()) };
         match m.step(&mut self.dev, run) {
             Ok(()) => {}
             // the schema has no continuation from here: this request fails, the device is fine
@@ -1715,13 +1735,14 @@ impl DeviceState {
         if psi > self.cfg.psi_limit || avail < self.cfg.reserve_mb {
             // under pressure prefix snapshots go first (they are only a saving); the next pass measures
             // again before any model is evicted
-            if let Some(Loaded::GraniteLm(g)) = self.loaded.get_mut(GRANITE_LM) {
-                if g.snapshots() > 0 {
-                    eprintln!("spirivia-gpud: memory pressure: freed {} MiB of prefix snapshots", g.snapshot_bytes() >> 20);
+            let mut freed = 0;
+            for lm in LMS {
+                if let Some(Loaded::GraniteLm(g)) = self.loaded.get_mut(lm) && g.snapshots() > 0 {
+                    freed += g.snapshot_bytes() >> 20;
                     g.set_snapshot_budget(&mut self.dev, 0);
-                    return;
                 }
             }
+            if freed > 0 { eprintln!("spirivia-gpud: memory pressure: freed {freed} MiB of prefix snapshots"); return; }
         }
         let pressure = psi > self.cfg.psi_limit || avail < self.cfg.reserve_mb;
         for m in models {
@@ -1758,7 +1779,7 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
         }
         Err(e) => { eprintln!("spirivia-gpud: probe: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &conns, &last_conn, t0, cfg.exit_s); }
     }
-    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new(), lm_run: None, lm_sent: None, pending: Vec::new(), pressure: None, pressure_at: None, blocked: HashMap::new(), load_refused: false };
+    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new(), lm_run: None, lm_sent: None, lm_model: GRANITE_LM, pending: Vec::new(), pressure: None, pressure_at: None, blocked: HashMap::new(), load_refused: false };
     st.publish();
     let mut last_house = Instant::now();
     loop {
@@ -1947,10 +1968,10 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
 /// kernels need. Clients choose their engine from it (the lab's describe stage runs granite-4.2-3b
 /// here whenever it is listed).
 pub fn runnable(m: &ModelPaths, caps: &crate::caps::Caps) -> Vec<String> {
-    [WHISPER, PARAKEET, W2V, W2V_EN, RESNET, NEMOTRON, GRANITE, VAD, GRANITE_LM, QWEN_TTS]
+    [WHISPER, PARAKEET, W2V, W2V_EN, RESNET, NEMOTRON, GRANITE, VAD, GRANITE_LM, QWEN_TTS, QWEN_LM]
         .into_iter()
         .filter(|model| source(model, m).is_ok())
-        .filter(|model| *model != GRANITE_LM || granite_lm::runs_on(caps))
+        .filter(|model| !LMS.contains(model) || granite_lm::runs_on(caps))
         .map(str::to_string)
         .collect()
 }
@@ -1969,7 +1990,7 @@ fn device_json(dev: &Device) -> Value {
 /// Each model's one plan (precision, decoder kernel): part of the identity.
 pub fn plans() -> Value {
     json!({WHISPER: format!("f16 dec={}", whisper::DEFAULT_DEC.name()), PARAKEET: parakeet::Precision::F32FmaTree.name(), W2V: w2v::Precision::F32Split.name(), W2V_EN: w2v::Precision::F32Split.name(),
-        RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name(), VAD: pyannote::PRECISION, GRANITE_LM: granite_lm::PRECISION, QWEN_TTS: qwen_tts::SERVE_QUANT.precision()})
+        RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name(), VAD: pyannote::PRECISION, GRANITE_LM: granite_lm::PRECISION, QWEN_LM: lm_arch(QWEN_LM).precision, QWEN_TTS: qwen_tts::SERVE_QUANT.precision()})
 }
 
 /// Serve until idle exit; the process exit code (0 idle, 75 device lost, 3 refused).
@@ -2095,8 +2116,13 @@ fn admit_pick(a: Admit) -> Option<(usize, bool)> {
     a.next_batch.filter(|_| a.free > keep).map(|i| (i, false))
 }
 
+/// An LM waits (shows no work) while the other LM owns the single run: otherwise an interactive
+/// waiter is picked every pass, its unit does nothing, and the owner's run never steps again.
+fn lm_waits(model: &str, run_live: bool, owner: &str) -> bool { LMS.contains(&model) && run_live && owner != model }
+
 #[cfg(test)]
 mod interactive_first {
+    use super::{lm_waits, GRANITE_LM, QWEN_LM, WHISPER};
     use super::{admit_pick, first_pos, pick_model, Admit, ServeConfig, SlotPolicy};
     use crate::models::whisper::MAX_WINDOWS;
 
@@ -2117,6 +2143,18 @@ mod interactive_first {
         assert_eq!(pick_model(1, &two), Some((2, true)));
         assert_eq!(pick_model(0, &two), Some((0, true)));
         assert_eq!(pick_model(0, &[(false, false); 3]), None);
+    }
+
+    #[test]
+    fn waiting_lm_does_not_starve_owner() {
+        // granite owns a batch run, an interactive qwen request waits: qwen shows no work, so granite is picked
+        assert!(lm_waits(QWEN_LM, true, GRANITE_LM));
+        assert!(!lm_waits(GRANITE_LM, true, GRANITE_LM));
+        assert!(!lm_waits(QWEN_LM, false, GRANITE_LM));
+        assert!(!lm_waits(WHISPER, true, GRANITE_LM));
+        // work as work_of reports it: [granite (batch run), qwen (interactive, masked)]
+        let w = [(true, false), (!lm_waits(QWEN_LM, true, GRANITE_LM), false)];
+        assert_eq!(pick_model(1, &w), Some((0, false)));
     }
 
     #[test]
@@ -2356,6 +2394,7 @@ mod generate_request {
         let with = |k: &str, v: Value| { let mut j = base.clone(); j[k] = v; parse(j) };
         assert!(parse(json!({"op": "generate", "prompt": "x"})).is_err(), "model is required");
         assert!(with("model", json!("other")).is_err());
+        assert!(matches!(with("model", json!(QWEN_LM)), Ok(Work::Generate { model: QWEN_LM, .. })), "the Qwen model is a generate model");
         assert!(with("messages", json!([{"role": "user", "content": "x"}])).is_err(), "both messages and prompt");
         assert!(parse(json!({"op": "generate", "model": GRANITE_LM})).is_err(), "neither");
         assert!(with("prompt", json!("")).is_err());

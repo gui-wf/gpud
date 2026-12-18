@@ -91,7 +91,7 @@ spirivia-gpud --config gpud.json
 ```
 
 The config is JSON. Model paths go under `models` (for example `whisper_dir`, `granite_dir`,
-`granite_lm_dir`); the other keys include `socket`, `idle_s`, `exit_s`, `reserve_mb`, `psi_limit`,
+`granite_lm_dir`, `qwen_lm_dir` for `qwen3-4b-instruct-2507`); the other keys include `socket`, `idle_s`, `exit_s`, `reserve_mb`, `psi_limit`,
 `max_queue` and `cache_dir`. A systemd user socket and service pair looks like this:
 
 ```ini
