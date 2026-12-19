@@ -18,6 +18,8 @@
 //! every WAIT_BEAT, `{type: "waiting", reason, waited_s[, estimate_s]}`; another connection waits in
 //! silence. `busy` comes only once the request's own `deadline_s` has passed while it is held; a
 //! request without one waits until it runs. When admission reopens, interactive work goes first.
+//! A first use packs its blobs on a pack thread (the device keeps serving); while the device thread
+//! is inside a model load (a first one tunes kernels for minutes) the connections beat for it.
 //!
 //! Threads: one accept loop, one thread per connection (parses and validates the request into domain
 //! types, writes the replies) and the device thread, the only one that touches Vulkan. The device
@@ -311,14 +313,17 @@ pub fn own_cgroup(cgroup_root: &Path, self_cgroup: &str) -> Option<PathBuf> {
 }
 
 /// (room, limit) in MiB under the tightest memory.max or memory.high from `dir` up to `cgroup_root`
-/// (a slice's cap binds every unit in it): the limit minus that cgroup's memory.current. None when
+/// (a slice's cap binds every unit in it): the limit minus that cgroup's memory.current, less its
+/// inactive file cache (memory.stat `inactive_file`: the kernel reclaims it before the limit binds;
+/// a pack writes gigabytes of it, which read as used kept the packed model out). None when
 /// every level reads `max` or cannot be read.
 pub fn cgroup_room_mb(dir: &Path, cgroup_root: &Path) -> Option<(u64, u64)> {
     let num = |p: PathBuf| std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<u64>().ok());
     let mut best: Option<(u64, u64)> = None;
     let mut d = Some(dir);
     while let Some(c) = d.filter(|c| c.starts_with(cgroup_root) && *c != cgroup_root) {
-        let cur = num(c.join("memory.current")).unwrap_or(0);
+        let cache = std::fs::read_to_string(c.join("memory.stat")).ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("inactive_file ")?.trim().parse::<u64>().ok())).unwrap_or(0);
+        let cur = num(c.join("memory.current")).unwrap_or(0).saturating_sub(cache);
         for f in ["memory.max", "memory.high"] {
             if let Some(lim) = num(c.join(f)) {
                 let r = ((lim.saturating_sub(cur)) >> 20, lim >> 20);
@@ -577,6 +582,9 @@ struct Shared {
     served: u64,
     probe: Option<String>,
     refused: Option<String>,
+    /// The device thread is inside one long step (a model load) and cannot beat its held requests:
+    /// why. The connections beat for it.
+    busy: Option<String>,
     /// Requests held now (not admitted, or deferred), and the reason of the first.
     waiting: usize,
     waiting_reason: Option<String>,
@@ -808,6 +816,8 @@ struct DeviceState {
     blocked: HashMap<String, (String, Instant)>,
     /// The last `ensure` failed in the device's own load (not the gate): its retry waits LOAD_RETRY.
     load_refused: bool,
+    /// Models whose blobs are being packed off the device thread (a first use), each pack's result.
+    packs: HashMap<String, (Receiver<Result<(), String>>, std::thread::JoinHandle<()>)>,
 }
 
 const MODELS: [&str; 11] = [WHISPER, W2V, W2V_EN, NEMOTRON, RESNET, PARAKEET, GRANITE, VAD, GRANITE_LM, QWEN_TTS, QWEN_LM];
@@ -902,6 +912,53 @@ pub fn model_blob(cfg: &ServeConfig, model: &str) -> Result<PathBuf, Error> {
     })
 }
 
+/// The codec's source (the speech tokenizer's decoder).
+fn codec_source(cfg: &ServeConfig) -> Result<Vec<PathBuf>, Error> {
+    Ok(vec![need(&cfg.models.qwen_tts_dir, "qwen_tts_dir")?.join("speech_tokenizer").join("model.safetensors")])
+}
+
+/// The codec's blob, packed on first use.
+fn codec_blob(cfg: &ServeConfig) -> Result<PathBuf, Error> {
+    let src = codec_source(cfg)?;
+    let dir = need_blob_dir(cfg)?;
+    let d = src[0].parent().unwrap_or(Path::new(".")).to_path_buf();
+    blob::cached(&dir, "qwen-codec", &src, qwen_codec::PACK_OPTIONS, |out| qwen_codec::pack(&d, out))
+}
+
+/// Every blob `model` loads from is packed already (a missing source or blob_dir counts as packed:
+/// the load names that error itself).
+fn blobs_packed(cfg: &ServeConfig, model: &str) -> bool {
+    let Some(dir) = cfg.blob_dir.as_ref() else { return true };
+    let at = |stem: &str, src: &[PathBuf], opt: &str| blob::cache_path(dir, stem, src, opt).map(|p| p.exists()).unwrap_or(true);
+    let main = source(model, &cfg.models).map(|(stem, src, opt)| at(stem, &src, opt)).unwrap_or(true);
+    main && (model != QWEN_TTS || codec_source(cfg).map(|src| at("qwen-codec", &src, qwen_codec::PACK_OPTIONS)).unwrap_or(true))
+}
+
+/// Pack every blob `model` loads from (CPU and disk only: no device).
+fn pack_blobs(cfg: &ServeConfig, model: &str) -> Result<(), Error> {
+    model_blob(cfg, model)?;
+    if model == QWEN_TTS { codec_blob(cfg)?; }
+    Ok(())
+}
+
+/// What `ensure` does about a model's blobs once the gate admitted its load.
+#[derive(Debug, PartialEq)]
+enum PackGate { Load, Start, Wait, Failed(String) }
+
+/// The blobs are packed: load. Else a pack that ended well loads, one that failed answers its error
+/// (the next request packs again), one still running waits, and with none a pack starts, off the
+/// device thread: the device keeps serving the other models and the held request hears why.
+fn pack_gate(packed: bool, pack: Option<&Receiver<Result<(), String>>>) -> PackGate {
+    if packed { return PackGate::Load; }
+    let Some(rx) = pack else { return PackGate::Start };
+    match rx.try_recv() {
+        Ok(Ok(())) => PackGate::Load,
+        Ok(Err(e)) => PackGate::Failed(e),
+        Err(std::sync::mpsc::TryRecvError::Empty) => PackGate::Wait,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => PackGate::Failed("the pack ended without a result".into()),
+    }
+}
+
 impl DeviceState {
     fn fail_req(&mut self, req: u64, f: Fail) {
         if let Some(i) = self.pending.iter().position(|p| p.req == req) { let p = self.pending.remove(i); let _ = p.tx.send(Reply::Fail(f)); return; }
@@ -987,7 +1044,8 @@ impl DeviceState {
                     None => match self.ensure(&model) {
                         Ok(()) => { self.blocked.remove(&model); self.accept(p); moved = true; continue; }
                         Err(Fail::Busy { why, .. }) => {
-                            int_short |= interactive;
+                            // a pack waits for its thread, not for memory: batch loads go on
+                            int_short |= interactive && !self.packs.contains_key(&model);
                             // a load the device refused (its own memory) is not tried again at once
                             p.next_try = now + if std::mem::take(&mut self.load_refused) { LOAD_RETRY } else { ADMIT_RETRY };
                             Some((why, None))
@@ -1082,7 +1140,30 @@ impl DeviceState {
             };
             self.unload(&victim);
         }
+        // a first use packs the blobs on another thread (a minute or more of CPU), not here
+        match pack_gate(blobs_packed(&self.cfg, model), self.packs.get(model).map(|p| &p.0)) {
+            PackGate::Load => { self.packs.remove(model); }
+            PackGate::Wait => return Err(Fail::Busy { retry_after_s: 30, why: format!("{model}: packing its weights for their first use") }),
+            PackGate::Failed(e) => { self.packs.remove(model); return Err(Fail::Unavailable(format!("{model}: {e}"))); }
+            // one pack at a time: each peaks at about twice its source in host memory
+            PackGate::Start if self.packs.values().any(|p| !p.1.is_finished()) => {
+                let other = self.packs.iter().find(|(_, p)| !p.1.is_finished()).map(|(m, _)| m.clone()).unwrap_or_default();
+                return Err(Fail::Busy { retry_after_s: 30, why: format!("{model}: its first-use pack waits for {other}'s") });
+            }
+            PackGate::Start => {
+                let (tx, rx) = channel();
+                let (cfg, m) = (self.cfg.clone(), model.to_string());
+                let spawned = std::thread::Builder::new().name("pack".into()).spawn(move || { let _ = tx.send(pack_blobs(&cfg, &m).map_err(|e| e.to_string())); });
+                let h = spawned.map_err(|e| Fail::Unavailable(format!("{model}: cannot start its pack: {e}")))?;
+                self.packs.insert(model.to_string(), (rx, h));
+                return Err(Fail::Busy { retry_after_s: 30, why: format!("{model}: packing its weights for their first use") });
+            }
+        }
+        // a load runs on this thread and a first one builds and tunes the model's kernels (minutes):
+        // the connections tell their held requests why meanwhile (`Shared::busy`)
+        self.shared.lock().unwrap().busy = Some(format!("the device is loading {model}"));
         let r = self.load(model);
+        self.shared.lock().unwrap().busy = None;
         match r {
             Ok(l) => { self.loaded.insert(model.to_string(), l); self.publish(); Ok(()) }
             Err(Error::DeviceLost) => { self.lost = true; Err(Fail::DeviceLost) }
@@ -1098,13 +1179,6 @@ impl DeviceState {
             || (model == self.lm_model && self.lm_run.is_some())
     }
 
-    /// The codec's blob (the speech tokenizer's decoder), packed on first use.
-    fn codec_blob(&self) -> Result<PathBuf, Error> {
-        let src = vec![need(&self.cfg.models.qwen_tts_dir, "qwen_tts_dir")?.join("speech_tokenizer").join("model.safetensors")];
-        let dir = need_blob_dir(&self.cfg)?;
-        let d = src[0].parent().unwrap_or(Path::new(".")).to_path_buf();
-        blob::cached(&dir, "qwen-codec", &src, qwen_codec::PACK_OPTIONS, |out| qwen_codec::pack(&d, out))
-    }
 
     /// `model` has work on the device or queued work that may start now.
     fn active(&self, model: &str) -> bool {
@@ -1163,7 +1237,7 @@ impl DeviceState {
             GRANITE_LM => Loaded::GraniteLm(Box::new(granite_lm::GraniteLm::load(dev, &need(&m.granite_lm_dir, "granite_lm_dir")?, &bp, granite_lm::DEFAULT_DEC, granite_lm::SLICE_MS)?)),
             QWEN_LM => Loaded::GraniteLm(Box::new(granite_lm::GraniteLm::load_arch(dev, &granite_lm::QWEN3_4B, &need(&m.qwen_lm_dir, "qwen_lm_dir")?, &bp, granite_lm::DEFAULT_DEC, granite_lm::SLICE_MS)?)),
             QWEN_TTS => {
-                let cb = self.codec_blob()?;
+                let cb = codec_blob(&self.cfg)?;
                 Loaded::Speak(Box::new(qwen_speak::Speaker::load(&mut self.dev, &need(&m.qwen_tts_dir, "qwen_tts_dir")?, &bp, &cb, crate::plan::DEFAULT_SLICE_MS)?))
             }
             other => return Err(Error::Input(format!("unknown model {other}"))),
@@ -1779,7 +1853,7 @@ fn device_thread(cfg: ServeConfig, shared: Arc<Mutex<Shared>>, rx: Receiver<Msg>
         }
         Err(e) => { eprintln!("spirivia-gpud: probe: {e}"); shared.lock().unwrap().refused = Some(e.to_string()); return serve_refusal(&rx, &shared, &conns, &last_conn, t0, cfg.exit_s); }
     }
-    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new(), lm_run: None, lm_sent: None, lm_model: GRANITE_LM, pending: Vec::new(), pressure: None, pressure_at: None, blocked: HashMap::new(), load_refused: false };
+    let mut st = DeviceState { cfg, dev, shared, loaded: BTreeMap::new(), last_use: HashMap::new(), queues: BTreeMap::new(), reqs: HashMap::new(), paused: HashSet::new(), wrun: None, diar: Vec::new(), rr: 0, lost: false, vad_acc: HashMap::new(), lm_run: None, lm_sent: None, lm_model: GRANITE_LM, pending: Vec::new(), pressure: None, pressure_at: None, blocked: HashMap::new(), load_refused: false, packs: HashMap::new() };
     st.publish();
     let mut last_house = Instant::now();
     loop {
@@ -1903,7 +1977,7 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
                 let sh = shared.lock().unwrap();
                 write_frame(&mut s, &json!({"type": "status", "resident_mb": sh.resident_mb, "loaded": sh.loaded, "queued": sh.queued,
                     "paused": sh.paused.iter().collect::<Vec<_>>(), "attributed": sh.attributed.json(), "served": sh.served, "pid": std::process::id(),
-                    "probe": sh.probe, "refused": sh.refused, "waiting": sh.waiting, "waiting_reason": sh.waiting_reason}), &[])?;
+                    "probe": sh.probe, "refused": sh.refused, "waiting": sh.waiting, "waiting_reason": sh.busy.clone().or(sh.waiting_reason.clone())}), &[])?;
             }
             "identity" => {
                 // what decides every model's bits before any program is built: the runtime (crate
@@ -1932,7 +2006,10 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
                 let req = REQ.fetch_add(1, Ordering::Relaxed);
                 let (rtx, rrx) = channel();
                 let conn_cpu = thread_cpu() - c0;
+                let (since, deadline_s) = (Instant::now(), meta.deadline_s);
                 if tx.send(Msg::Work { req, job, meta, work, tx: rtx, conn_cpu }).is_err() { write_frame(&mut s, &Fail::DeviceLost.json(), &[])?; return Ok(()); }
+                // the beats this connection sends while the device thread is busy in one long step
+                let mut wait = Wait::default();
                 loop {
                     // the client may go away while nothing is written to it (a generation without
                     // parts, work queued behind another): look for the hangup between replies, so
@@ -1941,6 +2018,12 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
                         Ok(r) => r,
                         Err(RecvTimeoutError::Timeout) => {
                             if s.peer_closed() { let _ = tx.send(Msg::Gone { req }); return Ok(()); }
+                            let busy = shared.lock().unwrap().busy.clone();
+                            match wait_step(&mut wait, busy.map(|b| (b, None)), since, deadline_s, Instant::now()) {
+                                WaitAct::Beat(w) if waiting => if write_frame(&mut s, &w, &[]).is_err() { let _ = tx.send(Msg::Gone { req }); return Ok(()); },
+                                WaitAct::Busy(f) => { let _ = tx.send(Msg::Gone { req }); write_frame(&mut s, &f.json(), &[])?; break; }
+                                _ => {}
+                            }
                             continue;
                         }
                         Err(RecvTimeoutError::Disconnected) => { let _ = write_frame(&mut s, &Fail::DeviceLost.json(), &[]); return Ok(()); }
@@ -2303,6 +2386,10 @@ mod memory_gate {
         assert_eq!(admit(1500, 20000, 63000, 1024, 0.0, 10.0, cap), Headroom::Wait, "past its own cap waits");
         assert_eq!(admit(900, 20000, 63000, 1024, 0.0, 10.0, cap), Headroom::Fits);
         assert_eq!(admit(9000, 20000, 63000, 1024, 0.0, 10.0, cap), Headroom::Never, "larger than the cap never fits");
+        // a pack's written blob sits in the slice as inactive file cache: reclaimable, so room
+        std::fs::write(slice.join("memory.current"), format!("{}\n", 8u64 << 30)).unwrap();
+        std::fs::write(slice.join("memory.stat"), format!("anon 1\nfile {}\ninactive_file {}\n", 7u64 << 30, 7u64 << 30)).unwrap();
+        assert_eq!(cgroup_room_mb(&own, &root), Some((7168, 8192)), "inactive file cache is room");
         assert_eq!(admit(1500, 2000, 63000, 1024, 0.0, 10.0, None), Headroom::Wait, "MemAvailable short still waits");
         assert_eq!(admit(1500, 20000, 63000, 1024, 0.0, 10.0, None), Headroom::Fits);
         std::fs::remove_dir_all(&root).unwrap();
@@ -2510,7 +2597,9 @@ mod hangup {
 
     fn serve_one(tag: &str) -> (UnixStream, Receiver<Msg>, PathBuf) { serve_hello(tag, json!({"op": "hello", "version": PROTOCOL})) }
 
-    fn serve_hello(tag: &str, hello: Value) -> (UnixStream, Receiver<Msg>, PathBuf) {
+    fn serve_hello(tag: &str, hello: Value) -> (UnixStream, Receiver<Msg>, PathBuf) { serve_shared(tag, hello, Arc::new(Mutex::new(Shared::default()))) }
+
+    fn serve_shared(tag: &str, hello: Value, shared: Arc<Mutex<Shared>>) -> (UnixStream, Receiver<Msg>, PathBuf) {
         let d = std::env::temp_dir().join(format!("gpud-hangup-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -2519,7 +2608,7 @@ mod hangup {
         let mut c = UnixStream::connect(&p).unwrap();
         let s = l.accept().unwrap();
         let (tx, rx) = channel();
-        std::thread::spawn(move || { let _ = handle(s, tx, Arc::new(Mutex::new(Shared::default()))); });
+        std::thread::spawn(move || { let _ = handle(s, tx, shared); });
         write_frame(&mut c, &hello, &[]).unwrap();
         read_frame(&mut c).unwrap();
         (c, rx, d)
@@ -2589,5 +2678,68 @@ mod hangup {
             }
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// The device thread inside a long load (a first one packs, builds and tunes for minutes) cannot
+    /// beat its held requests: the connection does, so the request is not silent past any client's
+    /// read timeout (the stall that read as a dropped request), and it answers once the load ends.
+    #[test]
+    fn a_request_hears_why_while_the_device_loads() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        shared.lock().unwrap().busy = Some("the device is loading qwen3-4b-instruct-2507".into());
+        let (mut c, rx, d) = serve_shared("busy", json!({"op": "hello", "version": PROTOCOL, "frames": ["waiting"]}), shared.clone());
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (j, bin) = requests()[1].clone();
+        write_frame(&mut c, &j, &bin).unwrap();
+        let (_, rtx) = work(&rx);
+        let (r, _) = read_frame(&mut c).expect("silence while the device loads");
+        assert_eq!((r["type"].as_str(), r["reason"].as_str()), (Some("waiting"), Some("the device is loading qwen3-4b-instruct-2507")));
+        let (r, _) = read_frame(&mut c).expect("no beat after the first");
+        assert_eq!(r["type"], "waiting");
+        shared.lock().unwrap().busy = None;
+        rtx.send(Reply::Done(json!({"type": "done", "n": 7}), vec![])).unwrap();
+        loop { let (r, _) = read_frame(&mut c).unwrap(); if r["type"] != "waiting" { assert_eq!(r["n"], 7); break; } }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Its own deadline_s holds while the device loads: busy, and the device drops the request.
+    #[test]
+    fn a_deadline_passes_while_the_device_loads() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        shared.lock().unwrap().busy = Some("the device is loading granite-4.2-3b".into());
+        let (mut c, rx, d) = serve_shared("deadline", json!({"op": "hello", "version": PROTOCOL}), shared);
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (mut j, bin) = requests()[1].clone();
+        j["deadline_s"] = json!(0.2);
+        write_frame(&mut c, &j, &bin).unwrap();
+        let (req, _keep) = work(&rx);
+        let (r, _) = read_frame(&mut c).expect("no answer past the deadline");
+        assert_eq!((r["type"].as_str(), r["kind"].as_str()), (Some("error"), Some("busy")), "{r}");
+        match rx.recv_timeout(Duration::from_secs(2)) { Ok(Msg::Gone { req: g }) => assert_eq!(g, req), _ => panic!("the device kept a request its client was told is busy") }
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[cfg(test)]
+mod first_pack {
+    use super::{pack_gate, PackGate};
+    use std::sync::mpsc::channel;
+
+    /// A first use packs off the device thread and is waited for, never inline: the device stays
+    /// free for the other models meanwhile, and the pack's end decides load or error.
+    #[test]
+    fn a_missing_blob_packs_once_off_the_device() {
+        assert_eq!(pack_gate(true, None), PackGate::Load);
+        assert_eq!(pack_gate(false, None), PackGate::Start);
+        let (tx, rx) = channel::<Result<(), String>>();
+        assert_eq!(pack_gate(false, Some(&rx)), PackGate::Wait);
+        tx.send(Ok(())).unwrap();
+        assert_eq!(pack_gate(false, Some(&rx)), PackGate::Load);
+        let (tx, rx) = channel::<Result<(), String>>();
+        tx.send(Err("disk full".into())).unwrap();
+        assert_eq!(pack_gate(false, Some(&rx)), PackGate::Failed("disk full".into()));
+        let (tx, rx) = channel::<Result<(), String>>();
+        drop(tx);
+        assert!(matches!(pack_gate(false, Some(&rx)), PackGate::Failed(_)));
     }
 }
