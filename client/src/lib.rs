@@ -19,6 +19,8 @@ pub const MAX_FRAME: usize = 1 << 30;
 pub const GRANITE_LM: &str = "granite-4.2-3b";
 /// The other text model `generate` runs (where the worker lists it): Qwen3-4B-Instruct-2507.
 pub const QWEN_LM: &str = "qwen3-4b-instruct-2507";
+/// The hybrid text model (where the worker lists it): Qwen3.5-4B, thinking off.
+pub const QWEN35_LM: &str = "qwen3.5-4b";
 /// Upper bound of `generate`'s `max_tokens` (the model's 4096 positions bound prompt plus output).
 pub const GENERATE_MAX_TOKENS: u32 = 4095;
 

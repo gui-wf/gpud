@@ -66,8 +66,10 @@ pub const GRANITE_LM: &str = "granite-4.2-3b";
 /// Qwen3-4B-Instruct-2507 on the same engine (granite_lm::QWEN3_4B): the squire's local model.
 pub const QWEN_LM: &str = spirivia_infer_client::QWEN_LM;
 /// The `generate` models, one generation at a time across them.
-pub const LMS: [&str; 2] = [GRANITE_LM, QWEN_LM];
-fn lm_arch(model: &str) -> &'static granite_lm::Arch { if model == QWEN_LM { &granite_lm::QWEN3_4B } else { &granite_lm::GRANITE } }
+/// Qwen3.5-4B (granite_lm::QWEN35_4B, Gated DeltaNet and gated attention): the squire's local model.
+pub const QWEN35_LM: &str = spirivia_infer_client::QWEN35_LM;
+pub const LMS: [&str; 3] = [GRANITE_LM, QWEN_LM, QWEN35_LM];
+fn lm_arch(model: &str) -> &'static granite_lm::Arch { granite_lm::arch(model).unwrap_or(&granite_lm::GRANITE) }
 /// Qwen3-TTS-12Hz-0.6B-Base, the `speak` model (voices p231 and porto-u; "auto" picks by language).
 pub const QWEN_TTS: &str = "qwen3-tts-0.6b";
 #[cfg(test)]
@@ -116,6 +118,8 @@ pub struct ModelPaths {
     pub granite_lm_dir: Option<PathBuf>,
     /// Qwen3-4B-Instruct-2507: the HF snapshot dir (safetensors shards, index, tokenizer.json).
     pub qwen_lm_dir: Option<PathBuf>,
+    /// Qwen3.5-4B: the HF snapshot dir (safetensors shards, index, tokenizer.json).
+    pub qwen35_lm_dir: Option<PathBuf>,
     /// whisperx's VAD checkpoint (whisperx/assets/pytorch_model.bin, a torch.save zip).
     pub vad_checkpoint: Option<PathBuf>,
     /// Qwen3-TTS-12Hz-0.6B-Base: the HF snapshot dir (model.safetensors, vocab.json, merges.txt,
@@ -124,7 +128,7 @@ pub struct ModelPaths {
 }
 
 /// The config keys of `ModelPaths`, in its order.
-pub const MODEL_KEYS: [&str; 13] = ["whisper_dir", "w2v_checkpoint", "w2v_vocab", "w2v_en_checkpoint", "resnet_onnx", "nemotron_checkpoint", "parakeet_checkpoint", "parakeet_tokenizer", "granite_dir", "vad_checkpoint", "granite_lm_dir", "qwen_tts_dir", "qwen_lm_dir"];
+pub const MODEL_KEYS: [&str; 14] = ["whisper_dir", "w2v_checkpoint", "w2v_vocab", "w2v_en_checkpoint", "resnet_onnx", "nemotron_checkpoint", "parakeet_checkpoint", "parakeet_tokenizer", "granite_dir", "vad_checkpoint", "granite_lm_dir", "qwen_tts_dir", "qwen_lm_dir", "qwen35_lm_dir"];
 
 #[derive(Clone, Debug)]
 pub struct ServeConfig {
@@ -252,7 +256,7 @@ impl ServeConfig {
             whisper_dir: mp("whisper_dir"), w2v_checkpoint: mp("w2v_checkpoint"), w2v_vocab: mp("w2v_vocab"), w2v_en_checkpoint: mp("w2v_en_checkpoint"),
             resnet_onnx: mp("resnet_onnx"), nemotron_checkpoint: mp("nemotron_checkpoint"), parakeet_checkpoint: mp("parakeet_checkpoint"),
             parakeet_tokenizer: mp("parakeet_tokenizer"), granite_dir: mp("granite_dir"), vad_checkpoint: mp("vad_checkpoint"),
-            granite_lm_dir: mp("granite_lm_dir"), qwen_tts_dir: mp("qwen_tts_dir"), qwen_lm_dir: mp("qwen_lm_dir"),
+            granite_lm_dir: mp("granite_lm_dir"), qwen_tts_dir: mp("qwen_tts_dir"), qwen_lm_dir: mp("qwen_lm_dir"), qwen35_lm_dir: mp("qwen35_lm_dir"),
         };
         Ok(c)
     }
@@ -810,7 +814,7 @@ struct DeviceState {
     load_refused: bool,
 }
 
-const MODELS: [&str; 11] = [WHISPER, W2V, W2V_EN, NEMOTRON, RESNET, PARAKEET, GRANITE, VAD, GRANITE_LM, QWEN_TTS, QWEN_LM];
+const MODELS: [&str; 12] = [WHISPER, W2V, W2V_EN, NEMOTRON, RESNET, PARAKEET, GRANITE, VAD, GRANITE_LM, QWEN_TTS, QWEN_LM, QWEN35_LM];
 
 /// ESTIMATED resident MiB of a model (weights blob + its programs' arenas at the default buckets),
 /// used to decide whether a load fits before it is attempted; the real figure comes from the memory
@@ -843,6 +847,10 @@ fn load_estimate_mb(cfg: &ServeConfig, model: &str) -> u64 {
         // int8 matrices 3.45 GiB and the int8 tied head 0.36 GiB (the f16 table stays on the host), KV
         // cache 576 MiB (36 layers, heads of 128), arenas (ESTIMATED from granite's)
         QWEN_LM => 3840 + 576 + 250,
+        // int8 matrices 3.6 GiB and the int8 tied head 0.6 GiB (the f16 table stays on the host), KV
+        // cache 256 MiB (8 attending layers), DeltaNet states and their checkpoint 100 MiB, arenas
+        // (ESTIMATED from Qwen3's)
+        QWEN35_LM => 4300 + 256 + 100 + 300,
         // blobs 1.31 GiB on the device (the 0.6 GiB text table and its projection stay on the host) and
         // 0.45 GiB (codec, f32); f32 caches 0.59 GiB; codec arenas (160-frame bucket) about 0.6 GiB
         // (ESTIMATED from the tensor sizes)
@@ -876,6 +884,7 @@ fn source(model: &str, m: &ModelPaths) -> Result<(&'static str, Vec<PathBuf>, &'
         VAD => ("pyannote-vad", vec![need(&m.vad_checkpoint, "vad_checkpoint")?], pyannote::PACK_OPTIONS),
         GRANITE_LM => ("granite-lm", granite_lm::shards(&need(&m.granite_lm_dir, "granite_lm_dir")?)?, granite_lm::PACK_OPTIONS),
         QWEN_LM => ("qwen-lm", granite_lm::shards(&need(&m.qwen_lm_dir, "qwen_lm_dir")?)?, granite_lm::QWEN3_4B.pack_options),
+        QWEN35_LM => ("qwen35-lm", granite_lm::shards(&need(&m.qwen35_lm_dir, "qwen35_lm_dir")?)?, granite_lm::QWEN35_4B.pack_options),
         QWEN_TTS => ("qwen-tts", qwen_tts::sources(&need(&m.qwen_tts_dir, "qwen_tts_dir")?), qwen_tts::SERVE_QUANT.pack_options()),
         other => return Err(Error::Input(format!("unknown model {other}"))),
     })
@@ -897,6 +906,7 @@ pub fn model_blob(cfg: &ServeConfig, model: &str) -> Result<PathBuf, Error> {
         VAD => pyannote::pack(&s, out).map(drop),
         GRANITE_LM => granite_lm::pack(&src, out),
         QWEN_LM => granite_lm::pack_arch(&granite_lm::QWEN3_4B, &src, out),
+        QWEN35_LM => granite_lm::pack_arch(&granite_lm::QWEN35_4B, &src, out),
         QWEN_TTS => qwen_tts::pack(s.parent().unwrap_or(Path::new(".")), out, qwen_tts::SERVE_QUANT),
         _ => unreachable!(),
     })
@@ -1162,6 +1172,7 @@ impl DeviceState {
             VAD => { let b = blob::Blob::open(&bp)?; Loaded::Vad(Box::new(pyannote::Vad::load(dev, &b)?)) }
             GRANITE_LM => Loaded::GraniteLm(Box::new(granite_lm::GraniteLm::load(dev, &need(&m.granite_lm_dir, "granite_lm_dir")?, &bp, granite_lm::DEFAULT_DEC, granite_lm::SLICE_MS)?)),
             QWEN_LM => Loaded::GraniteLm(Box::new(granite_lm::GraniteLm::load_arch(dev, &granite_lm::QWEN3_4B, &need(&m.qwen_lm_dir, "qwen_lm_dir")?, &bp, granite_lm::DEFAULT_DEC, granite_lm::SLICE_MS)?)),
+            QWEN35_LM => Loaded::GraniteLm(Box::new(granite_lm::GraniteLm::load_arch(dev, &granite_lm::QWEN35_4B, &need(&m.qwen35_lm_dir, "qwen35_lm_dir")?, &bp, granite_lm::DEFAULT_DEC, granite_lm::SLICE_MS)?)),
             QWEN_TTS => {
                 let cb = self.codec_blob()?;
                 Loaded::Speak(Box::new(qwen_speak::Speaker::load(&mut self.dev, &need(&m.qwen_tts_dir, "qwen_tts_dir")?, &bp, &cb, crate::plan::DEFAULT_SLICE_MS)?))
@@ -1373,7 +1384,7 @@ impl DeviceState {
             match model {
                 WHISPER => self.unit_whisper()?,
                 NEMOTRON => self.unit_nemotron()?,
-                GRANITE_LM | QWEN_LM => self.unit_lm(model)?,
+                GRANITE_LM | QWEN_LM | QWEN35_LM => self.unit_lm(model)?,
                 QWEN_TTS => self.unit_speak()?,
                 _ => self.unit_simple(model)?,
             }
@@ -1968,7 +1979,7 @@ fn handle(mut s: LocalStream, tx: Sender<Msg>, shared: Arc<Mutex<Shared>>) -> st
 /// kernels need. Clients choose their engine from it (the lab's describe stage runs granite-4.2-3b
 /// here whenever it is listed).
 pub fn runnable(m: &ModelPaths, caps: &crate::caps::Caps) -> Vec<String> {
-    [WHISPER, PARAKEET, W2V, W2V_EN, RESNET, NEMOTRON, GRANITE, VAD, GRANITE_LM, QWEN_TTS, QWEN_LM]
+    [WHISPER, PARAKEET, W2V, W2V_EN, RESNET, NEMOTRON, GRANITE, VAD, GRANITE_LM, QWEN_TTS, QWEN_LM, QWEN35_LM]
         .into_iter()
         .filter(|model| source(model, m).is_ok())
         .filter(|model| !LMS.contains(model) || granite_lm::runs_on(caps))
@@ -1990,7 +2001,7 @@ fn device_json(dev: &Device) -> Value {
 /// Each model's one plan (precision, decoder kernel): part of the identity.
 pub fn plans() -> Value {
     json!({WHISPER: format!("f16 dec={}", whisper::DEFAULT_DEC.name()), PARAKEET: parakeet::Precision::F32FmaTree.name(), W2V: w2v::Precision::F32Split.name(), W2V_EN: w2v::Precision::F32Split.name(),
-        RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name(), VAD: pyannote::PRECISION, GRANITE_LM: granite_lm::PRECISION, QWEN_LM: lm_arch(QWEN_LM).precision, QWEN_TTS: qwen_tts::SERVE_QUANT.precision()})
+        RESNET: "resnet293-f16", NEMOTRON: nemotron::Precision::F32Fma.name(), GRANITE: granite::Precision::F32.name(), VAD: pyannote::PRECISION, GRANITE_LM: granite_lm::PRECISION, QWEN_LM: lm_arch(QWEN_LM).precision, QWEN35_LM: lm_arch(QWEN35_LM).precision, QWEN_TTS: qwen_tts::SERVE_QUANT.precision()})
 }
 
 /// Serve until idle exit; the process exit code (0 idle, 75 device lost, 3 refused).

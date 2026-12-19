@@ -1,0 +1,252 @@
+#version 460
+// K22 hybrid: the ops of Qwen3.5's hybrid decoder (models/granite_lm.rs, QWEN35_4B) between its GEMMs.
+// Gated DeltaNet layers (linear attention) read the fused projection row [qkv 2 NK DK + NV DV | z NV DV |
+// b NV | a NV] f32 (ldi); gated attention layers read [q HQ D | k HKV D | v HKV D | gate HQ D] f32.
+//   MODE 0 QKN_PART  one workgroup of D threads per (row, head) of [q | k | v]: q and k get the per-head
+//                    RMSNorm (as K21 QKN_ROPE: fixed tree sum of squares, x * rsqrt(mean + eps), then the
+//                    weight, q at g[0, D), k at g[D, 2D)) and HF rotate_half RoPE on the first RD dims only
+//                    (table [*, RD]: cos in [0, RD/2), sin in [RD/2, RD) at pos[r]); dims RD.. pass through.
+//                    q to o16 [rows, HQ D] (ldo), k and v to cache row pos[rows + r] of kc / vc.
+//   MODE 1 GATE      one thread per element of rows x HQ D: o16 = att * sigmoid(gate), att f16 (binding 9,
+//                    row stride ldo), gate at column off of xi.
+//   MODE 2 DN_CONV   one workgroup of 128 threads per (row, channel block of 128): the causal depthwise
+//                    conv (4 taps, g: w[c][4]) of channels [0, C) over the rows before it (this chunk's,
+//                    then the conv state, cs [3][C] f32 = the 3 inputs before the chunk, oldest first;
+//                    zeros when pos[0] == 0), silu, then per head of 128 the l2norm of q and k
+//                    (x * rsqrt(sum(x^2) + 1e-6)) and q / qdiv. Out: o32 [rows, C + 2 NV] (ldo). The block
+//                    after the last (C / 128) computes beta = sigmoid(b) and decay = exp(-exp(A_log) *
+//                    softplus(a + dt_bias)) per value head (g[4 C, 4 C + NV) A_log, then dt_bias) at columns
+//                    C and C + NV. Padding rows (pos == CTX - 1) are computed like any.
+//   MODE 3 DN_STATE  one thread per channel: the conv state after the chunk's valid rows (the rows before
+//                    the first at pos CTX - 1), in place.
+//   MODE 4 DN_SCAN   the gated delta rule, one token at a time in row order. State st [NV][DV][DK] f32 (a
+//                    value column's DK keys contiguous; zeros when pos[0] == 0). A workgroup of 256 owns
+//                    64 value columns of one value head (key head h / (NV / NK)); 4 lanes per column, each
+//                    keeps keys lane + 4 i in registers for the whole chunk. Per row: s = S * decay,
+//                    kv = sum_k s k, delta = (v - kv) * beta, S = s + k delta, out = sum_k S q; each sum a
+//                    lane's chain in key order, then the xor-1 and xor-2 shuffles (the same value in every
+//                    lane). A padding row runs the same arithmetic and keeps S. Out o32 [rows, NV DV] (ldo).
+//   MODE 5 DN_NORM   one workgroup of 128 per (row, value head): HF RMSNormGated, y = (x * rsqrt(mean(x^2)
+//                    + eps)) * w * silu(z), z at column off of the projection row (binding 7, ld2), f16 out.
+// The chunk's bits do not depend on its bucket: a row reads only rows before it and the state, and the
+// state carries exactly (f32 in and out of memory) between chunks.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint MODE = 0;
+layout(constant_id = 2) const uint D = 256;
+layout(constant_id = 3) const uint RD = 64;
+
+layout(std430, binding = 0) readonly buffer BufI { float xi[]; };
+layout(std430, binding = 1) writeonly buffer BufO16 { float16_t o16[]; };
+layout(std430, binding = 1) writeonly buffer BufO32 { float o32[]; };
+layout(std430, binding = 2) readonly buffer BufG { float gt[]; };
+layout(std430, binding = 3) readonly buffer BufPos { uint pos[]; };
+layout(std430, binding = 4) writeonly buffer BufK { float16_t kc[]; };
+layout(std430, binding = 5) writeonly buffer BufV { float16_t vc[]; };
+layout(std430, binding = 4) buffer BufSt { float st[]; };
+layout(std430, binding = 6) readonly buffer BufTab { float rope[]; };
+layout(std430, binding = 7) readonly buffer BufAux { float aux[]; };
+layout(std430, binding = 8) buffer BufCs { float cs[]; };
+layout(std430, binding = 9) readonly buffer BufA16 { float16_t a16[]; };
+
+layout(push_constant) uniform Push { uint rows; uint HQ; uint HKV; uint ldi; uint ldo; uint ld2; uint off; uint CTX; uint C; uint NK; uint NV; float eps; float qdiv; } p;
+
+const uint TB = 16u;          // rows of q and k staged per block (DN_SCAN)
+const uint DK = 128u;
+shared float red[256];
+shared float sq[TB * DK];
+shared float sk[TB * DK];
+
+void qkn_part() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint r = gl_WorkGroupID.x;
+    const uint h = gl_WorkGroupID.y;
+    const uint col = h * D + tid;
+    const float x = xi[r * p.ldi + col];
+    const uint ps = pos[r], crow = pos[p.rows + r];
+    const uint KW = p.HKV * D;
+    if (h >= p.HQ + p.HKV) { vc[crow * KW + (col - (p.HQ + p.HKV) * D)] = float16_t(x); return; }
+    precise float sq2 = x * x;
+    red[tid] = sq2;
+    barrier();
+    TREE_SUM(red, tid, D)
+    const float inv = rsqrt_acc(div_acc(red[0], float(D)) + p.eps);
+    const uint goff = h < p.HQ ? 0u : D;
+    precise float t = x * inv;
+    precise float y = t * gt[goff + tid];
+    float o = y;
+    if (tid < RD) {
+        const uint half_d = RD / 2u;
+        const uint pc = tid < half_d ? tid + half_d : tid - half_d;
+        const float xp = xi[r * p.ldi + h * D + pc];
+        precise float tp = xp * inv;
+        precise float yp = tp * gt[goff + pc];
+        const uint j = tid % half_d;
+        const float cs_ = rope[ps * RD + j], sn = rope[ps * RD + half_d + j];
+        const float other = tid < half_d ? -yp : yp;
+        precise float t1 = y * cs_;
+        precise float t2 = other * sn;
+        precise float s = t1 + t2;
+        o = s;
+    }
+    if (h < p.HQ) o16[r * p.ldo + col] = float16_t(o);
+    else kc[crow * KW + (col - p.HQ * D)] = float16_t(o);
+}
+
+void gate() {
+    const uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    const uint W = p.HQ * D;
+    if (gid >= p.rows * W) return;
+    const uint r = gid / W, c = gid % W;
+    const float a = float(a16[r * p.ldo + c]);
+    precise float y = a * sigmoid_acc(xi[r * p.ldi + p.off + c]);
+    o16[r * p.ldo + c] = float16_t(y);
+}
+
+// log(1 + e^x) as torch's softplus (beta 1, threshold 20)
+float softplus_acc(float x) {
+    if (x > 20.0) return x;
+    const float e = exp_acc(x);
+    precise float u = 1.0 + e;
+    if (u == 1.0) return e;
+    // log1p(e) = log(u) * e / (u - 1): exact rounding error compensation
+    precise float d = u - 1.0;
+    return div_acc(log_acc(u) * e, d);
+}
+
+void dn_conv() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint r = gl_WorkGroupID.x;
+    const uint blk = gl_WorkGroupID.y;
+    const bool fresh = pos[0] == 0u;
+    if (blk == p.C / 128u) {
+        if (tid >= p.NV) return;
+        const float b = xi[r * p.ldi + p.off + tid];
+        const float a = xi[r * p.ldi + p.off + p.NV + tid];
+        const float beta = sigmoid_acc(b);
+        precise float ab = a + gt[4u * p.C + p.NV + tid];
+        precise float g = -exp_acc(gt[4u * p.C + tid]) * softplus_acc(ab);
+        o32[r * p.ldo + p.C + tid] = beta;
+        o32[r * p.ldo + p.C + p.NV + tid] = exp_acc(g);
+        return;
+    }
+    const uint c = blk * 128u + tid;
+    precise float acc = 0.0;
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        const int src = int(r) - 3 + int(k);
+        float x;
+        if (src >= 0) x = xi[uint(src) * p.ldi + c];
+        else x = fresh ? 0.0 : cs[uint(int(r) + int(k)) * p.C + c];
+        precise float t = gt[c * 4u + k] * x;
+        acc = acc + t;
+    }
+    float y = act_apply(ACT_SILU, acc);
+    if (c < 2u * p.NK * DK) {
+        precise float s2 = y * y;
+        red[tid] = s2;
+        barrier();
+        TREE_SUM(red, tid, 128u)
+        const float inv = rsqrt_acc(red[0] + 1e-6);
+        precise float yn = y * inv;
+        y = c < p.NK * DK ? div_acc(yn, p.qdiv) : yn;
+    }
+    o32[r * p.ldo + c] = y;
+}
+
+void dn_state() {
+    const uint c = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    if (c >= p.C) return;
+    const bool fresh = pos[0] == 0u;
+    uint n = 0u;
+    while (n < p.rows && pos[n] != p.CTX - 1u) ++n;
+    float old[3];
+    [[unroll]] for (uint s = 0u; s < 3u; ++s) old[s] = fresh ? 0.0 : cs[s * p.C + c];
+    [[unroll]] for (uint s = 0u; s < 3u; ++s) {
+        const int src = int(n) - 3 + int(s);
+        const float v = src >= 0 ? xi[uint(src) * p.ldi + c] : old[uint(int(n) + int(s))];
+        cs[s * p.C + c] = v;
+    }
+}
+
+void dn_scan() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid % 4u;
+    const uint vh = gl_WorkGroupID.x / (DK / 64u);
+    const uint vcol = (gl_WorkGroupID.x % (DK / 64u)) * 64u + tid / 4u;
+    const uint kh = vh / (p.NV / p.NK);
+    const bool fresh = pos[0] == 0u;
+    const uint sbase = (vh * DK + vcol) * DK;
+    float S[DK / 4u];
+    [[unroll]] for (uint i = 0u; i < DK / 4u; ++i) S[i] = fresh ? 0.0 : st[sbase + lane + 4u * i];
+    const uint qo = kh * DK, ko = p.NK * DK + kh * DK, vo = 2u * p.NK * DK + vh * DK + vcol;
+    for (uint r0 = 0u; r0 < p.rows; r0 += TB) {
+        const uint nb = min(TB, p.rows - r0);
+        barrier();
+        for (uint e = tid; e < nb * DK; e += 256u) {
+            const uint rr = e / DK, d = e % DK;
+            sq[rr * DK + d] = xi[(r0 + rr) * p.ldi + qo + d];
+            sk[rr * DK + d] = xi[(r0 + rr) * p.ldi + ko + d];
+        }
+        barrier();
+        for (uint rr = 0u; rr < nb; ++rr) {
+            const uint r = r0 + rr;
+            const bool live = pos[r] != p.CTX - 1u;
+            const float v = xi[r * p.ldi + vo];
+            const float beta = xi[r * p.ldi + p.C + vh];
+            const float dec = xi[r * p.ldi + p.C + p.NV + vh];
+            float s[DK / 4u];
+            precise float kv = 0.0;
+            [[unroll]] for (uint i = 0u; i < DK / 4u; ++i) {
+                precise float si = S[i] * dec;
+                s[i] = si;
+                kv = fma(si, sk[rr * DK + lane + 4u * i], kv);
+            }
+            precise float kv1 = kv + subgroupShuffleXor(kv, 1u);
+            precise float kv2 = kv1 + subgroupShuffleXor(kv1, 2u);
+            precise float dv = v - kv2;
+            precise float delta = dv * beta;
+            precise float o = 0.0;
+            [[unroll]] for (uint i = 0u; i < DK / 4u; ++i) {
+                precise float t = sk[rr * DK + lane + 4u * i] * delta;
+                precise float sn = s[i] + t;
+                o = fma(sn, sq[rr * DK + lane + 4u * i], o);
+                if (live) S[i] = sn;
+            }
+            precise float o1 = o + subgroupShuffleXor(o, 1u);
+            precise float o2 = o1 + subgroupShuffleXor(o1, 2u);
+            if (lane == 0u) o32[r * p.ldo + vh * DK + vcol] = o2;
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < DK / 4u; ++i) st[sbase + lane + 4u * i] = S[i];
+}
+
+void dn_norm() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint r = gl_WorkGroupID.x;
+    const uint h = gl_WorkGroupID.y;
+    const uint col = h * DK + tid;
+    const float x = xi[r * p.ldi + col];
+    precise float s2 = x * x;
+    red[tid] = s2;
+    barrier();
+    TREE_SUM(red, tid, 128u)
+    const float inv = rsqrt_acc(div_acc(red[0], float(DK)) + p.eps);
+    precise float t = x * inv;
+    precise float y = gt[tid] * t;
+    const float z = aux[r * p.ld2 + p.off + col];
+    precise float g = y * act_apply(ACT_SILU, z);
+    o16[r * p.ldo + col] = float16_t(g);
+}
+
+void main() {
+    if (MODE == 0u) qkn_part();
+    else if (MODE == 1u) gate();
+    else if (MODE == 2u) dn_conv();
+    else if (MODE == 3u) dn_state();
+    else if (MODE == 4u) dn_scan();
+    else dn_norm();
+}

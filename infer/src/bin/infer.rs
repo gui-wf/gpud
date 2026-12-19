@@ -660,10 +660,10 @@ fn pack_granite_lm(args: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
-/// --arch granite-4.2-3b (default) | qwen3-4b-instruct-2507
+/// --arch granite-4.2-3b (default) | qwen3-4b-instruct-2507 | qwen3.5-4b
 fn lm_arch(args: &[String]) -> Result<&'static spirivia_infer::models::granite_lm::Arch, Error> {
-    use spirivia_infer::models::granite_lm::{GRANITE, QWEN3_4B};
-    match arg(args, "--arch").as_deref() { None => Ok(&GRANITE), Some(a) if a == GRANITE.name => Ok(&GRANITE), Some(a) if a == QWEN3_4B.name => Ok(&QWEN3_4B), Some(o) => Err(Error::Input(format!("--arch {o}"))) }
+    use spirivia_infer::models::granite_lm::{arch, GRANITE};
+    match arg(args, "--arch").as_deref() { None => Ok(&GRANITE), Some(a) => arch(a).ok_or_else(|| Error::Input(format!("--arch {a}"))) }
 }
 
 fn granite_lm(args: &[String]) -> Result<(), Error> {

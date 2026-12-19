@@ -14,8 +14,8 @@ Updated: 2026-11-30
 |---|---|
 | `src/vk/` | Device layer: compute-only queue at LOW global priority, memory residence, pipelines and pipeline binaries, recording, timestamp queries |
 | `src/plan.rs` | Static recorded programs over the kernel library: arena, byte-range barriers, slices bounded by measured GPU time, buckets |
-| `kernels/` | GLSL compute kernels (GEMM by WMMA and FMA, GEMV, attention variants, conv, norm, LSTM cell and sequence, SincNet glue, TDT, features), compiled by `build.rs` |
-| `src/models/` | One program per model: `pyannote` (whisperx's VAD), `whisper` (large-v3-turbo), `wav2vec2` plus `align`, `resnet293`, `nemotron`, `parakeet`, `granite` (granite-107m embeddings), `granite_lm` (granite-4.2-3b, session descriptions; Qwen3-4B-Instruct-2507 on the same engine) |
+| `kernels/` | GLSL compute kernels (GEMM by WMMA and FMA, GEMV, attention variants, conv, norm, LSTM cell and sequence, SincNet glue, TDT, features, Gated DeltaNet), compiled by `build.rs` |
+| `src/models/` | One program per model: `pyannote` (whisperx's VAD), `whisper` (large-v3-turbo), `wav2vec2` plus `align`, `resnet293`, `nemotron`, `parakeet`, `granite` (granite-107m embeddings), `granite_lm` (granite-4.2-3b, session descriptions; Qwen3-4B-Instruct-2507 and the hybrid Qwen3.5-4B on the same engine) |
 | `src/torchzip.rs` | Reader of `torch.save` zip checkpoints (an inert pickle VM; the VAD's weights) |
 | `src/backend.rs` | `Backend`: the identity of everything that decides a result's bits |
 | `src/blob.rs` | Packed, tile-arranged weight format |
@@ -57,7 +57,7 @@ The contract between `spirivia-gpud` and its clients. Its frames, its shared typ
 
 | request field | default | meaning |
 |---|---|---|
-| `model` | required | the text model: `granite-4.2-3b` or `qwen3-4b-instruct-2507` |
+| `model` | required | the text model: `granite-4.2-3b`, `qwen3-4b-instruct-2507` or `qwen3.5-4b` |
 | `messages` | | chat turns `[{role, content}]` (system, user, assistant), rendered with the model's chat template (reasoning off) |
 | `prompt` | | raw text, tokenized as is; exactly one of `messages` and `prompt` |
 | `max_tokens` | 256 | 1 to 4095; prompt plus output must fit the 4096-position context |
@@ -145,6 +145,19 @@ The same engine under another `Arch` (`granite_lm::QWEN3_4B`): 36 layers, width 
 - Oracle: an f32 reference of HF's Qwen3 forward (layers streamed from the safetensors), teacher-forced on the device's own 72 greedy tokens over the three prompts: cosine of the full logits min 0.9954, mean 0.9993; top-1 72 of 72. The 0.995 bar is uncalibrated (no granite logits fixture exists to calibrate it against).
 - T4 (`GRANITE_LM_ARCH=qwen3-4b-instruct-2507`): chunking and prefix reuse change no bit, snapshots restore bit-identical, every submission under `HARD_SLICE_MS`.
 - Speed on the 860M (MEASURED, `spirivia-infer granite-lm` on the same two records, GPU-s): prefill of about 1940 tokens 18.7 s for Qwen (about 104 tokens/s; through the worker the same) against 8.9 s for granite (about 218 tokens/s); decode 66 ms per token for Qwen (256 tokens in 17.0 s, about 15 tokens/s) against 58 ms for granite (14.8 s). The longest submission 10.2 ms (granite 7.7 ms). Prefill trails granite mostly in K18: at G = 2 each KV head's keys are staged twice per tile. Load 27 s with the blob packed (pack 66 s).
+
+### Qwen3.5-4B (`qwen3.5-4b`, config key `qwen35_lm_dir`)
+
+The same engine under `granite_lm::QWEN35_4B`, a hybrid (config.json `text_config`; the reference is transformers' `modeling_qwen3_5`): 32 layers, width 2560, FFN 9216, eps 1e-6, vocabulary 248320, tied embeddings. Layers 3, 7, .. 31 (`full_attention_interval` 4) are gated attention: 16 query and 4 KV heads of 256, q/k RMSNorm, RoPE theta 1e7 on the first 64 dims of each head only (`partial_rotary_factor` 0.25; the mrope sections coincide for text), scale 1/16, and q_proj also yields a gate, out = attention * sigmoid(gate). The other 24 are Gated DeltaNet: in_proj q|k|v (16 key heads and 32 value heads of 128), a causal depthwise conv of 4 taps and silu on q|k|v, l2norm of q and k, q / sqrt(128), beta = sigmoid(b), decay = exp(-exp(A_log) * softplus(a + dt_bias)), the delta rule per value head (key head h / 2) on a [128 x 128] f32 state, then RMSNormGated by silu(z) and out_proj. Every RMSNorm except the gated one scales by 1 + w; the pack stores 1 + w, so K20 runs unchanged. The MTP head and the vision tower are not packed. The prompt is the checkpoint's chat template with thinking off (`<think>\n\n</think>\n\n` opens the answer; assistant turns after the last user query keep their think block), except that a system message after the first renders in place, where the template raises.
+
+- Kernels: K22 `hybrid.comp`. QKN_PART (K21's q/k norm with RoPE on the first RD dims), GATE, DN_CONV (conv over the chunk's rows and the conv state, silu, l2norm, beta and decay), DN_STATE (the conv state after the chunk), DN_SCAN (the recurrence), DN_NORM. Fused weights: attention q | k | v | gate (q_proj's rows de-interleaved per head at pack), DeltaNet q|k|v | z | b | a. K18 takes heads of 256 at G = 1 (shared memory about 61 KB of the 64 KB; its Q fragments are an array of 16). The decode row attends as row 0 of a 16-row K18 tile whose other rows attend one key (K19 at heads of 256 needs MAXCH * 258 f32 under 64 KB, 128-key chunks, which its schedule does not offer).
+- Prefill algorithm: sequential, not the chunked WY form. DN_SCAN keeps each value column's 128 keys in registers (4 lanes per column, 32 keys each, the two sums finished by xor shuffles), so a token costs about 100 dependent instructions per lane and the 64 workgroups of 256 cover all 4096 columns. MEASURED on the 860M at the worst inputs: 97 ms of 9226 ms per 512-row chunk (1.1%; K18 is 87%), split into 16-row dispatches by the pessimistic pre-flight estimate (0.13 ms each); 2.2 ms per decode step. The chunked form would trade this for more FLOPs and a shared-memory WY solve; there is nothing left to win.
+- State: the recurrent states (24 x 2 MiB) and conv states (24 x 96 KiB) live with the KV cache (8 attending layers). Position 0 of a chunk means zero states, so no clear is recorded. Padding rows run the same arithmetic but keep the state. Chunking changes no bit (T4, `GRANITE_LM_ARCH=qwen3.5-4b`).
+- Prefix reuse: a recurrent state cannot be truncated, so the KV snapshots are off for this model and one checkpoint takes their place: the prefill plan breaks at the last whole tile of the prompt, the states there are copied to the checkpoint (50 MiB, timed GPU copies of at most 48 MiB), and a next prompt that starts with those tokens copies them back and resumes there, on the same tiles as a cold prefill (T4: bit-identical to cold runs, with a mutation control).
+- Oracle: transformers' own `Qwen3_5DecoderLayer`, rotary embedding and norm in f32, one layer resident at a time (the bf16 shards streamed; under 8 GB), teacher-forced on the device's greedy tokens over three prompts (24, 216, 838 tokens; 8, 24 and 24 steps): top-1 56 of 56; cosine of the full logits min 0.99931 / 0.99905 / 0.99381, mean 0.99972 / 0.99959 / 0.99928. The same reference with every matrix rounded to the pack's int8 rows agrees with the device to 1e-5 in cosine on every step, and quantizing all but the head gives the same 0.994 minimum: the minimum is the int8-rows weight floor, not the kernels.
+- Squire bench (harn, 7 scenarios, 3 trials, through a private gpud): 7, 7, 7 (mean 7.00/7, 281 s per trial), recall 3/3. Qwen3-4B-Instruct-2507 on gpud scored 5.0/7 (recall 0/3); Qwen3.5-4B on CPU llama.cpp 6.0/7.
+- Speed on the 860M: SPEED_LINE
+- Every submission under HARD_SLICE_MS: the longest MEASURED 11.5 ms over the three buckets and decode; dmesg clean.
 
 ## VAD
 

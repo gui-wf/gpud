@@ -1,10 +1,10 @@
 #version 460
 // K18 attn_flash: causal grouped-query attention of a prefill chunk over one sequence's KV cache
-// [CTX, HKV, D] (f16, D 64 or 128) on the matrix units. One workgroup per (16-row tile, G query heads):
+// [CTX, HKV, D] (f16, D 64, 128 or 256) on the matrix units. One workgroup per (16-row tile, G query heads):
 // its G subgroups each own one query head (h = group * G + subgroup) of the same KV head (GH query heads
 // per KV head, a multiple of G; 0 means G), so a block of keys and values is staged in shared memory
 // once for all of them. Heads of 128 take G = 2: shared memory grows with D per head (G = 4 at D = 128
-// is about 82 KB, past the 64 KB of the 860M; G = 2 is about 50 KB). Row r attends keys 0..len[r]-1.
+// is about 82 KB, past the 64 KB of the 860M; G = 2 is about 50 KB); heads of 256 take G = 1 (about 61 KB). Row r attends keys 0..len[r]-1.
 // Per block of 32 keys, in key order from key 0: S = q . k (16x16x16 MMAs over the D dims, a fresh
 // accumulator), s = S * scale; m' = max(m, s over the row's valid keys), corr = exp(m - m'),
 // p = exp(s - m') rounded to f16 (0 for keys at or past len[r]), l = l * corr + sum(p) (the f16 p
@@ -79,7 +79,7 @@ void main() {
     for (uint e = lane; e < 16u * D; e += SG) { const uint rr = e / D, d = e % D; sQ[(sb + rr) * QP + d] = q[(r0 + rr) * p.q_st + h * D + d]; }
     subgroupMemoryBarrierShared();
     subgroupBarrier();
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mq[8];
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mq[16];
     [[unroll]] for (uint ks = 0u; ks < D / 16u; ++ks) coopMatLoad(mq[ks], sQ, sb * QP + ks * 16u, QP, gl_CooperativeMatrixLayoutRowMajor);
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;

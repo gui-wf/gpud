@@ -20,6 +20,8 @@ use std::rc::Rc;
 pub use forced::{grid1d, ConvA, GemmKernel, Offs, SHARED_MAX, blk_shared_bytes, wmma_shared_bytes};
 // K20 (lm_glue) has no device choice: its three modes run at once, from their arguments
 pub use forced::{rmsnorm, rope_kv, swiglu, swiglu_to, tts_qkn, tts_sample, tts_snake};
+// K22 (hybrid, Qwen3.5) likewise
+pub use forced::{dn_conv, dn_norm, dn_scan, dn_state, hybrid_gate, hybrid_qkn, DeltaNet};
 
 // ------------------------------------------------------------------------------------ shared helpers
 
@@ -1905,7 +1907,7 @@ fn flash_flops(rt: &crate::plan::Rates) -> f64 { rt.gemm_flops }
 pub fn attn_flash(b: &mut Builder, label: &str, s: AttnFlashSpec, p: AttnFlashPush, heads: u32, q: T, kc: T, vc: T, o: T, rowlen: T) -> Result<(), Error> {
     let gh = if s.GH == 0 { s.G } else { s.GH };
     if s.WG_X != s.SG * s.G || p.HKV * gh != heads || gh % s.G != 0 { return Err(Error::Plan(format!("{label}: WG_X = SG * G, heads = HKV * GH and G divides GH"))); }
-    if s.D != 64 && s.D != 128 { return Err(Error::Plan(format!("{label}: heads of 64 or 128"))); }
+    if s.D != 64 && s.D != 128 && s.D != 256 { return Err(Error::Plan(format!("{label}: heads of 64, 128 or 256"))); }
     if p.R == 0 || p.R % 16 != 0 { return Err(Error::Plan(format!("{label}: rows {} not a multiple of 16", p.R))); }
     let (r, h, hk, ctx, dd) = (p.R as u64, heads as u64, p.HKV as u64, p.CTX as u64, s.D as u64);
     need(b, label, q, extent(&[(r, p.q_st as u64), (h, dd)], dd) * 2)?;
@@ -2010,5 +2012,117 @@ pub fn tts_snake(b: &mut Builder, label: &str, rows: u32, w: u32, x: T, g: T, y:
         part += 1;
     }
     Ok(())
+}
+
+/// K22's arguments shared by its modes (kernels/hybrid.comp); unused fields 0.
+fn hy(rows: u32) -> HybridPush { HybridPush { rows, ..Default::default() } }
+
+/// K22 QKN_PART (Qwen3.5 gated attention): fused rows f32 [rows, ldi] holding q [HQ D] | k [HKV D] |
+/// v [HKV D] -> per-head RMSNorm (g: q weights [D] then k weights [D]) and RoPE on the first `rd` dims
+/// (table [*, rd] f32 at pos[r]) of q into q16 [rows, HQ D] (ldo), of k into cache row pos[rows + r]
+/// of kc, v into vc ([cache_rows, HKV D] f16).
+#[allow(clippy::too_many_arguments)]
+pub fn hybrid_qkn(b: &mut Builder, label: &str, rows: u32, hq: u32, hkv: u32, d: u32, rd: u32, ldi: u32, ldo: u32, eps: f32, cache_rows: u64, qkv: T, q: T, g: T, pos: T, kc: T, vc: T, table: T) -> Result<(), Error> {
+    let (r, dd) = (rows as u64, d as u64);
+    if rd % 2 != 0 || rd > d || d > 256 { return Err(Error::Plan(format!("{label}: rotary dims {rd} of heads {d}"))); }
+    let heads = (hq + 2 * hkv) as u64;
+    need(b, label, qkv, extent(&[(r, ldi as u64)], heads * dd) * 4)?;
+    need(b, label, q, extent(&[(r, ldo as u64)], hq as u64 * dd) * 2)?;
+    need(b, label, g, 2 * dd * 4)?;
+    need(b, label, pos, 2 * r * 4)?;
+    need(b, label, kc, cache_rows * hkv as u64 * dd * 2)?;
+    need(b, label, vc, cache_rows * hkv as u64 * dd * 2)?;
+    need(b, label, table, cache_rows * rd as u64 * 4)?;
+    let p = HybridPush { HQ: hq, HKV: hkv, ldi, ldo, eps, ..hy(rows) };
+    let binds = [Bind::r(0, qkv), Bind::w(1, q), Bind::r(2, g), Bind::r(3, pos), Bind::w(4, kc), Bind::w(5, vc), Bind::r(6, table)];
+    b.op(label, &HybridSpec { WG_X: d, MODE: 0, D: d, RD: rd }, &p, [rows, heads as u32, 1], &binds, b.rates.est((r * heads * dd * 12) as f64, (r * heads * dd * 8) as f64))
+}
+
+/// K22 GATE: o16 = att * sigmoid(gate) over rows x w (att f16 and o16 at row stride ld; gate at column
+/// `off` of the f32 rows of qkv, stride ldi).
+#[allow(clippy::too_many_arguments)]
+pub fn hybrid_gate(b: &mut Builder, label: &str, rows: u32, w: u32, ld: u32, ldi: u32, off: u32, qkv: T, att: T, o: T) -> Result<(), Error> {
+    let r = rows as u64;
+    need(b, label, qkv, extent(&[(r, ldi as u64)], (off + w) as u64) * 4)?;
+    need(b, label, att, extent(&[(r, ld as u64)], w as u64) * 2)?;
+    need(b, label, o, extent(&[(r, ld as u64)], w as u64) * 2)?;
+    let p = HybridPush { HQ: w, HKV: 0, ldi, ldo: ld, off, ..hy(rows) };
+    b.op(label, &HybridSpec { WG_X: 256, MODE: 1, D: 1, RD: 0 }, &p, grid1d(r * w as u64), &[Bind::r(0, qkv), Bind::w(1, o), Bind::r(9, att)], b.rates.est((r * w as u64 * 30) as f64, (r * w as u64 * 8) as f64))
+}
+
+/// Gated DeltaNet geometry: c conv channels (q | k | v), nk key heads, nv value heads (of 128).
+#[derive(Clone, Copy, Debug)]
+pub struct DeltaNet { pub c: u32, pub nk: u32, pub nv: u32, pub ctx: u32 }
+
+/// K22 DN_CONV: projection rows f32 (ldi; channels at 0, b and a at `off`) -> conv, silu, l2norm and
+/// beta / decay rows f32 [rows, c + 2 nv] (ldo). g: conv weights [c][4], A_log [nv], dt_bias [nv];
+/// cs: the conv state [3][c] f32.
+#[allow(clippy::too_many_arguments)]
+pub fn dn_conv(b: &mut Builder, label: &str, n: DeltaNet, rows: u32, ldi: u32, off: u32, ldo: u32, x: T, y: T, g: T, pos: T, cs: T) -> Result<(), Error> {
+    let r = rows as u64;
+    if n.c % 128 != 0 || n.nv > 128 || 2 * n.nk * 128 > n.c { return Err(Error::Plan(format!("{label}: channels {} of heads of 128", n.c))); }
+    need(b, label, x, extent(&[(r, ldi as u64)], (off + 2 * n.nv) as u64) * 4)?;
+    need(b, label, y, extent(&[(r, ldo as u64)], (n.c + 2 * n.nv) as u64) * 4)?;
+    need(b, label, g, (4 * n.c + 2 * n.nv) as u64 * 4)?;
+    need(b, label, pos, r * 4)?;
+    need(b, label, cs, 3 * n.c as u64 * 4)?;
+    let p = HybridPush { ldi, ldo, off, CTX: n.ctx, C: n.c, NK: n.nk, NV: n.nv, qdiv: (128f64).sqrt() as f32, ..hy(rows) };
+    let binds = [Bind::r(0, x), Bind::w(1, y), Bind::r(2, g), Bind::r(3, pos), Bind::r(8, cs)];
+    b.op(label, &HybridSpec { WG_X: 128, MODE: 2, D: 128, RD: 0 }, &p, [rows, n.c / 128 + 1, 1], &binds, b.rates.est((r * n.c as u64 * 40) as f64, (r * n.c as u64 * 24) as f64))
+}
+
+/// K22 DN_STATE: the conv state cs [3][c] after the chunk's valid rows of x (ldi), in place.
+pub fn dn_state(b: &mut Builder, label: &str, n: DeltaNet, rows: u32, ldi: u32, x: T, pos: T, cs: T) -> Result<(), Error> {
+    let r = rows as u64;
+    need(b, label, x, extent(&[(r, ldi as u64)], n.c as u64) * 4)?;
+    need(b, label, pos, r * 4)?;
+    need(b, label, cs, 3 * n.c as u64 * 4)?;
+    let p = HybridPush { ldi, CTX: n.ctx, C: n.c, ..hy(rows) };
+    b.op(label, &HybridSpec { WG_X: 256, MODE: 3, D: 1, RD: 0 }, &p, grid1d(n.c as u64), &[Bind::r(0, x), Bind::r(3, pos), Bind::rw(8, cs)], b.rates.est((n.c as u64 * 8) as f64, (n.c as u64 * 32 + r * 4 * n.c as u64 / 64) as f64))
+}
+
+/// K22 DN_SCAN: the gated delta rule over the rows of x (DN_CONV's rows, ldi) in order, from and into
+/// the state st [nv][128][128] f32; out f32 [rows, nv 128] (ldo). Not split: rows are sequential.
+#[allow(clippy::too_many_arguments)]
+pub fn dn_scan(b: &mut Builder, label: &str, n: DeltaNet, rows: u32, ldi: u32, ldo: u32, x: T, pos: T, st: T, y: T) -> Result<(), Error> {
+    let r = rows as u64;
+    if n.nv % n.nk != 0 { return Err(Error::Plan(format!("{label}: value heads {} over key heads {}", n.nv, n.nk))); }
+    need(b, label, x, extent(&[(r, ldi as u64)], (n.c + 2 * n.nv) as u64) * 4)?;
+    need(b, label, pos, r * 4)?;
+    need(b, label, st, n.nv as u64 * 128 * 128 * 4)?;
+    need(b, label, y, extent(&[(r, ldo as u64)], n.nv as u64 * 128) * 4)?;
+    // latency-bound: a row is a dependent chain of two lane sums and the shuffles (ESTIMATED 5x its flops)
+    let rt = b.rates;
+    let t_of = |m: u64| rt.est(5.0 * (m * n.nv as u64 * 128 * 128 * 6) as f64, (n.nv as u64 * 128 * 128 * 8 + m * (n.c as u64 + n.nv as u64 * 128) * 4) as f64);
+    // split by rows into dispatches in order: the state carries between them in memory, and a part
+    // after the first never sees pos 0 at its row 0, so no bit moves
+    let cap = crate::plan::OP_EST_CAP_MS * 0.5e-3;
+    let mut per = r;
+    while per > 16 && t_of(per) > cap { per = (per / 2).div_ceil(16) * 16; }
+    let per = b.aligned_chunk(per, r, 16, &[ldi as u64 * 4, ldo as u64 * 4, 4]);
+    let (mut r0, mut part) = (0u64, 0);
+    while r0 < r {
+        let m = per.min(r - r0);
+        let p = HybridPush { ldi, ldo, CTX: n.ctx, C: n.c, NK: n.nk, NV: n.nv, ..hy(m as u32) };
+        let lab = if per < r { format!("{label}#{part}") } else { label.to_string() };
+        b.op(&lab, &HybridSpec { WG_X: 256, MODE: 4, D: 128, RD: 0 }, &p, [n.nv * 2, 1, 1],
+            &[Bind::r(0, x).at(r0 * ldi as u64 * 4, 0), Bind::r(3, pos).at(r0 * 4, m * 4), Bind::rw(4, st), Bind::w(1, y).at(r0 * ldo as u64 * 4, 0)], t_of(m))?;
+        r0 += m;
+        part += 1;
+    }
+    Ok(())
+}
+
+/// K22 DN_NORM: HF RMSNormGated of rows f32 [rows, nv 128] (ldi) per value head, weight g [128], times
+/// silu(z), z at column `off` of zr (ld2); f16 out (ldo).
+#[allow(clippy::too_many_arguments)]
+pub fn dn_norm(b: &mut Builder, label: &str, rows: u32, nv: u32, ldi: u32, ldo: u32, ld2: u32, off: u32, eps: f32, x: T, zr: T, g: T, y: T) -> Result<(), Error> {
+    let (r, w) = (rows as u64, nv as u64 * 128);
+    need(b, label, x, extent(&[(r, ldi as u64)], w) * 4)?;
+    need(b, label, zr, extent(&[(r, ld2 as u64)], off as u64 + w) * 4)?;
+    need(b, label, g, 128 * 4)?;
+    need(b, label, y, extent(&[(r, ldo as u64)], w) * 2)?;
+    let p = HybridPush { ldi, ldo, ld2, off, eps, NV: nv, ..hy(rows) };
+    b.op(label, &HybridSpec { WG_X: 128, MODE: 5, D: 128, RD: 0 }, &p, [rows, nv, 1], &[Bind::r(0, x), Bind::w(1, y), Bind::r(2, g), Bind::r(7, zr)], b.rates.est((r * w * 40) as f64, (r * w * 10) as f64))
 }
 }

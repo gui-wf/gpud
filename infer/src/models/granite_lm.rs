@@ -111,17 +111,43 @@ pub struct Arch {
     pub think_stub: bool,
     pub precision: &'static str,
     pub pack_options: &'static str,
+    /// The checkpoint's tensor prefix (Qwen3.5 nests the text model under `model.language_model.`).
+    pub prefix: &'static str,
+    /// Qwen3.5: Gated DeltaNet layers between gated attention layers (None: every layer attends).
+    pub hybrid: Option<Hybrid>,
+}
+
+/// Qwen3.5's hybrid stack (config.json `layer_types`, `full_attention_interval`): every `every`-th
+/// layer is gated attention (q_proj also yields a sigmoid gate on the attention output, RoPE on the
+/// first `rot` dims of each head only, RMSNorm weights stored as w - 1); the others are Gated DeltaNet
+/// with `nk` key heads and `nv` value heads of 128 and a causal conv of 4 taps on q|k|v.
+#[derive(Debug)]
+pub struct Hybrid { pub every: usize, pub nk: usize, pub nv: usize, pub rot: usize }
+impl Hybrid {
+    pub fn full(&self, l: usize) -> bool { l % self.every == self.every - 1 }
+    /// Conv channels q | k | v.
+    pub fn c(&self) -> usize { (2 * self.nk + self.nv) * 128 }
+    /// The fused input projection of a DeltaNet layer: q|k|v, z, b, a.
+    pub fn proj(&self) -> usize { self.c() + self.nv * 128 + 2 * self.nv }
+    /// Bytes of one DeltaNet layer's recurrent state and conv state.
+    pub fn st_bytes(&self) -> u64 { (self.nv * 128 * 128 * 4) as u64 }
+    pub fn cs_bytes(&self) -> u64 { (3 * self.c() * 4) as u64 }
 }
 impl Arch {
     pub fn qw(&self) -> usize { self.heads * self.hd }
     pub fn kw(&self) -> usize { self.hkv * self.hd }
-    pub fn qkv(&self) -> usize { self.qw() + 2 * self.kw() }
-    /// Cache bytes of one sequence row: k and v of every layer.
-    pub fn row_bytes(&self) -> u64 { (self.layers * 2 * self.kw() * 2) as u64 }
+    /// q | k | v, then the attention gate (hybrid) of the fused projection.
+    pub fn qkv(&self) -> usize { self.qw() + 2 * self.kw() + if self.hybrid.is_some() { self.qw() } else { 0 } }
+    /// The layers that attend (and so own KV cache rows).
+    pub fn kv_layers(&self) -> usize { match &self.hybrid { Some(h) => (0..self.layers).filter(|&l| h.full(l)).count(), None => self.layers } }
+    /// Cache bytes of one sequence row: k and v of every attending layer.
+    pub fn row_bytes(&self) -> u64 { (self.kv_layers() * 2 * self.kw() * 2) as u64 }
+    /// RoPE dims per head.
+    pub fn rot(&self) -> usize { self.hybrid.as_ref().map_or(self.hd, |h| h.rot) }
 }
 
 pub static GRANITE: Arch = Arch { name: "granite-4.2-3b", d: D, heads: HEADS, hkv: HKV, hd: HD, ff: FF, layers: LAYERS, vocab: VOCAB, ctx: CTX, theta: ROPE_THETA, eps: EPS,
-    attn_scale: ATTN_SCALE, stop: &STOP, qk_norm: false, tied: false, think_stub: true, precision: PRECISION, pack_options: PACK_OPTIONS };
+    attn_scale: ATTN_SCALE, stop: &STOP, qk_norm: false, tied: false, think_stub: true, precision: PRECISION, pack_options: PACK_OPTIONS, prefix: "model.", hybrid: None };
 
 /// Qwen/Qwen3-4B-Instruct-2507 (config.json, `Qwen3ForCausalLM`): 36 layers, width 2560, 32 query heads
 /// and 8 KV heads of 128, SwiGLU FFN 9728, RMSNorm eps 1e-6, q/k RMSNorm per head, RoPE theta 5e6 on all
@@ -129,7 +155,23 @@ pub static GRANITE: Arch = Arch { name: "granite-4.2-3b", d: D, heads: HEADS, hk
 /// think block. Stops at `<|im_end|>` (eos 151645) and `<|endoftext|>` (151643).
 pub static QWEN3_4B: Arch = Arch { name: "qwen3-4b-instruct-2507", d: 2560, heads: 32, hkv: 8, hd: 128, ff: 9728, layers: 36, vocab: 151936, ctx: 4096, theta: 5e6, eps: 1e-6,
     attn_scale: 0.088388346, stop: &[151645, 151643], qk_norm: true, tied: true, think_stub: false,
-    precision: "qwen3-lm-i8rows-f16act-f32res-v1", pack_options: "qwen3-4b-instruct-2507 i8rows+f16embed+f32norm+tiedhead v1" };
+    precision: "qwen3-lm-i8rows-f16act-f32res-v1", pack_options: "qwen3-4b-instruct-2507 i8rows+f16embed+f32norm+tiedhead v1", prefix: "model.", hybrid: None };
+
+/// Qwen/Qwen3.5-4B (config.json `text_config`, `Qwen3_5ForConditionalGeneration`; the vision tower and
+/// the MTP head are not packed): 32 layers, width 2560, SwiGLU FFN 9216, eps 1e-6, vocabulary 248320,
+/// tied embeddings. Layers 3, 7, .. 31 are gated attention (16 query and 4 KV heads of 256, q/k
+/// RMSNorm, RoPE theta 1e7 on the first 64 dims, scale 256^-0.5, out * sigmoid(gate)); the other 24
+/// are Gated DeltaNet (16 key and 32 value heads of 128). Every RMSNorm but the DeltaNet's gated one
+/// scales by 1 + w (packed as 1 + w). The prompt is the checkpoint's template with thinking off.
+/// Stops at `<|im_end|>` (248046) and `<|endoftext|>` (config eos 248044).
+pub static QWEN35_4B: Arch = Arch { name: "qwen3.5-4b", d: 2560, heads: 16, hkv: 4, hd: 256, ff: 9216, layers: 32, vocab: 248320, ctx: 4096, theta: 1e7, eps: 1e-6,
+    attn_scale: 0.0625, stop: &[248046, 248044], qk_norm: true, tied: true, think_stub: false,
+    precision: "qwen35-lm-i8rows-f16act-f32res-f32state-v1", pack_options: "qwen3.5-4b i8rows+f16embed+f32norm1p+tiedhead v1", prefix: "model.language_model.",
+    hybrid: Some(Hybrid { every: 4, nk: 16, nv: 32, rot: 64 }) };
+
+/// The text models of this engine.
+pub static ARCHS: [&Arch; 3] = [&GRANITE, &QWEN3_4B, &QWEN35_4B];
+pub fn arch(name: &str) -> Option<&'static Arch> { ARCHS.iter().copied().find(|a| a.name == name) }
 
 fn cpu_now() -> f64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -152,8 +194,9 @@ pub fn shards(model_dir: &Path) -> Result<Vec<PathBuf>, Error> {
 
 /// (blob name, shape, sources concatenated along dim 0, format).
 fn pack_specs(a: &Arch) -> Vec<(String, Vec<u64>, Vec<String>, Format)> {
+    if a.hybrid.is_some() { return pack_specs_hybrid(a); }
     let (d, f) = (a.d as u64, a.ff as u64);
-    let m = |s: &str| format!("model.{s}");
+    let m = |s: &str| format!("{}{s}", a.prefix);
     let mut v = vec![("embed".to_string(), vec![a.vocab as u64, d], vec![m("embed_tokens.weight")], Format::F16Rows)];
     for l in 0..a.layers {
         let p = |s: &str| m(&format!("layers.{l}.{s}"));
@@ -171,6 +214,56 @@ fn pack_specs(a: &Arch) -> Vec<(String, Vec<u64>, Vec<String>, Format)> {
     v
 }
 
+/// Qwen3.5's tensors. A source `name|tf` is transformed: `p1` adds 1 (the 1 + w norms), `q` and
+/// `gate` take the query or the gate half of each head of q_proj (its rows interleave them per head).
+/// Attention layers fuse q | k | v | gate.
+fn pack_specs_hybrid(a: &Arch) -> Vec<(String, Vec<u64>, Vec<String>, Format)> {
+    let hy = a.hybrid.as_ref().unwrap();
+    let (d, f) = (a.d as u64, a.ff as u64);
+    let m = |s: &str| format!("{}{s}", a.prefix);
+    let mut v = vec![("embed".to_string(), vec![a.vocab as u64, d], vec![m("embed_tokens.weight")], Format::F16Rows)];
+    for l in 0..a.layers {
+        let p = |s: &str| m(&format!("layers.{l}.{s}"));
+        if hy.full(l) {
+            v.push((format!("l{l}.qkv"), vec![a.qkv() as u64, d], vec![p("self_attn.q_proj.weight|q"), p("self_attn.k_proj.weight"), p("self_attn.v_proj.weight"), p("self_attn.q_proj.weight|gate")], Format::I8Rows));
+            v.push((format!("l{l}.o"), vec![d, a.qw() as u64], vec![p("self_attn.o_proj.weight")], Format::I8Rows));
+            v.push((format!("l{l}.qkn"), vec![2 * a.hd as u64], vec![p("self_attn.q_norm.weight|p1"), p("self_attn.k_norm.weight|p1")], Format::F32));
+        } else {
+            let la = |s: &str| p(&format!("linear_attn.{s}"));
+            v.push((format!("l{l}.in"), vec![hy.proj() as u64, d], vec![la("in_proj_qkv.weight"), la("in_proj_z.weight"), la("in_proj_b.weight"), la("in_proj_a.weight")], Format::I8Rows));
+            v.push((format!("l{l}.out"), vec![d, (hy.nv * 128) as u64], vec![la("out_proj.weight")], Format::I8Rows));
+            v.push((format!("l{l}.dnp"), vec![(4 * hy.c() + 2 * hy.nv) as u64], vec![la("conv1d.weight"), la("A_log"), la("dt_bias")], Format::F32));
+            v.push((format!("l{l}.dnn"), vec![128], vec![la("norm.weight")], Format::F32));
+        }
+        v.push((format!("l{l}.gu"), vec![2 * f, d], vec![p("mlp.gate_proj.weight"), p("mlp.up_proj.weight")], Format::I8Rows));
+        v.push((format!("l{l}.down"), vec![d, f], vec![p("mlp.down_proj.weight")], Format::I8Rows));
+        v.push((format!("l{l}.n1"), vec![d], vec![p("input_layernorm.weight|p1")], Format::F32));
+        v.push((format!("l{l}.n2"), vec![d], vec![p("post_attention_layernorm.weight|p1")], Format::F32));
+    }
+    v.push(("norm".into(), vec![d], vec![m("norm.weight|p1")], Format::F32));
+    v.push(("head".into(), vec![a.vocab as u64, d], vec![m("embed_tokens.weight")], Format::I8Rows));
+    v
+}
+
+/// A source tensor of `pack_specs` as f32, its `|tf` transform applied.
+fn source_f32(a: &Arch, sts: &[safetensors::SafeTensors], src: &str) -> Result<Vec<f32>, Error> {
+    let (name, tf) = src.split_once('|').unwrap_or((src, ""));
+    let t = sts.iter().find_map(|s| s.tensor(name).ok()).ok_or_else(|| Error::Blob(format!("no tensor {name}")))?;
+    let mut x = blob::tensor_f32(&t)?;
+    match tf {
+        "" => {}
+        "p1" => for v in &mut x { *v += 1.0; },
+        "q" | "gate" => {
+            let (hd, k) = (a.hd, a.d);
+            if x.len() != a.heads * 2 * hd * k { return Err(Error::Blob(format!("{name}: {} values, not {} heads of q and gate", x.len(), a.heads))); }
+            let o = if tf == "q" { 0 } else { hd };
+            x = (0..a.heads).flat_map(|h| x[(h * 2 * hd + o) * k..(h * 2 * hd + o + hd) * k].to_vec()).collect();
+        }
+        o => return Err(Error::Blob(format!("{name}: transform {o}"))),
+    }
+    Ok(x)
+}
+
 /// Pack the bf16 checkpoint (its shards) into the blob at `out`, one tensor at a time.
 pub fn pack(shards: &[PathBuf], out: &Path) -> Result<(), Error> { pack_arch(&GRANITE, shards, out) }
 
@@ -183,10 +276,7 @@ pub fn pack_arch(a: &Arch, shards: &[PathBuf], out: &Path) -> Result<(), Error> 
     let fmt: HashMap<String, Format> = specs.iter().map(|(n, _, _, f)| (n.clone(), *f)).collect();
     blob::write_with(out, &names, |i| {
         let mut v = Vec::new();
-        for src in &specs[i].2 {
-            let t = sts.iter().find_map(|s| s.tensor(src).ok()).ok_or_else(|| Error::Blob(format!("no tensor {src}")))?;
-            v.extend(blob::tensor_f32(&t)?);
-        }
+        for src in &specs[i].2 { v.extend(source_f32(a, &sts, src)?); }
         Ok(v)
     }, |n, _| fmt.get(n).copied())?;
     Ok(())
@@ -230,8 +320,10 @@ impl Weights {
     pub fn free(self, dev: &mut Device) { for (_, (b, _)) in self.bufs { dev.free(b); } }
 }
 
-/// The KV cache of one sequence ([CTX, 512] f16 per layer, k and v) and the RoPE table [CTX, 64] f32.
-pub struct Cache { k: Vec<Buffer>, v: Vec<Buffer>, table: Buffer }
+/// The KV cache of one sequence ([CTX, KW] f16 per attending layer, k and v), the RoPE table
+/// [CTX, rot] f32 and (hybrid) every DeltaNet layer's recurrent state [NV, 128, 128] and conv state
+/// [3, C] f32, each in one buffer, layer after layer.
+pub struct Cache { k: Vec<Buffer>, v: Vec<Buffer>, table: Buffer, st: Option<Buffer>, cs: Option<Buffer> }
 
 /// HF's default RoPE: inv_freq[j] = 1 / theta^(2j / 64) in f32, angle = f32(pos) * inv_freq (one f32
 /// product, as the f32 matmul of positions by inv_freq), cos and sin of the f32 angle rounded to f32.
@@ -258,19 +350,28 @@ impl Cache {
         let mut v = Vec::new();
         // zeroed: calibration reads the whole cache (finite values, the same work every time)
         let zero = vec![0u8; bytes as usize];
-        for _ in 0..a.layers {
+        for _ in 0..a.kv_layers() {
             let (kb, vb) = (dev.alloc(Residence::Gtt, bytes)?, dev.alloc(Residence::Gtt, bytes)?);
             dev.upload(&kb, 0, &zero)?;
             dev.upload(&vb, 0, &zero)?;
             k.push(kb);
             v.push(vb);
         }
-        let table = dev.alloc(Residence::Gtt, (a.ctx * a.hd * 4) as u64)?;
-        dev.upload(&table, 0, &f32b(&rope_table_for(a.theta, a.hd, a.ctx)))?;
-        Ok(Cache { k, v, table })
+        let table = dev.alloc(Residence::Gtt, (a.ctx * a.rot() * 4) as u64)?;
+        dev.upload(&table, 0, &f32b(&rope_table_for(a.theta, a.rot(), a.ctx)))?;
+        let (mut st, mut cs) = (None, None);
+        if let Some(h) = &a.hybrid {
+            let n = (a.layers - a.kv_layers()) as u64;
+            for (slot, bytes) in [(&mut st, n * h.st_bytes()), (&mut cs, n * h.cs_bytes())] {
+                let b = dev.alloc(Residence::Gtt, bytes)?;
+                dev.upload(&b, 0, &vec![0u8; bytes as usize])?;
+                *slot = Some(b);
+            }
+        }
+        Ok(Cache { k, v, table, st, cs })
     }
     pub fn free(self, dev: &mut Device) {
-        for b in self.k.into_iter().chain(self.v) { dev.free(b); }
+        for b in self.k.into_iter().chain(self.v).chain(self.st).chain(self.cs) { dev.free(b); }
         dev.free(self.table);
     }
 }
@@ -348,6 +449,8 @@ impl<'a> Ctx<'a> {
 pub struct LmProg {
     pub prog: Program,
     pub rows: u32,
+    /// Rows of `len`: the decode row of a hybrid attends as row 0 of a K18 tile of 16.
+    len_rows: u32,
     a: &'static Arch,
     x: T, pos: T, len: T,
     logits: Option<T>,
@@ -355,6 +458,7 @@ pub struct LmProg {
 
 pub fn build(dev: &mut Device, w: &Weights, cache: &Cache, rows: u32, dec: Option<DecKernel>) -> Result<LmProg, Error> {
     let a = w.a;
+    if a.hybrid.is_some() { return build_hybrid(dev, w, cache, rows, dec); }
     let (d, qw, kw, qkvw, ff, ctx, hd) = (a.d, a.qw(), a.kw(), a.qkv(), a.ff, a.ctx, a.hd);
     let r = rows as usize;
     let flash = flash(dev);
@@ -407,7 +511,86 @@ pub fn build(dev: &mut Device, w: &Weights, cache: &Cache, rows: u32, dec: Optio
         logits = Some(lg);
     }
     let prog = c.b.finish(dev)?;
-    let p = LmProg { prog, rows, a, x: x0, pos, len, logits };
+    let p = LmProg { prog, rows, len_rows: rows, a, x: x0, pos, len, logits };
+    p.write_worst(dev)?;
+    Ok(p)
+}
+
+/// Qwen3.5's programs. A DeltaNet layer: RMSNORM, K15 in_proj (q|k|v, z, b, a; f32), K22 DN_CONV
+/// (conv, silu, l2norm, beta and decay), DN_STATE (the conv state after the chunk), DN_SCAN (the delta
+/// rule over the rows in order, the recurrent state in and out), DN_NORM (gated RMSNorm by z), K15
+/// out_proj + residual. An attention layer: RMSNORM, K15 q|k|v|gate, K22 QKN_PART (q/k norm, partial
+/// RoPE, k and v into the cache), K18 (heads of 256, G = 1; the decode row too, as row 0 of a tile of
+/// 16 whose other rows attend one key), K22 GATE, K15 o + residual. Both then the SwiGLU FFN. The last
+/// layer (attention) stops after its K/V in a prefill.
+fn build_hybrid(dev: &mut Device, w: &Weights, cache: &Cache, rows: u32, dec: Option<DecKernel>) -> Result<LmProg, Error> {
+    let a = w.a;
+    let hy = a.hybrid.as_ref().unwrap();
+    let (d, qw, kw, qkvw, ff, ctx, hd) = (a.d, a.qw(), a.kw(), a.qkv(), a.ff, a.ctx, a.hd);
+    let r = rows as usize;
+    if !flash(dev) { return Err(Error::Plan(format!("{}: attention runs on K18 only (matrix units)", a.name))); }
+    if !hy.full(a.layers - 1) { return Err(Error::Plan(format!("{}: a prefill stops after the last layer's K/V, so it must attend", a.name))); }
+    // the decode row attends as row 0 of a 16-row K18 tile
+    let ar = if dec.is_some() { 16 } else { r };
+    let mut c = Ctx { b: Builder::for_device(dev), w, ext: HashMap::new(), rows: r };
+    let x0 = c.b.tensor("x", Kind::Input, (r * d * 4) as u64);
+    let pos = c.b.tensor("pos", Kind::Input, (r * 4 * 2) as u64);
+    let len = c.b.tensor("len", Kind::Input, (ar * 4) as u64);
+    let table = c.b.external("rope", Kind::Weight, Device::handle(&cache.table));
+    let (st_all, cs_all) = match (&cache.st, &cache.cs) { (Some(s), Some(cs)) => (c.b.external("dn_state", Kind::Cache, Device::handle(s)), c.b.external("dn_conv", Kind::Cache, Device::handle(cs))), _ => return Err(Error::Plan("hybrid cache without state".into())) };
+    let n = ops::DeltaNet { c: hy.c() as u32, nk: hy.nk as u32, nv: hy.nv as u32, ctx: ctx as u32 };
+    let (proj, vw, dnw) = (hy.proj(), hy.nv * 128, hy.c() + 2 * hy.nv);
+    let (mut kvl, mut dnl) = (0usize, 0usize);
+    let mut x = x0;
+    for l in 0..a.layers {
+        let p = format!("l{l}");
+        let h = c.norm(&format!("{p}.n1"), x, &format!("{p}.n1"), false)?;
+        let x2 = if hy.full(l) {
+            let kc = c.b.external(&format!("kc{kvl}"), Kind::Cache, Device::handle(&cache.k[kvl]));
+            let vc = c.b.external(&format!("vc{kvl}"), Kind::Cache, Device::handle(&cache.v[kvl]));
+            kvl += 1;
+            let qkv = c.lin(&format!("{p}.qkv"), h, d, &format!("{p}.qkv"), qkvw, None, dec, None)?;
+            let q = c.inter(&format!("{p}.q"), ar * qw * 2);
+            let g = c.ext(&format!("{p}.qkn"))?;
+            ops::hybrid_qkn(&mut c.b, &format!("{p}.qkn"), rows, a.heads as u32, a.hkv as u32, hd as u32, hy.rot as u32, qkvw as u32, qw as u32, a.eps, ctx as u64, qkv, q, g, pos, kc, vc, table)?;
+            if dec.is_none() && l == a.layers - 1 { break; }
+            let att = c.inter(&format!("{p}.att"), ar * qw * 2);
+            ops::attn_flash(&mut c.b, &format!("{p}.attn"), AttnFlashContract { G: 1, OUT_F32: false, D: hd as u32, GH: (a.heads / a.hkv) as u32 },
+                AttnFlashPush { R: ar as u32, HKV: a.hkv as u32, CTX: ctx as u32, q_st: qw as u32, o_st: qw as u32, scale: a.attn_scale }, a.heads as u32, q, kc, vc, att, len)?;
+            let ga = c.inter(&format!("{p}.gated"), r * qw * 2);
+            ops::hybrid_gate(&mut c.b, &format!("{p}.gate"), rows, qw as u32, qw as u32, qkvw as u32, (qw + 2 * kw) as u32, qkv, att, ga)?;
+            c.lin(&format!("{p}.o"), ga, qw, &format!("{p}.o"), d, Some(x), dec, None)?
+        } else {
+            let st = c.b.view(&format!("st{dnl}"), st_all, dnl as u64 * hy.st_bytes(), hy.st_bytes())?;
+            let cs = c.b.view(&format!("cs{dnl}"), cs_all, dnl as u64 * hy.cs_bytes(), hy.cs_bytes())?;
+            dnl += 1;
+            let pr = c.lin(&format!("{p}.in"), h, d, &format!("{p}.in"), proj, None, dec, None)?;
+            let dn = c.inter(&format!("{p}.dn"), r * dnw * 4);
+            let gw = c.ext(&format!("{p}.dnp"))?;
+            ops::dn_conv(&mut c.b, &format!("{p}.conv"), n, rows, proj as u32, (hy.c() + vw) as u32, dnw as u32, pr, dn, gw, pos, cs)?;
+            ops::dn_state(&mut c.b, &format!("{p}.cstate"), n, rows, proj as u32, pr, pos, cs)?;
+            let o = c.inter(&format!("{p}.scan"), r * vw * 4);
+            ops::dn_scan(&mut c.b, &format!("{p}.scan"), n, rows, dnw as u32, vw as u32, dn, pos, st, o)?;
+            let gn = c.inter(&format!("{p}.gn"), r * vw * 2);
+            let nw = c.ext(&format!("{p}.dnn"))?;
+            ops::dn_norm(&mut c.b, &format!("{p}.dnorm"), rows, hy.nv as u32, vw as u32, vw as u32, proj as u32, hy.c() as u32, a.eps, o, pr, nw, gn)?;
+            c.lin(&format!("{p}.out"), gn, vw, &format!("{p}.out"), d, Some(x), dec, None)?
+        };
+        let h2 = c.norm(&format!("{p}.n2"), x2, &format!("{p}.n2"), false)?;
+        let gu = c.lin(&format!("{p}.gu"), h2, d, &format!("{p}.gu"), 2 * ff, None, dec, None)?;
+        let act = c.inter(&format!("{p}.act"), r * ff * 2);
+        ops::swiglu(&mut c.b, &format!("{p}.swiglu"), LmGluePush { rows, W: ff as u32, ldi: (2 * ff) as u32, ldo: ff as u32, QW: 0, KW: 0, eps: 0.0 }, gu, act)?;
+        x = c.lin(&format!("{p}.down"), act, ff, &format!("{p}.down"), d, Some(x2), dec, None)?;
+    }
+    let mut logits = None;
+    if dec.is_some() {
+        let hf = c.norm("norm", x, "norm", false)?;
+        let lg = c.b.tensor("logits", Kind::Output, (r * a.vocab * 4) as u64);
+        c.lin("head", hf, d, "head", a.vocab, None, dec, Some(lg))?;
+        logits = Some(lg);
+    }
+    let prog = c.b.finish(dev)?;
+    let p = LmProg { prog, rows, len_rows: ar as u32, a, x: x0, pos, len, logits };
     p.write_worst(dev)?;
     Ok(p)
 }
@@ -425,7 +608,7 @@ impl LmProg {
         let (r, ctx) = (self.rows as usize, self.a.ctx);
         self.prog.write(dev, self.x, 0, &f32b(&vec![0f32; r * self.a.d]))?;
         self.prog.write(dev, self.pos, 0, &u32b(&self.pos_words(&vec![(ctx - 1) as u32; r])))?;
-        self.prog.write(dev, self.len, 0, &u32b(&vec![(ctx - 1) as u32; r]))?;
+        self.prog.write(dev, self.len, 0, &u32b(&vec![(ctx - 1) as u32; self.len_rows as usize]))?;
         Ok(())
     }
     /// Rows 0..n: embeddings `x` at positions p0.. ; padding rows at the scratch position CTX - 1.
@@ -436,7 +619,7 @@ impl LmProg {
         let mut xs = vec![0f32; r * d];
         xs[..x.len()].copy_from_slice(x);
         let pos: Vec<u32> = (0..r).map(|i| if i < n { (p0 + i) as u32 } else { (ctx - 1) as u32 }).collect();
-        let len: Vec<u32> = (0..r).map(|i| if i < n { (p0 + i + 1) as u32 } else { 1 }).collect();
+        let len: Vec<u32> = (0..self.len_rows as usize).map(|i| if i < n { (p0 + i + 1) as u32 } else { 1 }).collect();
         self.prog.write(dev, self.x, 0, &f32b(&xs))?;
         self.prog.write(dev, self.pos, 0, &u32b(&self.pos_words(&pos)))?;
         self.prog.write(dev, self.len, 0, &u32b(&len))?;
@@ -594,6 +777,8 @@ pub struct Run {
     feed: u32,
     /// The schema's automaton, from the first decode step of a run whose sampling has a schema.
     matcher: Option<Matcher>,
+    /// Hybrid: the position whose recurrent state is checkpointed when the run reaches it.
+    save_at: Option<usize>,
 }
 
 pub struct GraniteLm {
@@ -620,6 +805,9 @@ pub struct GraniteLm {
     /// Host time spent building schema masks: the total and the longest single step's.
     pub mask_s: f64,
     pub max_mask_ms: f64,
+    /// Hybrid: the DeltaNet states (recurrent, then conv) after the prefill of `ckpt_tokens`.
+    ckpt: Option<Buffer>,
+    ckpt_tokens: Vec<u32>,
 }
 
 /// A saved prefix: rows 0..tokens.len() of every layer's k and v, layer-major ([layer][k|v][row][KW]).
@@ -643,6 +831,7 @@ pub fn render(messages: &[(String, String)]) -> Result<String, Error> { render_f
 /// `render` for an architecture: Qwen3-Instruct-2507's template is the same ChatML without the think
 /// block (a non-thinking model; its template opens the assistant turn bare).
 pub fn render_for(a: &Arch, messages: &[(String, String)]) -> Result<String, Error> {
+    if a.hybrid.is_some() { return render_qwen35(messages); }
     let mut s = String::new();
     let (has_sys, sys, rest) = match messages.first() { Some((r, c)) if r == "system" => (true, c.as_str(), &messages[1..]), _ => (false, "", messages) };
     // Qwen's template emits a system turn only when one is given (even empty); granite's always does
@@ -656,6 +845,41 @@ pub fn render_for(a: &Arch, messages: &[(String, String)]) -> Result<String, Err
         s += &format!("<|im_start|>{role}\n{content}<|im_end|>\n");
     }
     s += if a.think_stub { "<|im_start|>assistant\n<think></think>" } else { "<|im_start|>assistant\n" };
+    Ok(s)
+}
+
+/// Qwen3.5's chat template (chat_template.jinja of the checkpoint) without tools and with
+/// enable_thinking false: contents trimmed; a leading system turn as given; assistant turns after the
+/// last user query (a user turn that is not only a `<tool_response>`) carry their think block
+/// (`<think>\n{reasoning}\n</think>\n\n`, the reasoning split off the content as the template does)
+/// and earlier ones only their answer; the generation prompt opens an empty think block. One departure:
+/// a system message after the first renders as a system turn in place, where the template raises
+/// (harn sends them mid-conversation).
+pub fn render_qwen35(messages: &[(String, String)]) -> Result<String, Error> {
+    if messages.is_empty() { return Err(Error::Input("no messages".into())); }
+    let tool_only = |c: &str| { let c = c.trim(); c.starts_with("<tool_response>") && c.ends_with("</tool_response>") };
+    let last_query = messages.iter().rposition(|(r, c)| r == "user" && !tool_only(c)).unwrap_or(messages.len() - 1);
+    let mut s = String::new();
+    for (i, (role, content)) in messages.iter().enumerate() {
+        let content = content.trim();
+        match role.as_str() {
+            "system" => s += &format!("<|im_start|>system\n{content}<|im_end|>\n"),
+            "user" => s += &format!("<|im_start|>user\n{content}<|im_end|>\n"),
+            "assistant" => {
+                let (mut reasoning, mut answer) = ("", content);
+                if let Some(k) = content.find("</think>") {
+                    let before = content[..k].trim_end_matches('\n');
+                    reasoning = before.rsplit("<think>").next().unwrap_or("").trim_start_matches('\n');
+                    answer = content.rsplit("</think>").next().unwrap_or("").trim_start_matches('\n');
+                }
+                if i > last_query { s += &format!("<|im_start|>assistant\n<think>\n{}\n</think>\n\n{answer}", reasoning.trim()); }
+                else { s += &format!("<|im_start|>assistant\n{answer}"); }
+                s += "<|im_end|>\n";
+            }
+            other => return Err(Error::Input(format!("role {other}: only system, user and assistant turns"))),
+        }
+    }
+    s += "<|im_start|>assistant\n<think>\n\n</think>\n\n";
     Ok(s)
 }
 
@@ -679,9 +903,10 @@ impl GraniteLm {
         profile("decode", &decode.prog);
         let tokenizer = tokenizer(model_dir)?;
         let vocab = Vocab::from_tokenizer(&tokenizer, a.stop).map_err(Error::Input)?;
+        let ckpt = match (&cache.st, &cache.cs) { (Some(s), Some(c)) => Some(dev.alloc(Residence::Gtt, s.bytes + c.bytes)?), _ => None };
         Ok(GraniteLm { weights, cache, prefill, decode, dec, tokenizer, gpu_s: 0.0, max_slice_ms: 0.0, busy: false, prefix: Vec::new(),
             prefix_reuse: std::env::var("GRANITE_LM_PREFIX").map(|v| v != "0").unwrap_or(true), snaps: Vec::new(), snap_budget: 0, tick: 0, snap_stats: SnapStats::default(),
-            vocab, mask_s: 0.0, max_mask_ms: 0.0 })
+            vocab, mask_s: 0.0, max_mask_ms: 0.0, ckpt, ckpt_tokens: Vec::new() })
     }
 
     pub fn arch(&self) -> &'static Arch { self.weights.a }
@@ -701,7 +926,9 @@ impl GraniteLm {
 
     /// Bytes snapshots may hold (the worker's measured headroom); a lower budget frees the oldest now.
     pub fn set_snapshot_budget(&mut self, dev: &mut Device, bytes: u64) {
-        self.snap_budget = bytes;
+        // a hybrid's prefix is its KV rows and the DeltaNet states at the prefix's end: one checkpoint
+        // (the last prefill's), no KV snapshots
+        self.snap_budget = if self.weights.a.hybrid.is_some() { 0 } else { bytes };
         self.evict_to(dev, 0);
     }
     pub fn snapshot_bytes(&self) -> u64 { self.snaps.iter().map(|s| s.buf.bytes).sum() }
@@ -722,7 +949,7 @@ impl GraniteLm {
         let kw = self.weights.a.kw();
         let (n, st) = (rows as u64 * (kw * 2) as u64, stride as u64 * (kw * 2) as u64);
         let mut v = Vec::new();
-        for l in 0..self.weights.a.layers {
+        for l in 0..self.weights.a.kv_layers() {
             for (j, c) in [&self.cache.k[l], &self.cache.v[l]].into_iter().enumerate() {
                 let (cache, sb, off) = (Device::handle(c), Device::handle(snap), (2 * l + j) as u64 * st);
                 v.push(if out { (cache, 0, sb, off, n) } else { (sb, off, cache, 0, n) });
@@ -770,7 +997,46 @@ impl GraniteLm {
 
     /// The rows of `prompt` the cache can serve (whole tiles of the longest common prefix), restoring
     /// them from a snapshot when one holds more than the cache. GPU seconds of the copies.
+    /// The copies between the live DeltaNet states and the checkpoint (`out`: live to checkpoint), in
+    /// pieces of at most COPY_BYTES.
+    fn state_regions(&self, out: bool) -> Vec<(BufRef, u64, BufRef, u64, u64)> {
+        let (Some(st), Some(cs), Some(ck)) = (&self.cache.st, &self.cache.cs, &self.ckpt) else { return Vec::new() };
+        let mut v = Vec::new();
+        for (b, base) in [(st, 0u64), (cs, st.bytes)] {
+            let mut o = 0;
+            while o < b.bytes {
+                let n = COPY_BYTES.min(b.bytes - o);
+                let (live, ckh) = (Device::handle(b), Device::handle(ck));
+                v.push(if out { (live, o, ckh, base + o, n) } else { (ckh, base + o, live, o, n) });
+                o += n;
+            }
+        }
+        v
+    }
+
+    /// Hybrid reuse: the checkpoint's rows when the prompt starts with its tokens and the KV rows of
+    /// the cache still hold them; its states are copied back. Else the prefill starts at 0 (the
+    /// kernels take zero states at position 0).
+    fn reuse_hybrid(&mut self, dev: &mut Device, fill: &[u32]) -> Result<(usize, f64), Error> {
+        let n = self.ckpt_tokens.len();
+        let live = self.prefix.iter().zip(fill).take_while(|(a, b)| a == b).count();
+        if !self.prefix_reuse || n == 0 || n > live || fill.len() < n || fill[..n] != self.ckpt_tokens[..] { self.prefix.clear(); return Ok((0, 0.0)); }
+        let regions = self.state_regions(false);
+        let t = Self::run_copies_each(dev, &mut self.snap_stats, &regions)?;
+        self.prefix.truncate(n);
+        self.snap_stats.restored_rows += n;
+        Ok((n, t))
+    }
+
+    /// `run_copies` one region per submission (the regions are COPY_BYTES pieces).
+    fn run_copies_each(dev: &mut Device, stats: &mut SnapStats, regions: &[(BufRef, u64, BufRef, u64, u64)]) -> Result<f64, Error> {
+        let mut t = 0.0;
+        for r in regions { t += Self::run_copies(dev, stats, std::slice::from_ref(r))?; }
+        Ok(t)
+    }
+
     fn reuse_for(&mut self, dev: &mut Device, fill: &[u32]) -> Result<(usize, f64), Error> {
+        if self.weights.a.hybrid.is_some() { return self.reuse_hybrid(dev, fill); }
         if !self.prefix_reuse { self.prefix.clear(); return Ok((0, 0.0)); }
         let common = |t: &[u32]| t.iter().zip(fill).take_while(|(a, b)| a == b).count() / TILE * TILE;
         let live = common(&self.prefix);
@@ -806,15 +1072,32 @@ impl GraniteLm {
         let (reused, copy_s) = match self.reuse_for(dev, &prompt[..fill]) { Ok(x) => x, Err(e) => { self.prefix.clear(); return Err(e); } };
         self.gpu_s += copy_s;
         self.busy = true;
-        let plan = chunk_plan(fill - reused, buckets);
+        // a hybrid checkpoints its states at the last whole tile of the prefill: the next prompt that
+        // extends this one resumes there, on the same tiles as a prefill from 0
+        let (plan, save_at) = if self.weights.a.hybrid.is_some() && self.prefix_reuse && fill / TILE * TILE > reused {
+            let b = fill / TILE * TILE;
+            let mut p = chunk_plan(b - reused, buckets);
+            p.extend(chunk_plan(fill - b, buckets));
+            (p, Some(b))
+        } else { (chunk_plan(fill - reused, buckets), None) };
         let feed = *prompt.last().unwrap();
-        Ok(Run { prompt, max_new, forced, keep_steps, keep_logits: false, logits: Vec::new(), plan, next_chunk: 0, pos: reused, reused, tokens: Vec::new(), steps: Vec::new(), done: max_new == 0, cost: Cost { cpu_s: 0.0, gpu_s: copy_s }, sampling: Sampling::default(), finish: Finish::Length, feed, matcher: None })
+        Ok(Run { prompt, max_new, forced, keep_steps, keep_logits: false, logits: Vec::new(), plan, next_chunk: 0, pos: reused, reused, tokens: Vec::new(), steps: Vec::new(), done: max_new == 0, cost: Cost { cpu_s: 0.0, gpu_s: copy_s }, sampling: Sampling::default(), finish: Finish::Length, feed, matcher: None, save_at })
     }
 
     /// Advance a run by one unit. The run is done when `run.done`.
     pub fn step(&mut self, dev: &mut Device, run: &mut Run) -> Result<(), Error> {
         if run.done { return Ok(()); }
         let c0 = cpu_now();
+        if run.save_at == Some(run.pos) {
+            run.save_at = None;
+            self.ckpt_tokens.clear();
+            let regions = self.state_regions(true);
+            let t = Self::run_copies_each(dev, &mut self.snap_stats, &regions)?;
+            self.ckpt_tokens = run.prompt[..run.pos].to_vec();
+            self.snap_stats.saved_rows += run.pos;
+            self.gpu_s += t;
+            run.cost.gpu_s += t;
+        }
         let st = if run.next_chunk < run.plan.len() {
             let (b, n) = run.plan[run.next_chunk];
             let x = self.weights.embed(&run.prompt[run.pos..run.pos + n])?;
@@ -870,6 +1153,9 @@ impl GraniteLm {
     /// Tests only: claim the cache holds these tokens' rows (the mutation control of the reuse test).
     #[doc(hidden)]
     pub fn claim_prefix_for_test(&mut self, t: Vec<u32>) { self.prefix = t; }
+    /// Tests only: claim the checkpoint holds the states after `ckpt` and the cache the rows of `prefix`.
+    #[doc(hidden)]
+    pub fn claim_ckpt_for_test(&mut self, ckpt: Vec<u32>, prefix: Vec<u32>) { self.ckpt_tokens = ckpt; self.prefix = prefix; }
 
     /// Drop a run (cancel): the cache is free again.
     pub fn abandon(&mut self, _run: Run) { self.busy = false; }
@@ -934,6 +1220,7 @@ impl GraniteLm {
         for (_, p) in self.prefill { p.free(dev); }
         self.decode.free(dev);
         for s in self.snaps { dev.free(s.buf); }
+        if let Some(b) = self.ckpt { dev.free(b); }
         self.cache.free(dev);
         self.weights.free(dev);
     }
@@ -942,6 +1229,17 @@ impl GraniteLm {
 #[cfg(test)]
 mod sampling {
     use super::*;
+
+    #[test]
+    fn qwen35_template() {
+        let m = |r: &str, c: &str| (r.to_string(), c.to_string());
+        assert_eq!(render_for(&QWEN35_4B, &[m("system", " sys "), m("user", "hi")]).unwrap(),
+            "<|im_start|>system\nsys<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        // an assistant turn after the last query keeps its (empty) think block, one before it does not;
+        // a system turn mid-conversation is kept in place
+        let r = render_for(&QWEN35_4B, &[m("user", "a"), m("assistant", "<think>\nx\n</think>\n\nold"), m("system", "note"), m("user", "b"), m("assistant", "call"), m("user", "<tool_response>\nr\n</tool_response>")]).unwrap();
+        assert_eq!(r, "<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\nold<|im_end|>\n<|im_start|>system\nnote<|im_end|>\n<|im_start|>user\nb<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\ncall<|im_end|>\n<|im_start|>user\n<tool_response>\nr\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    }
 
     #[test]
     fn qwen_empty_system_kept() {

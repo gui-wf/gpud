@@ -243,10 +243,10 @@ fn flash_case(hd: usize, heads: usize, g: u32, scale: f32) {
     assert_no_validation_messages(&dev);
 }
 
-/// The T4 model: GRANITE_LM_ARCH names it (granite-4.2-3b by default, or qwen3-4b-instruct-2507).
+/// The T4 model: GRANITE_LM_ARCH names it (granite-4.2-3b by default, qwen3-4b-instruct-2507 or qwen3.5-4b).
 fn lm_arch() -> &'static spirivia_infer::models::granite_lm::Arch {
-    use spirivia_infer::models::granite_lm::{GRANITE, QWEN3_4B};
-    match std::env::var("GRANITE_LM_ARCH").as_deref() { Ok(n) if n == QWEN3_4B.name => &QWEN3_4B, Ok(n) if n != GRANITE.name => panic!("GRANITE_LM_ARCH {n}"), _ => &GRANITE }
+    use spirivia_infer::models::granite_lm::{arch, GRANITE};
+    match std::env::var("GRANITE_LM_ARCH") { Ok(n) => arch(&n).unwrap_or_else(|| panic!("GRANITE_LM_ARCH {n}")), _ => &GRANITE }
 }
 
 /// T4: the logits of a prompt's continuation are bit-identical whichever buckets chunk its prefill.
@@ -295,6 +295,25 @@ fn t4_prefix_reuse_changes_no_bit() {
     let d: Vec<u32> = std::iter::once(a[0]).chain(tok(60)).collect();
     let bits = |run: &granite_lm::Run| run.steps.iter().map(|s| (s.top.iter().map(|(i, v)| (*i, v.to_bits())).collect::<Vec<_>>(), s.lse.to_bits())).collect::<Vec<_>>();
     let go = |g: &mut GraniteLm, dev: &mut Device, p: &[u32]| { let run = g.generate(dev, p.to_vec(), 6, Some(forced.clone()), true).unwrap(); (bits(&run), run.reused) };
+    if g.arch().hybrid.is_some() {
+        // a hybrid resumes only at its checkpoint (the last whole tile of the previous prefill), with
+        // the DeltaNet states copied back: c extends a (688 rows), b and d share less than a tile of c
+        let mut warm = Vec::new();
+        for p in [&a, &c, &b, &a, &d] { warm.push(go(&mut g, &mut dev, p)); }
+        assert_eq!(warm.iter().map(|x| x.1).collect::<Vec<_>>(), vec![0, 688, 0, 0, 0], "rows resumed from the checkpoint");
+        let mut cold = Vec::new();
+        for p in [&a, &c, &b, &a, &d] { g.forget_prefix(); cold.push(go(&mut g, &mut dev, p)); }
+        for (i, (w, c)) in warm.iter().zip(&cold).enumerate() { assert_eq!(w.0, c.0, "prompt {i}: the checkpoint changed the logits"); }
+        // mutation control: d's states and rows claimed as a's must change c's logits
+        g.claim_ckpt_for_test(a[..688].to_vec(), a[..699].to_vec());
+        let lied = go(&mut g, &mut dev, &c);
+        assert_eq!(lied.1, 688);
+        assert_ne!(lied.0, cold[1].0, "stale states reused without a trace");
+        assert!(g.max_slice_ms <= HARD_SLICE_MS && g.snap_stats.max_copy_ms <= HARD_SLICE_MS, "a submission took {:.2} ms", g.max_slice_ms);
+        assert_no_validation_messages(&dev);
+        g.free(&mut dev);
+        return;
+    }
     // with reuse, in sequence: a, b (reuses a), a (reuses b's prefix), c (reuses a), d
     let mut warm = Vec::new();
     for p in [&a, &b, &a, &c, &d] { warm.push(go(&mut g, &mut dev, p)); }

@@ -71,6 +71,7 @@ in
           nemotron_checkpoint = src "hf:nvidia/Nemotron-3-Diarization@52a432672732425e4c19765b9fec9b5810e6f4ba:model.safetensors" "Nemotron-3-Diarization model.safetensors.";
           granite_lm_dir = src "hf:ibm-granite/granite-4.2-3b@4e9c275e232f10211ec88644d106a1f6a1b60e06" "granite-4.2-3b HF snapshot dir, for `generate`.";
           qwen_lm_dir = src "hf:Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554" "Qwen3-4B-Instruct-2507 HF snapshot dir, for `generate` as qwen3-4b-instruct-2507.";
+          qwen35_lm_dir = src "hf:Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a" "Qwen3.5-4B HF snapshot dir, for `generate` as qwen3.5-4b.";
           resnet_onnx = src null "WeSpeaker resnet293-LM ONNX, for `embed_speakers`.";
           granite_dir = src null "granite-embedding-107m model dir (model.onnx, tokenizer.json), for `embed_text`.";
           vad_checkpoint = src null "whisperx's VAD (pyannote segmentation pytorch_model.bin), for `vad`.";
